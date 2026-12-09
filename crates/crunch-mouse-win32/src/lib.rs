@@ -1,0 +1,25 @@
+pub mod capture;
+pub mod dpi;
+pub mod hotkey;
+pub mod overlay;
+pub mod runtime;
+pub mod test_app;
+pub mod uia;
+pub mod win32_input;
+pub mod window_discovery;
+
+pub use capture::{capture_target, CaptureOptions};
+pub use dpi::{init_dpi_awareness, list_monitors, monitor_for_window, window_dpi};
+pub use hotkey::{
+    clear_ctrl_c_handler, install_ctrl_c_handler, EmergencyStopHotkey, HotkeyConfig,
+};
+pub use overlay::{OverlayManager, OverlayStats};
+pub use runtime::{RuntimeConfig, Win32Runtime};
+pub use test_app::{TestAppSnapshot, TestOccluderWindow, TestWin32App};
+pub use uia::UiAutomationBackend;
+pub use win32_input::Win32MessageBackend;
+pub use window_discovery::{
+    enumerate_windows, get_foreground_hwnd, get_physical_cursor_pos,
+    get_process_start_time_100ns, hwnd_to_u64, is_point_occluded_for_window,
+    measure_process_cpu_percent, resolve_window_id, u64_to_hwnd, window_info_from_hwnd,
+};

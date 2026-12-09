@@ -1,0 +1,645 @@
+use std::time::Instant;
+
+use crunch_mouse_core::{
+    AllowedOp, BackendCapabilities, BackendKind, CoreError, ElementAction, EngineState,
+    ExecutionOutcome, InputAction, InputBackend, RectI32, SideEffectReport, UiElementNode,
+    UiTreeSnapshot, VerificationStatus, WindowInfo,
+};
+use windows::core::BSTR;
+use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
+    IUIAutomationInvokePattern, IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern,
+    IUIAutomationTogglePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
+    ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
+    ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, ToggleState_Indeterminate,
+    ToggleState_Off, ToggleState_On, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId,
+    UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
+    UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId,
+    UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
+    UIA_StatusBarControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TextControlTypeId, UIA_TitleBarControlTypeId, UIA_TogglePatternId,
+    UIA_ToolBarControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId,
+    UIA_ValuePatternId, UIA_WindowControlTypeId, UIA_CONTROLTYPE_ID,
+};
+
+use crate::window_discovery::{get_foreground_hwnd, get_physical_cursor_pos, u64_to_hwnd};
+
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn init() -> Result<Self, CoreError> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr.is_ok() {
+            Ok(Self {
+                should_uninit: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            // Thread already initialized COM in STA mode; safe to use COM without uninit.
+            Ok(Self {
+                should_uninit: false,
+            })
+        } else {
+            Err(CoreError::BackendExecutionFailed {
+                backend: "ui_automation".into(),
+                message: format!("CoInitializeEx failed: {hr:?}"),
+            })
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// Non-interfering UI Automation backend (FR-005 / FR-011).
+#[derive(Debug, Default)]
+pub struct UiAutomationBackend;
+
+impl UiAutomationBackend {
+    pub fn new() -> Self {
+        Self
+    }
+
+    fn create_uia() -> Result<(ComGuard, IUIAutomation), CoreError> {
+        let guard = ComGuard::init()?;
+        let uia: IUIAutomation =
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.map_err(
+                |e| CoreError::BackendExecutionFailed {
+                    backend: "ui_automation".into(),
+                    message: format!("CoCreateInstance(CUIAutomation) failed: {e}"),
+                },
+            )?;
+        Ok((guard, uia))
+    }
+
+    /// Captures a structured UI Automation tree for `window` without stealing focus (FR-011).
+    pub fn get_ui_tree(
+        window: &WindowInfo,
+        max_depth: usize,
+        max_nodes: usize,
+    ) -> Result<UiTreeSnapshot, CoreError> {
+        let (_guard, uia) = Self::create_uia()?;
+        let hwnd = u64_to_hwnd(window.hwnd);
+        let root_el = unsafe { uia.ElementFromHandle(hwnd) }.map_err(|e| {
+            CoreError::BackendExecutionFailed {
+                backend: "ui_automation".into(),
+                message: format!("ElementFromHandle failed: {e}"),
+            }
+        })?;
+        let walker = unsafe { uia.ControlViewWalker() }.map_err(|e| {
+            CoreError::BackendExecutionFailed {
+                backend: "ui_automation".into(),
+                message: format!("ControlViewWalker failed: {e}"),
+            }
+        })?;
+
+        let mut count = 0usize;
+        let root = Self::build_node(
+            &walker,
+            &root_el,
+            "uia:0",
+            None,
+            0,
+            max_depth,
+            max_nodes.max(1),
+            &mut count,
+        );
+
+        Ok(UiTreeSnapshot {
+            window_id: window.window_id,
+            captured_at_ms: EngineState::now_ms(),
+            untrusted_external_data: true,
+            element_count: count,
+            root,
+        })
+    }
+
+    /// Finds a specific UI element's bounding rect by its `element_id` (for element capture, FR-009).
+    pub fn get_element_rect(window: &WindowInfo, element_id: &str) -> Result<RectI32, CoreError> {
+        let (_guard, uia) = Self::create_uia()?;
+        let el = Self::locate_element(&uia, window, element_id)?;
+        let r = unsafe { el.CurrentBoundingRectangle() }.map_err(|e| {
+            CoreError::BackendExecutionFailed {
+                backend: "ui_automation".into(),
+                message: format!("CurrentBoundingRectangle failed: {e}"),
+            }
+        })?;
+        Ok(RectI32::new(r.left, r.top, r.right, r.bottom))
+    }
+
+    /// Computes a lightweight hash of the window's UI tree for before/after verification (FR-012).
+    pub fn compute_tree_digest(window: &WindowInfo) -> Option<u64> {
+        let tree = Self::get_ui_tree(window, 4, 128).ok()?;
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        fn walk(node: &UiElementNode, hash: &mut u64) {
+            for s in [
+                node.element_id.as_str(),
+                node.name.as_str(),
+                node.control_type.as_str(),
+                node.value.as_deref().unwrap_or(""),
+                node.toggle_state.as_deref().unwrap_or(""),
+            ] {
+                for b in s.as_bytes() {
+                    *hash ^= u64::from(*b);
+                    *hash = hash.wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+            for child in &node.children {
+                walk(child, hash);
+            }
+        }
+        walk(&tree.root, &mut hash);
+        Some(hash)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_node(
+        walker: &IUIAutomationTreeWalker,
+        el: &IUIAutomationElement,
+        id: &str,
+        parent_id: Option<String>,
+        depth: usize,
+        max_depth: usize,
+        max_nodes: usize,
+        count: &mut usize,
+    ) -> UiElementNode {
+        *count += 1;
+        let name = unsafe { el.CurrentName() }
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        let automation_id = unsafe { el.CurrentAutomationId() }
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        let class_name = unsafe { el.CurrentClassName() }
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        let control_type = unsafe { el.CurrentControlType() }
+            .map(control_type_name)
+            .unwrap_or("Unknown")
+            .to_string();
+        let bounding_rect = unsafe { el.CurrentBoundingRectangle() }
+            .map(|r| RectI32::new(r.left, r.top, r.right, r.bottom))
+            .unwrap_or_default();
+        let enabled = unsafe { el.CurrentIsEnabled() }
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+        let offscreen = unsafe { el.CurrentIsOffscreen() }
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+
+        let mut supported_patterns = Vec::new();
+        let mut value = None;
+        let mut toggle_state = None;
+
+        if unsafe { el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
+            .is_ok()
+        {
+            supported_patterns.push("Invoke".to_string());
+        }
+        if let Ok(vp) =
+            unsafe { el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+        {
+            supported_patterns.push("Value".to_string());
+            if let Ok(v) = unsafe { vp.CurrentValue() } {
+                value = Some(v.to_string());
+            }
+        }
+        if let Ok(tp) =
+            unsafe { el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) }
+        {
+            supported_patterns.push("Toggle".to_string());
+            if let Ok(st) = unsafe { tp.CurrentToggleState() } {
+                let s = if st == ToggleState_On {
+                    "on"
+                } else if st == ToggleState_Off {
+                    "off"
+                } else if st == ToggleState_Indeterminate {
+                    "indeterminate"
+                } else {
+                    "unknown"
+                };
+                toggle_state = Some(s.to_string());
+            }
+        }
+        if unsafe {
+            el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                UIA_ExpandCollapsePatternId,
+            )
+        }
+        .is_ok()
+        {
+            supported_patterns.push("ExpandCollapse".to_string());
+        }
+        if unsafe { el.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) }
+            .is_ok()
+        {
+            supported_patterns.push("Scroll".to_string());
+        }
+        if unsafe {
+            el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+        }
+        .is_ok()
+        {
+            supported_patterns.push("SelectionItem".to_string());
+        }
+
+        let mut children = Vec::new();
+        if depth < max_depth && *count < max_nodes {
+            if let Ok(mut child) = unsafe { walker.GetFirstChildElement(el) } {
+                let mut idx = 0usize;
+                loop {
+                    if *count >= max_nodes {
+                        break;
+                    }
+                    let child_id = format!("{id}.{idx}");
+                    children.push(Self::build_node(
+                        walker,
+                        &child,
+                        &child_id,
+                        Some(id.to_string()),
+                        depth + 1,
+                        max_depth,
+                        max_nodes,
+                        count,
+                    ));
+                    idx += 1;
+                    match unsafe { walker.GetNextSiblingElement(&child) } {
+                        Ok(next) => child = next,
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+
+        UiElementNode {
+            element_id: id.to_string(),
+            name,
+            control_type,
+            automation_id,
+            class_name,
+            bounding_rect,
+            enabled,
+            offscreen,
+            value,
+            toggle_state,
+            supported_patterns,
+            parent_id,
+            children,
+        }
+    }
+
+    fn locate_element(
+        uia: &IUIAutomation,
+        window: &WindowInfo,
+        element_id: &str,
+    ) -> Result<IUIAutomationElement, CoreError> {
+        let hwnd = u64_to_hwnd(window.hwnd);
+        let root = unsafe { uia.ElementFromHandle(hwnd) }.map_err(|e| {
+            CoreError::BackendExecutionFailed {
+                backend: "ui_automation".into(),
+                message: format!("ElementFromHandle failed: {e}"),
+            }
+        })?;
+        let walker = unsafe { uia.ControlViewWalker() }.map_err(|e| {
+            CoreError::BackendExecutionFailed {
+                backend: "ui_automation".into(),
+                message: format!("ControlViewWalker failed: {e}"),
+            }
+        })?;
+
+        if let Some(path) = element_id.strip_prefix("uia:") {
+            let mut segments = path.split('.');
+            let first = segments.next();
+            if first != Some("0") {
+                return Err(CoreError::BackendExecutionFailed {
+                    backend: "ui_automation".into(),
+                    message: format!("invalid uia path '{element_id}'"),
+                });
+            }
+            let mut current = root;
+            for seg in segments {
+                let target_idx: usize = seg.parse().map_err(|_| {
+                    CoreError::BackendExecutionFailed {
+                        backend: "ui_automation".into(),
+                        message: format!("invalid uia path index '{seg}' in '{element_id}'"),
+                    }
+                })?;
+                let mut child = unsafe { walker.GetFirstChildElement(&current) }.map_err(|_| {
+                    CoreError::BackendExecutionFailed {
+                        backend: "ui_automation".into(),
+                        message: format!("element '{element_id}' not found (no children)"),
+                    }
+                })?;
+                for _ in 0..target_idx {
+                    child = unsafe { walker.GetNextSiblingElement(&child) }.map_err(|_| {
+                        CoreError::BackendExecutionFailed {
+                            backend: "ui_automation".into(),
+                            message: format!("element '{element_id}' sibling index out of range"),
+                        }
+                    })?;
+                }
+                current = child;
+            }
+            return Ok(current);
+        }
+
+        // Also allow locating by `aid:<automation_id>` or `name:<name>` via BFS.
+        let (match_aid, target_val) = if let Some(aid) = element_id.strip_prefix("aid:") {
+            (true, aid)
+        } else if let Some(nm) = element_id.strip_prefix("name:") {
+            (false, nm)
+        } else {
+            return Err(CoreError::BackendExecutionFailed {
+                backend: "ui_automation".into(),
+                message: format!(
+                    "unsupported element_id '{element_id}' (expected 'uia:0...', 'aid:...', or 'name:...')"
+                ),
+            });
+        };
+
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(root);
+        let mut visited = 0usize;
+        while let Some(el) = queue.pop_front() {
+            visited += 1;
+            if visited > 512 {
+                break;
+            }
+            let candidate = if match_aid {
+                unsafe { el.CurrentAutomationId() }
+                    .map(|b| b.to_string())
+                    .unwrap_or_default()
+            } else {
+                unsafe { el.CurrentName() }
+                    .map(|b| b.to_string())
+                    .unwrap_or_default()
+            };
+            if candidate == target_val {
+                return Ok(el);
+            }
+            if let Ok(mut child) = unsafe { walker.GetFirstChildElement(&el) } {
+                loop {
+                    queue.push_back(child.clone());
+                    match unsafe { walker.GetNextSiblingElement(&child) } {
+                        Ok(next) => child = next,
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        Err(CoreError::BackendExecutionFailed {
+            backend: "ui_automation".into(),
+            message: format!("UI element '{element_id}' not found"),
+        })
+    }
+}
+
+impl InputBackend for UiAutomationBackend {
+    fn kind(&self) -> BackendKind {
+        BackendKind::UiAutomation
+    }
+
+    fn capabilities(&self, _window: &WindowInfo) -> BackendCapabilities {
+        BackendCapabilities {
+            kind: BackendKind::UiAutomation,
+            supported_ops: vec![AllowedOp::InvokeElement, AllowedOp::ReadUiTree],
+            non_interfering: true,
+            supports_unicode_text: true,
+            supports_background_window: true,
+            notes: vec![
+                "Executes UI Automation patterns (Invoke, Value, Toggle, ExpandCollapse, Scroll, SelectionItem) without SetFocus".into(),
+            ],
+        }
+    }
+
+    fn execute(
+        &self,
+        window: &WindowInfo,
+        action: &InputAction,
+    ) -> Result<ExecutionOutcome, CoreError> {
+        let InputAction::InvokeElement {
+            element_id,
+            element_action,
+        } = action
+        else {
+            return Err(CoreError::NoCompatibleBackend {
+                reason: "ui_automation handles invoke_element actions".into(),
+            });
+        };
+
+        let start = Instant::now();
+        let before_cursor = get_physical_cursor_pos();
+        let before_fg = get_foreground_hwnd();
+
+        let (_guard, uia) = Self::create_uia()?;
+        let el = Self::locate_element(&uia, window, element_id)?;
+
+        let evidence = match element_action {
+            ElementAction::Invoke => {
+                let pat = unsafe {
+                    el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                }
+                .map_err(|e| CoreError::BackendExecutionFailed {
+                    backend: "ui_automation".into(),
+                    message: format!("element '{element_id}' does not support InvokePattern: {e}"),
+                })?;
+                unsafe { pat.Invoke() }.map_err(|e| CoreError::BackendExecutionFailed {
+                    backend: "ui_automation".into(),
+                    message: format!("InvokePattern.Invoke failed: {e}"),
+                })?;
+                "uia_invoke_succeeded".to_string()
+            }
+            ElementAction::SetValue { value } => {
+                let pat = unsafe {
+                    el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                }
+                .map_err(|e| CoreError::BackendExecutionFailed {
+                    backend: "ui_automation".into(),
+                    message: format!("element '{element_id}' does not support ValuePattern: {e}"),
+                })?;
+                let bstr = BSTR::from(value.as_str());
+                unsafe { pat.SetValue(&bstr) }.map_err(|e| CoreError::BackendExecutionFailed {
+                    backend: "ui_automation".into(),
+                    message: format!("ValuePattern.SetValue failed: {e}"),
+                })?;
+                let readback = unsafe { pat.CurrentValue() }.map(|b| b.to_string()).ok();
+                if readback.as_deref() == Some(value.as_str()) {
+                    "uia_value_verified_readback".to_string()
+                } else {
+                    "uia_set_value_dispatched".to_string()
+                }
+            }
+            ElementAction::Toggle => {
+                let pat = unsafe {
+                    el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                }
+                .map_err(|e| CoreError::BackendExecutionFailed {
+                    backend: "ui_automation".into(),
+                    message: format!("element '{element_id}' does not support TogglePattern: {e}"),
+                })?;
+                let before_state = unsafe { pat.CurrentToggleState() }.ok();
+                unsafe { pat.Toggle() }.map_err(|e| CoreError::BackendExecutionFailed {
+                    backend: "ui_automation".into(),
+                    message: format!("TogglePattern.Toggle failed: {e}"),
+                })?;
+                let after_state = unsafe { pat.CurrentToggleState() }.ok();
+                if before_state != after_state {
+                    "uia_toggle_state_changed".to_string()
+                } else {
+                    "uia_toggle_dispatched".to_string()
+                }
+            }
+            ElementAction::Expand => {
+                let pat = unsafe {
+                    el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                        UIA_ExpandCollapsePatternId,
+                    )
+                }
+                .map_err(|e| CoreError::BackendExecutionFailed {
+                    backend: "ui_automation".into(),
+                    message: format!("ExpandCollapsePattern unavailable: {e}"),
+                })?;
+                unsafe { pat.Expand() }.map_err(|e| CoreError::BackendExecutionFailed {
+                    backend: "ui_automation".into(),
+                    message: format!("Expand failed: {e}"),
+                })?;
+                "uia_expand_succeeded".to_string()
+            }
+            ElementAction::Collapse => {
+                let pat = unsafe {
+                    el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                        UIA_ExpandCollapsePatternId,
+                    )
+                }
+                .map_err(|e| CoreError::BackendExecutionFailed {
+                    backend: "ui_automation".into(),
+                    message: format!("ExpandCollapsePattern unavailable: {e}"),
+                })?;
+                unsafe { pat.Collapse() }.map_err(|e| CoreError::BackendExecutionFailed {
+                    backend: "ui_automation".into(),
+                    message: format!("Collapse failed: {e}"),
+                })?;
+                "uia_collapse_succeeded".to_string()
+            }
+            ElementAction::Scroll {
+                vertical,
+                horizontal,
+            } => {
+                let pat = unsafe {
+                    el.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+                }
+                .map_err(|e| CoreError::BackendExecutionFailed {
+                    backend: "ui_automation".into(),
+                    message: format!("ScrollPattern unavailable: {e}"),
+                })?;
+                let h = match *horizontal {
+                    x if x <= -2 => ScrollAmount_LargeDecrement,
+                    -1 => ScrollAmount_SmallDecrement,
+                    0 => ScrollAmount_NoAmount,
+                    1 => ScrollAmount_SmallIncrement,
+                    _ => ScrollAmount_LargeIncrement,
+                };
+                let v = match *vertical {
+                    y if y <= -2 => ScrollAmount_LargeDecrement,
+                    -1 => ScrollAmount_SmallDecrement,
+                    0 => ScrollAmount_NoAmount,
+                    1 => ScrollAmount_SmallIncrement,
+                    _ => ScrollAmount_LargeIncrement,
+                };
+                unsafe { pat.Scroll(h, v) }.map_err(|e| CoreError::BackendExecutionFailed {
+                    backend: "ui_automation".into(),
+                    message: format!("Scroll failed: {e}"),
+                })?;
+                "uia_scroll_succeeded".to_string()
+            }
+            ElementAction::Select => {
+                let pat = unsafe {
+                    el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                        UIA_SelectionItemPatternId,
+                    )
+                }
+                .map_err(|e| CoreError::BackendExecutionFailed {
+                    backend: "ui_automation".into(),
+                    message: format!("SelectionItemPattern unavailable: {e}"),
+                })?;
+                unsafe { pat.Select() }.map_err(|e| CoreError::BackendExecutionFailed {
+                    backend: "ui_automation".into(),
+                    message: format!("Select failed: {e}"),
+                })?;
+                "uia_select_succeeded".to_string()
+            }
+        };
+
+        let after_cursor = get_physical_cursor_pos();
+        let after_fg = get_foreground_hwnd();
+        let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+        let verification = if evidence.contains("verified") || evidence.contains("changed") {
+            VerificationStatus::Verified { evidence }
+        } else {
+            VerificationStatus::Unverified {
+                reason: format!("{evidence}; awaiting external verification"),
+            }
+        };
+
+        Ok(ExecutionOutcome {
+            backend: BackendKind::UiAutomation,
+            dispatched: true,
+            verification,
+            side_effects: SideEffectReport {
+                moved_physical_cursor: before_cursor != after_cursor,
+                changed_foreground_window: before_fg != after_fg,
+                modified_clipboard: false,
+                dispatched_to_target: true,
+                may_have_executed: true,
+            },
+            latency_ms,
+        })
+    }
+}
+
+#[allow(non_upper_case_globals)]
+fn control_type_name(id: UIA_CONTROLTYPE_ID) -> &'static str {
+    match id {
+        UIA_ButtonControlTypeId => "Button",
+        UIA_CheckBoxControlTypeId => "CheckBox",
+        UIA_ComboBoxControlTypeId => "ComboBox",
+        UIA_DocumentControlTypeId => "Document",
+        UIA_EditControlTypeId => "Edit",
+        UIA_GroupControlTypeId => "Group",
+        UIA_HyperlinkControlTypeId => "Hyperlink",
+        UIA_ImageControlTypeId => "Image",
+        UIA_ListControlTypeId => "List",
+        UIA_ListItemControlTypeId => "ListItem",
+        UIA_MenuBarControlTypeId => "MenuBar",
+        UIA_MenuControlTypeId => "Menu",
+        UIA_MenuItemControlTypeId => "MenuItem",
+        UIA_PaneControlTypeId => "Pane",
+        UIA_RadioButtonControlTypeId => "RadioButton",
+        UIA_ScrollBarControlTypeId => "ScrollBar",
+        UIA_SliderControlTypeId => "Slider",
+        UIA_StatusBarControlTypeId => "StatusBar",
+        UIA_TabControlTypeId => "Tab",
+        UIA_TabItemControlTypeId => "TabItem",
+        UIA_TextControlTypeId => "Text",
+        UIA_TitleBarControlTypeId => "TitleBar",
+        UIA_ToolBarControlTypeId => "ToolBar",
+        UIA_TreeControlTypeId => "Tree",
+        UIA_TreeItemControlTypeId => "TreeItem",
+        UIA_WindowControlTypeId => "Window",
+        _ => "Control",
+    }
+}

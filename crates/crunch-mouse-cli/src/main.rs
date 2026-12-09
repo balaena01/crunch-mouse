@@ -1,0 +1,312 @@
+mod demo;
+mod probe;
+
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use clap::{Parser, Subcommand};
+use crunch_mouse_core::OperationMode;
+use crunch_mouse_mcp::{serve_stdio, spawn_loopback_http};
+use crunch_mouse_win32::{RuntimeConfig, Win32Runtime};
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "crunch-mouse",
+    version,
+    about = "Windows-native Multi-Agent Computer Use Engine with non-interfering virtual cursors"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Start the MCP JSON-RPC 2.0 server over stdio (and optionally loopback-only HTTP)
+    Mcp {
+        /// Disable transparent virtual cursor overlay
+        #[arg(long)]
+        no_overlay: bool,
+        /// Disable global emergency-stop hotkey registration
+        #[arg(long)]
+        no_hotkey: bool,
+        /// Optional loopback-only (127.0.0.1) HTTP JSON-RPC port (disabled by default)
+        #[arg(long)]
+        http_port: Option<u16>,
+        /// Bearer token required when --http-port is enabled (or CRUNCH_MOUSE_TOKEN env)
+        #[arg(long)]
+        auth_token: Option<String>,
+    },
+    /// Run Phase 0 empirical technical verification and non-interference probe
+    Probe {
+        /// Emit machine-readable JSON report
+        #[arg(long)]
+        json: bool,
+        /// Optional directory to save diagnostic PNG captures (e.g. $CRUNCH_SCRATCH)
+        #[arg(long)]
+        save_artifacts_dir: Option<PathBuf>,
+    },
+    /// Run a live visual multi-agent demo with up to 4 concurrent virtual cursors and MCP check
+    Demo {
+        /// Duration in seconds before clean auto-exit (1..=120)
+        #[arg(long, default_value_t = 15)]
+        seconds: u64,
+        /// Number of concurrent virtual cursors / test windows (1..=4)
+        #[arg(long, default_value_t = 4)]
+        agents: usize,
+        /// Skip the live child-process MCP stdio JSON-RPC round-trip check
+        #[arg(long)]
+        no_mcp_check: bool,
+    },
+    /// List operable Windows top-level windows and inferred input backends
+    Windows {
+        /// Include invisible / tool windows
+        #[arg(long)]
+        all: bool,
+        /// Emit JSON instead of a table
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn main() {
+    // Log exclusively to stderr so stdout stays 100% clean for MCP JSON-RPC framing.
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
+        )
+        .with_writer(io::stderr)
+        .init();
+
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Mcp {
+            no_overlay,
+            no_hotkey,
+            http_port,
+            auth_token,
+        } => {
+            let runtime = Arc::new(Win32Runtime::new(RuntimeConfig {
+                mode: OperationMode::StrictIsolated,
+                enable_overlay: !no_overlay,
+                enable_hotkey: !no_hotkey,
+                ..Default::default()
+            }));
+
+            if let Some(port) = http_port {
+                let effective_token = auth_token
+                    .or_else(|| std::env::var("CRUNCH_MOUSE_TOKEN").ok())
+                    .filter(|t| !t.trim().is_empty());
+                let Some(token) = effective_token else {
+                    eprintln!(
+                        "error: --http-port requires --auth-token or CRUNCH_MOUSE_TOKEN (FR-028)"
+                    );
+                    std::process::exit(2);
+                };
+                match spawn_loopback_http(Arc::clone(&runtime), port, token) {
+                    Ok(addr) => {
+                        eprintln!("crunch-mouse loopback HTTP listening on http://{addr}");
+                    }
+                    Err(e) => {
+                        eprintln!("error: failed to start loopback HTTP server: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+
+            let stdin = io::stdin();
+            let stdout = io::stdout();
+            if let Err(e) = serve_stdio(&runtime, stdin.lock(), stdout.lock()) {
+                eprintln!("crunch-mouse mcp stdio error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Commands::Probe {
+            json,
+            save_artifacts_dir,
+        } => match probe::run_phase0_probe(save_artifacts_dir) {
+            Ok(report) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    );
+                } else {
+                    print_human_probe_report(&report);
+                }
+            }
+            Err(e) => {
+                eprintln!("probe failed: {e}");
+                std::process::exit(1);
+            }
+        },
+        Commands::Demo {
+            seconds,
+            agents,
+            no_mcp_check,
+        } => {
+            if let Err(e) = demo::run_live_demo(seconds, agents, !no_mcp_check) {
+                eprintln!("demo failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        Commands::Windows { all, json } => {
+            let runtime = Win32Runtime::new(RuntimeConfig {
+                mode: OperationMode::StrictIsolated,
+                enable_overlay: false,
+                enable_hotkey: false,
+                ..Default::default()
+            });
+            let list = runtime.list_windows(all);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list).unwrap_or_default());
+            } else {
+                println!(
+                    "{:<34} {:<18} {:<6} {:<5} {:<24} TITLE",
+                    "WINDOW_ID", "APP", "DPI", "MIN", "BACKENDS"
+                );
+                for w in &list {
+                    let backends: Vec<String> = w
+                        .available_backends
+                        .iter()
+                        .map(|b| format!("{b:?}"))
+                        .collect();
+                    let title: String = w.title.chars().take(48).collect();
+                    println!(
+                        "{:<34} {:<18} {:<6} {:<5} {:<24} {}",
+                        w.canonical_id,
+                        truncate(&w.app_name, 17),
+                        w.dpi,
+                        if w.minimized { "yes" } else { "no" },
+                        truncate(&backends.join(","), 23),
+                        title
+                    );
+                }
+                println!("\nTotal windows: {}", list.len());
+            }
+        }
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max.saturating_sub(1)).collect::<String>() + "…"
+    }
+}
+
+fn print_human_probe_report(r: &probe::ProbeReport) {
+    println!("=== crunch-mouse Phase 0 Empirical Probe ===");
+    println!(
+        "Monitors: {} | Hotkey registered: {}",
+        r.monitors.len(),
+        r.hotkey_registered
+    );
+    for m in &r.monitors {
+        println!(
+            "  - {} ({}x{} at {},{} DPI {}x{} primary={})",
+            m.id,
+            m.rect.width(),
+            m.rect.height(),
+            m.rect.left,
+            m.rect.top,
+            m.dpi_x,
+            m.dpi_y,
+            m.is_primary
+        );
+    }
+    println!("\n[1] Virtual Cursor Overlay");
+    println!(
+        "  concurrent_cursors={} frames={} avg={:.3}ms p95={:.3}ms max={:.3}ms (~{:.1} FPS cap)",
+        r.overlay.concurrent_cursors,
+        r.overlay.frames_rendered,
+        r.overlay.avg_frame_ms,
+        r.overlay.p95_frame_ms,
+        r.overlay.max_frame_ms,
+        r.overlay.theoretical_max_fps
+    );
+    println!(
+        "  idle_cpu={:.3}% occluded_hidden={} cursor_drifts={} focus_steals={}",
+        r.overlay.idle_cpu_percent,
+        r.overlay.occluded_hidden_verified,
+        r.overlay.cursor_drift_count,
+        r.overlay.focus_steal_count
+    );
+    println!("\n[2] PostMessage Background Input");
+    println!(
+        "  samples={} p50={:.3}ms p95={:.3}ms max={:.3}ms",
+        r.post_message.samples,
+        r.post_message.p50_latency_ms,
+        r.post_message.p95_latency_ms,
+        r.post_message.max_latency_ms
+    );
+    println!(
+        "  clicks={} right={} dbl={} drags={} scroll=({},{}) enter_key={} unicode_match={}",
+        r.post_message.left_clicks_received,
+        r.post_message.right_clicks_received,
+        r.post_message.double_clicks_received,
+        r.post_message.drags_received,
+        r.post_message.scroll_x_received,
+        r.post_message.scroll_y_received,
+        r.post_message.enter_key_delivered,
+        r.post_message.unicode_text_matched
+    );
+    println!(
+        "  cursor_drifts={} focus_steals={}",
+        r.post_message.cursor_drift_count, r.post_message.focus_steal_count
+    );
+    println!("\n[3] UI Automation");
+    println!(
+        "  tree_ms={:.3}ms elements={} invoke={}({:.3}ms) toggle={}({:.3}ms) set_value={}({:.3}ms)",
+        r.ui_automation.tree_extract_ms,
+        r.ui_automation.element_count,
+        r.ui_automation.invoke_button_verified,
+        r.ui_automation.invoke_latency_ms,
+        r.ui_automation.toggle_checkbox_verified,
+        r.ui_automation.toggle_latency_ms,
+        r.ui_automation.set_value_verified,
+        r.ui_automation.set_value_latency_ms
+    );
+    println!(
+        "  cursor_drifts={} focus_steals={}",
+        r.ui_automation.cursor_drift_count, r.ui_automation.focus_steal_count
+    );
+    println!("\n[4] Window Capture & Stale Snapshot");
+    println!(
+        "  normal={} ({:.3}ms, {} bytes) | occluded={} ({:.3}ms, target_pixels_ok={})",
+        r.capture.normal_capture_method,
+        r.capture.normal_capture_ms,
+        r.capture.normal_png_bytes,
+        r.capture.occluded_capture_method,
+        r.capture.occluded_capture_ms,
+        r.capture.occluded_captured_target_not_occluder
+    );
+    println!(
+        "  minimized_status={} | stale_snapshot_rejected={} ({})",
+        r.capture.minimized_status,
+        r.capture.stale_snapshot_rejected,
+        r.capture.stale_snapshot_error
+    );
+    println!(
+        "\n[5] Non-Interference Summary: drifts={} focus_steals={} out_of_target={}",
+        r.non_interference.total_physical_cursor_drifts,
+        r.non_interference.total_focus_steals,
+        r.non_interference.out_of_target_inputs
+    );
+    println!("\n[6] Read-Only Live App Probes ({} apps found)", r.live_app_readonly_probes.len());
+    for p in &r.live_app_readonly_probes {
+        println!(
+            "  - {:<14} ({:<16}) class={:<28} dpi={} uia_ok={} nodes_d2={} ({:.2}ms)",
+            p.category,
+            p.app_name,
+            truncate(&p.class_name, 27),
+            p.dpi,
+            p.uia_root_ok,
+            p.uia_element_count_depth2,
+            p.uia_probe_ms
+        );
+    }
+}

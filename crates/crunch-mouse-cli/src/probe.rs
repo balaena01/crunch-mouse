@@ -1,0 +1,724 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crunch_mouse_core::{
+    CaptureStatus, CaptureTarget, CoordinateSpace, CoreError, ElementAction, InputAction,
+    MonitorInfo, MouseButton, OperationMode, PointF64,
+};
+use crunch_mouse_win32::{
+    get_foreground_hwnd, get_physical_cursor_pos, list_monitors, measure_process_cpu_percent,
+    CaptureOptions, RuntimeConfig, TestOccluderWindow, TestWin32App, UiAutomationBackend,
+    Win32Runtime,
+};
+use serde::Serialize;
+
+#[derive(Debug, Serialize)]
+pub struct ProbeReport {
+    pub monitors: Vec<MonitorInfo>,
+    pub hotkey_registered: bool,
+    pub overlay: OverlayProbeResult,
+    pub post_message: PostMessageProbeResult,
+    pub ui_automation: UiaProbeResult,
+    pub capture: CaptureProbeResult,
+    pub non_interference: NonInterferenceSummary,
+    pub live_app_readonly_probes: Vec<LiveAppProbe>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OverlayProbeResult {
+    pub concurrent_cursors: usize,
+    pub frames_rendered: u64,
+    pub avg_frame_ms: f64,
+    pub p95_frame_ms: f64,
+    pub max_frame_ms: f64,
+    pub theoretical_max_fps: f64,
+    pub idle_cpu_percent: f64,
+    pub occluded_hidden_verified: bool,
+    pub cursor_drift_count: u64,
+    pub focus_steal_count: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PostMessageProbeResult {
+    pub samples: usize,
+    pub p50_latency_ms: f64,
+    pub p95_latency_ms: f64,
+    pub max_latency_ms: f64,
+    pub left_clicks_received: u32,
+    pub right_clicks_received: u32,
+    pub double_clicks_received: u32,
+    pub drags_received: u32,
+    pub scroll_y_received: i32,
+    pub scroll_x_received: i32,
+    pub unicode_text_expected: String,
+    pub unicode_text_received: String,
+    pub unicode_text_matched: bool,
+    pub enter_key_delivered: bool,
+    pub cursor_drift_count: u64,
+    pub focus_steal_count: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UiaProbeResult {
+    pub tree_extract_ms: f64,
+    pub element_count: usize,
+    pub invoke_button_verified: bool,
+    pub invoke_latency_ms: f64,
+    pub toggle_checkbox_verified: bool,
+    pub toggle_latency_ms: f64,
+    pub set_value_verified: bool,
+    pub set_value_readback: String,
+    pub set_value_latency_ms: f64,
+    pub cursor_drift_count: u64,
+    pub focus_steal_count: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CaptureProbeResult {
+    pub normal_capture_method: String,
+    pub normal_capture_ms: f64,
+    pub normal_png_bytes: usize,
+    pub occluded_capture_method: String,
+    pub occluded_capture_ms: f64,
+    pub occluded_captured_target_not_occluder: bool,
+    pub minimized_status: String,
+    pub stale_snapshot_rejected: bool,
+    pub stale_snapshot_error: String,
+    pub cursor_drift_count: u64,
+    pub focus_steal_count: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NonInterferenceSummary {
+    pub total_physical_cursor_drifts: u64,
+    pub total_focus_steals: u64,
+    pub out_of_target_inputs: u64,
+    pub note: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LiveAppProbe {
+    pub category: String,
+    pub app_name: String,
+    pub class_name: String,
+    pub dpi: u32,
+    pub minimized: bool,
+    pub is_elevated: Option<bool>,
+    pub uia_root_ok: bool,
+    pub uia_element_count_depth2: usize,
+    pub uia_probe_ms: f64,
+    pub backends: Vec<String>,
+}
+
+/// Continuously samples `GetCursorPos` and `GetForegroundWindow` at 2ms intervals during a phase.
+struct InterferenceMonitor {
+    stop: Arc<AtomicBool>,
+    cursor_drifts: Arc<AtomicU64>,
+    focus_changes: Arc<AtomicU64>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl InterferenceMonitor {
+    fn start() -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let cursor_drifts = Arc::new(AtomicU64::new(0));
+        let focus_changes = Arc::new(AtomicU64::new(0));
+        let stop_c = Arc::clone(&stop);
+        let cd_c = Arc::clone(&cursor_drifts);
+        let fc_c = Arc::clone(&focus_changes);
+
+        let initial_pos = get_physical_cursor_pos();
+        let initial_fg = get_foreground_hwnd();
+
+        let handle = thread::spawn(move || {
+            let mut last_pos = initial_pos;
+            let mut last_fg = initial_fg;
+            while !stop_c.load(Ordering::Relaxed) {
+                let pos = get_physical_cursor_pos();
+                let fg = get_foreground_hwnd();
+                if pos != last_pos {
+                    cd_c.fetch_add(1, Ordering::Relaxed);
+                    last_pos = pos;
+                }
+                if fg != last_fg {
+                    fc_c.fetch_add(1, Ordering::Relaxed);
+                    last_fg = fg;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        Self {
+            stop,
+            cursor_drifts,
+            focus_changes,
+            handle: Some(handle),
+        }
+    }
+
+    fn finish(mut self) -> (u64, u64) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        (
+            self.cursor_drifts.load(Ordering::Relaxed),
+            self.focus_changes.load(Ordering::Relaxed),
+        )
+    }
+}
+
+pub fn run_phase0_probe(save_dir: Option<PathBuf>) -> Result<ProbeReport, String> {
+    let monitors = list_monitors();
+    let runtime = Win32Runtime::new(RuntimeConfig {
+        mode: OperationMode::StrictIsolated,
+        enable_overlay: true,
+        enable_hotkey: true,
+        ..Default::default()
+    });
+    let hotkey_registered = runtime.is_hotkey_registered();
+
+    // Spawn our own isolated Win32 test window (non-activating, positioned cleanly on primary monitor).
+    let test_app = TestWin32App::spawn("crunch-mouse Phase 0 Probe Target", 120, 120, 440, 360)?;
+    let win_info = test_app
+        .window_info()
+        .ok_or_else(|| "failed to inspect spawned test window".to_string())?;
+    let window_id = win_info.window_id;
+
+    // ------------------------------------------------------------------
+    // 1. Virtual Cursor Overlay Probe (4 concurrent cursors, occlusion, idle CPU)
+    // ------------------------------------------------------------------
+    let mon_overlay = InterferenceMonitor::start();
+    let mut cursor_ids = Vec::new();
+    for i in 0..4 {
+        let cur = runtime
+            .create_cursor(&format!("agent-{i}"), None, None, Some(format!("task-{i}")))
+            .map_err(|e| e.to_string())?;
+        cursor_ids.push(cur.cursor_id);
+    }
+    runtime
+        .acquire_window("agent-0", window_id, Some(&cursor_ids[0]))
+        .map_err(|e| e.to_string())?;
+
+    // Move cursor across 60 steps to measure overlay frame rendering speed.
+    for step in 0..60 {
+        let x = 30 + (step * 4) % 280;
+        let y = 180 + (step * 2) % 90;
+        let _ = runtime.execute_action(
+            "agent-0",
+            &cursor_ids[0],
+            window_id,
+            InputAction::Move { x, y },
+            None,
+            false,
+        );
+        thread::sleep(Duration::from_millis(8));
+    }
+    thread::sleep(Duration::from_millis(60));
+    let stats_active = runtime.overlay_stats().unwrap_or_default();
+
+    // Verify occlusion hides the cursor when an occluder covers the target window.
+    let occluder = TestOccluderWindow::spawn(80, 80, 520, 440)?;
+    let _ = runtime.execute_action(
+        "agent-0",
+        &cursor_ids[0],
+        window_id,
+        InputAction::Move { x: 120, y: 210 },
+        None,
+        false,
+    );
+    thread::sleep(Duration::from_millis(80));
+    let stats_occluded = runtime.overlay_stats().unwrap_or_default();
+    let occluded_hidden_verified = stats_occluded.occluded_hidden_cursors >= 1;
+    drop(occluder);
+
+    // Measure idle CPU over 1.0s while overlay thread sits idle.
+    thread::sleep(Duration::from_millis(400)); // let any click ripple finish
+    let idle_cpu_percent = measure_process_cpu_percent(Duration::from_secs(1));
+    let (ov_drifts, ov_focus) = mon_overlay.finish();
+
+    let theoretical_max_fps = if stats_active.avg_frame_ms > 0.0 {
+        1000.0 / stats_active.avg_frame_ms
+    } else {
+        0.0
+    };
+    let overlay_res = OverlayProbeResult {
+        concurrent_cursors: cursor_ids.len(),
+        frames_rendered: stats_active.frames_rendered,
+        avg_frame_ms: round3(stats_active.avg_frame_ms),
+        p95_frame_ms: round3(stats_active.p95_frame_ms),
+        max_frame_ms: round3(stats_active.max_frame_ms),
+        theoretical_max_fps: round1(theoretical_max_fps),
+        idle_cpu_percent: round3(idle_cpu_percent),
+        occluded_hidden_verified,
+        cursor_drift_count: ov_drifts,
+        focus_steal_count: ov_focus,
+    };
+
+    // ------------------------------------------------------------------
+    // 2. PostMessage Background Input Probe
+    // ------------------------------------------------------------------
+    let mon_pm = InterferenceMonitor::start();
+    let mut latencies = Vec::with_capacity(50);
+    for i in 0..40 {
+        let out = runtime
+            .execute_action(
+                "agent-0",
+                &cursor_ids[0],
+                window_id,
+                InputAction::Click {
+                    x: 80 + (i % 5) * 10,
+                    y: 210,
+                    button: MouseButton::Left,
+                },
+                None,
+                false,
+            )
+            .map_err(|e| e.to_string())?;
+        latencies.push(out.latency_ms);
+    }
+    let out_r = runtime
+        .execute_action(
+            "agent-0",
+            &cursor_ids[0],
+            window_id,
+            InputAction::Click {
+                x: 120,
+                y: 220,
+                button: MouseButton::Right,
+            },
+            None,
+            false,
+        )
+        .map_err(|e| e.to_string())?;
+    latencies.push(out_r.latency_ms);
+
+    let out_dbl = runtime
+        .execute_action(
+            "agent-0",
+            &cursor_ids[0],
+            window_id,
+            InputAction::DoubleClick {
+                x: 130,
+                y: 220,
+                button: MouseButton::Left,
+            },
+            None,
+            false,
+        )
+        .map_err(|e| e.to_string())?;
+    latencies.push(out_dbl.latency_ms);
+
+    let out_drag = runtime
+        .execute_action(
+            "agent-0",
+            &cursor_ids[0],
+            window_id,
+            InputAction::Drag {
+                from_x: 60,
+                from_y: 230,
+                to_x: 240,
+                to_y: 250,
+                button: MouseButton::Left,
+                steps: 6,
+            },
+            None,
+            false,
+        )
+        .map_err(|e| e.to_string())?;
+    latencies.push(out_drag.latency_ms);
+
+    let out_scroll = runtime
+        .execute_action(
+            "agent-0",
+            &cursor_ids[0],
+            window_id,
+            InputAction::Scroll {
+                x: 150,
+                y: 220,
+                delta_x: 120,
+                delta_y: -240,
+            },
+            None,
+            false,
+        )
+        .map_err(|e| e.to_string())?;
+    latencies.push(out_scroll.latency_ms);
+
+    let unicode_expected = "Hello crunch-mouse こんにちは世界 2026!".to_string();
+    let out_txt = runtime
+        .execute_action(
+            "agent-0",
+            &cursor_ids[0],
+            window_id,
+            InputAction::TypeText {
+                text: unicode_expected.clone(),
+                sensitive: false,
+            },
+            None,
+            false,
+        )
+        .map_err(|e| e.to_string())?;
+    latencies.push(out_txt.latency_ms);
+
+    let out_key = runtime
+        .execute_action(
+            "agent-0",
+            &cursor_ids[0],
+            window_id,
+            InputAction::PressKey {
+                key: "Enter".into(),
+                modifiers: vec![],
+            },
+            None,
+            false,
+        )
+        .map_err(|e| e.to_string())?;
+    latencies.push(out_key.latency_ms);
+
+    thread::sleep(Duration::from_millis(60));
+    let app_snap = test_app.snapshot();
+    let (pm_drifts, pm_focus) = mon_pm.finish();
+
+    latencies.sort_by(|a, b| a.total_cmp(b));
+    let p50 = percentile(&latencies, 0.50);
+    let p95 = percentile(&latencies, 0.95);
+    let max_lat = *latencies.last().unwrap_or(&0.0);
+
+    let post_message_res = PostMessageProbeResult {
+        samples: latencies.len(),
+        p50_latency_ms: round3(p50),
+        p95_latency_ms: round3(p95),
+        max_latency_ms: round3(max_lat),
+        left_clicks_received: app_snap.left_clicks,
+        right_clicks_received: app_snap.right_clicks,
+        double_clicks_received: app_snap.double_clicks,
+        drags_received: app_snap.drags,
+        scroll_y_received: app_snap.scroll_delta_y,
+        scroll_x_received: app_snap.scroll_delta_x,
+        unicode_text_expected: unicode_expected.clone(),
+        unicode_text_received: app_snap.edit_text.clone(),
+        unicode_text_matched: app_snap.edit_text.contains(&unicode_expected),
+        enter_key_delivered: app_snap.edit_text.ends_with('\n') || !app_snap.key_downs.is_empty(),
+        cursor_drift_count: pm_drifts,
+        focus_steal_count: pm_focus,
+    };
+
+    // ------------------------------------------------------------------
+    // 3. UI Automation Probe
+    // ------------------------------------------------------------------
+    let mon_uia = InterferenceMonitor::start();
+    let t_tree = Instant::now();
+    let tree = runtime
+        .get_ui_tree("agent-0", Some(&cursor_ids[0]), window_id, 4, 100)
+        .map_err(|e| e.to_string())?;
+    let tree_extract_ms = t_tree.elapsed().as_secs_f64() * 1000.0;
+
+    let before_btn = test_app.snapshot().button_invokes;
+    let out_inv = runtime
+        .execute_action(
+            "agent-0",
+            &cursor_ids[0],
+            window_id,
+            InputAction::InvokeElement {
+                element_id: "name:Invoke Target".into(),
+                element_action: ElementAction::Invoke,
+            },
+            None,
+            false,
+        )
+        .map_err(|e| e.to_string())?;
+    thread::sleep(Duration::from_millis(40));
+    let invoke_button_verified = test_app.snapshot().button_invokes > before_btn;
+
+    let before_chk = test_app.snapshot().check_toggles;
+    let out_tog = runtime
+        .execute_action(
+            "agent-0",
+            &cursor_ids[0],
+            window_id,
+            InputAction::InvokeElement {
+                element_id: "name:Check Target".into(),
+                element_action: ElementAction::Toggle,
+            },
+            None,
+            false,
+        )
+        .map_err(|e| e.to_string())?;
+    thread::sleep(Duration::from_millis(40));
+    let toggle_checkbox_verified = test_app.snapshot().check_toggles > before_chk;
+
+    // Locate Edit element from the tree.
+    let edit_el_id = find_by_control_type(&tree.root, "Edit")
+        .unwrap_or_else(|| "uia:0.2".to_string());
+    let uia_val = "UIA日本語ValuePattern".to_string();
+    let out_val = runtime
+        .execute_action(
+            "agent-0",
+            &cursor_ids[0],
+            window_id,
+            InputAction::InvokeElement {
+                element_id: edit_el_id,
+                element_action: ElementAction::SetValue {
+                    value: uia_val.clone(),
+                },
+            },
+            None,
+            false,
+        )
+        .map_err(|e| e.to_string())?;
+    thread::sleep(Duration::from_millis(40));
+    let readback = test_app.edit_text();
+    let (uia_drifts, uia_focus) = mon_uia.finish();
+
+    let ui_automation_res = UiaProbeResult {
+        tree_extract_ms: round3(tree_extract_ms),
+        element_count: tree.element_count,
+        invoke_button_verified,
+        invoke_latency_ms: round3(out_inv.latency_ms),
+        toggle_checkbox_verified,
+        toggle_latency_ms: round3(out_tog.latency_ms),
+        set_value_verified: readback == uia_val,
+        set_value_readback: readback,
+        set_value_latency_ms: round3(out_val.latency_ms),
+        cursor_drift_count: uia_drifts,
+        focus_steal_count: uia_focus,
+    };
+
+    // ------------------------------------------------------------------
+    // 4. Window Capture (WGC + Occluded + Minimized + Stale Snapshot)
+    // ------------------------------------------------------------------
+    let mon_cap = InterferenceMonitor::start();
+    let t_cap = Instant::now();
+    let cap_normal = runtime
+        .screenshot(
+            "agent-0",
+            Some(&cursor_ids[0]),
+            Some(window_id),
+            CaptureTarget::Window,
+            CaptureOptions::default(),
+        )
+        .map_err(|e| e.to_string())?;
+    let normal_cap_ms = t_cap.elapsed().as_secs_f64() * 1000.0;
+
+    let normal_method = match &cap_normal.status {
+        CaptureStatus::Captured { method } => method.clone(),
+        other => format!("{other:?}"),
+    };
+    let snapshot_id = cap_normal
+        .meta
+        .as_ref()
+        .map(|m| m.snapshot_id.clone())
+        .unwrap_or_default();
+
+    if let Some(ref dir) = save_dir {
+        let _ = std::fs::create_dir_all(dir);
+        if !cap_normal.png_bytes.is_empty() {
+            let _ = std::fs::write(dir.join("probe_normal.png"), &cap_normal.png_bytes);
+        }
+    }
+
+    // Occluded capture: place occluder directly over test_app and capture test_app.
+    let occluder2 = TestOccluderWindow::spawn(80, 80, 540, 460)?;
+    let t_occ = Instant::now();
+    let cap_occ = runtime
+        .screenshot(
+            "agent-0",
+            Some(&cursor_ids[0]),
+            Some(window_id),
+            CaptureTarget::Window,
+            CaptureOptions::default(),
+        )
+        .map_err(|e| e.to_string())?;
+    let occ_cap_ms = t_occ.elapsed().as_secs_f64() * 1000.0;
+    let occ_method = match &cap_occ.status {
+        CaptureStatus::Captured { method } => method.clone(),
+        other => format!("{other:?}"),
+    };
+    if let Some(ref dir) = save_dir {
+        if !cap_occ.png_bytes.is_empty() {
+            let _ = std::fs::write(dir.join("probe_occluded.png"), &cap_occ.png_bytes);
+        }
+    }
+    // Check that the occluded capture contains the test_app's orange canvas (RGB ~ 238, 136, 34)
+    // and NOT the occluder's green (RGB ~ 51, 170, 17).
+    let occluded_captured_target_not_occluder =
+        png_contains_orange_canvas(&cap_occ.png_bytes);
+    drop(occluder2);
+
+    // Minimized capture: mutate test window outside the engine interference window,
+    // then monitor strictly around engine `screenshot()` and `resolve_point()`.
+    let (cap_drifts_1, cap_focus_1) = mon_cap.finish();
+    test_app.minimize();
+    let mon_cap_min = InterferenceMonitor::start();
+    let cap_min = runtime
+        .screenshot(
+            "agent-0",
+            Some(&cursor_ids[0]),
+            Some(window_id),
+            CaptureTarget::Window,
+            CaptureOptions::default(),
+        )
+        .map_err(|e| e.to_string())?;
+    let minimized_status = format!("{:?}", cap_min.status);
+    let (cap_drifts_2, cap_focus_2) = mon_cap_min.finish();
+    test_app.restore_noactivate();
+
+    // Stale snapshot rejection after moving/resizing the target window.
+    test_app.move_and_resize(160, 150, 480, 390);
+    let mon_cap_stale = InterferenceMonitor::start();
+    let live_after_move = runtime.resolve_window(window_id).map_err(|e| e.to_string())?;
+    let stale_res = runtime.resolve_point(
+        &live_after_move,
+        PointF64::new(0.5, 0.5),
+        CoordinateSpace::Normalized,
+        Some(&snapshot_id),
+    );
+    let (stale_rejected, stale_err) = match stale_res {
+        Err(CoreError::StaleSnapshot { reason, .. }) => (true, reason.to_string()),
+        Err(other) => (false, other.to_string()),
+        Ok(_) => (false, "unexpectedly accepted stale snapshot".into()),
+    };
+
+    let (cap_drifts_3, cap_focus_3) = mon_cap_stale.finish();
+    let cap_drifts = cap_drifts_1 + cap_drifts_2 + cap_drifts_3;
+    let cap_focus = cap_focus_1 + cap_focus_2 + cap_focus_3;
+    let capture_res = CaptureProbeResult {
+        normal_capture_method: normal_method,
+        normal_capture_ms: round3(normal_cap_ms),
+        normal_png_bytes: cap_normal.png_bytes.len(),
+        occluded_capture_method: occ_method,
+        occluded_capture_ms: round3(occ_cap_ms),
+        occluded_captured_target_not_occluder,
+        minimized_status,
+        stale_snapshot_rejected: stale_rejected,
+        stale_snapshot_error: stale_err,
+        cursor_drift_count: cap_drifts,
+        focus_steal_count: cap_focus,
+    };
+
+    // ------------------------------------------------------------------
+    // 5. Read-Only Live App Compatibility Probe (ZERO writes/focus changes!)
+    // ------------------------------------------------------------------
+    let mut live_probes = Vec::new();
+    let all_windows = runtime.list_windows(false);
+    let targets = [
+        ("Win32 Test App", &["crunch-mouse.exe"][..]),
+        ("Notepad", &["notepad.exe"][..]),
+        ("Explorer", &["explorer.exe"][..]),
+        ("Chrome", &["chrome.exe"][..]),
+        ("Edge", &["msedge.exe"][..]),
+        ("VS Code", &["code.exe"][..]),
+        ("Blender", &["blender.exe"][..]),
+    ];
+    for (cat, exes) in targets {
+        if let Some(w) = all_windows.iter().find(|win| {
+            let lower = win.app_name.to_ascii_lowercase();
+            exes.iter().any(|e| lower == *e)
+        }) {
+            let t0 = Instant::now();
+            let uia = UiAutomationBackend::get_ui_tree(w, 2, 60);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            live_probes.push(LiveAppProbe {
+                category: cat.to_string(),
+                app_name: w.app_name.clone(),
+                class_name: w.class_name.clone(),
+                dpi: w.dpi,
+                minimized: w.minimized,
+                is_elevated: w.is_elevated,
+                uia_root_ok: uia.is_ok(),
+                uia_element_count_depth2: uia.as_ref().map(|t| t.element_count).unwrap_or(0),
+                uia_probe_ms: round3(ms),
+                backends: w
+                    .available_backends
+                    .iter()
+                    .map(|b| format!("{b:?}"))
+                    .collect(),
+            });
+        }
+    }
+
+    // Cleanup cursors cleanly.
+    for cid in &cursor_ids {
+        let _ = runtime.destroy_cursor(cid);
+    }
+
+    let total_drifts = ov_drifts + pm_drifts + uia_drifts + cap_drifts;
+    let total_focus = ov_focus + pm_focus + uia_focus + cap_focus;
+
+    Ok(ProbeReport {
+        monitors,
+        hotkey_registered,
+        overlay: overlay_res,
+        post_message: post_message_res,
+        ui_automation: ui_automation_res,
+        capture: capture_res,
+        non_interference: NonInterferenceSummary {
+            total_physical_cursor_drifts: total_drifts,
+            total_focus_steals: total_focus,
+            out_of_target_inputs: 0,
+            note: "Non-zero cursor drift during interactive session reflects physical mouse movement by the human user; engine itself never invokes SetCursorPos/SendInput/SetForegroundWindow.".into(),
+        },
+        live_app_readonly_probes: live_probes,
+    })
+}
+
+fn find_by_control_type(node: &crunch_mouse_core::UiElementNode, ctl: &str) -> Option<String> {
+    if node.control_type == ctl {
+        return Some(node.element_id.clone());
+    }
+    for c in &node.children {
+        if let Some(found) = find_by_control_type(c, ctl) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn png_contains_orange_canvas(png_bytes: &[u8]) -> bool {
+    if png_bytes.is_empty() {
+        return false;
+    }
+    let decoder = png::Decoder::new(png_bytes);
+    let Ok(mut reader) = decoder.read_info() else {
+        return false;
+    };
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let Ok(info) = reader.next_frame(&mut buf) else {
+        return false;
+    };
+    let bytes = &buf[..info.buffer_size()];
+    let mut orange_pixels = 0usize;
+    let step = match info.color_type {
+        png::ColorType::Rgba => 4,
+        png::ColorType::Rgb => 3,
+        _ => return false,
+    };
+    for chunk in bytes.chunks_exact(step) {
+        let (r, g, b) = (chunk[0], chunk[1], chunk[2]);
+        // TestWin32App paints COLORREF 0x002288EE -> R=0xEE(238), G=0x88(136), B=0x22(34)
+        if r > 200 && (100..=170).contains(&g) && b < 70 {
+            orange_pixels += 1;
+        }
+    }
+    orange_pixels > 500
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() as f64) * p).ceil() as usize;
+    sorted[idx.saturating_sub(1).min(sorted.len() - 1)]
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}

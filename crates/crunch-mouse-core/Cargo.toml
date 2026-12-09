@@ -1,0 +1,10 @@
+[package]
+name = "crunch-mouse-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core domain types, coordinate transforms, permission model, and state machine for crunch-mouse"
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
