@@ -825,7 +825,7 @@ fn phase3_character_png_badge_gm_assign_progress_and_atomic_handoff() {
     let wid = app.window_id().unwrap();
 
     // GM assigns window to Agent A with character PNG icon badge & task_id.
-    let (cur_a, _) = runtime
+    let (cur_a, assigned_win) = runtime
         .assign_window(
             "agent-a",
             wid,
@@ -842,6 +842,10 @@ fn phase3_character_png_badge_gm_assign_progress_and_atomic_handoff() {
         .unwrap();
     assert_eq!(cur_a.character_name.as_deref(), Some("Sakura"));
     assert_eq!(cur_a.task_id.as_deref(), Some("task-101"));
+    assert!(cur_a.visible);
+    let expected_cx = assigned_win.client_rect.left + assigned_win.client_rect.width() / 2;
+    let expected_cy = assigned_win.client_rect.top + assigned_win.client_rect.height() / 2;
+    assert_eq!(cur_a.position, PointI32::new(expected_cx, expected_cy));
 
     // Update task progress & render on overlay without stealing focus.
     let updated = runtime
@@ -924,6 +928,41 @@ fn phase3_character_png_badge_gm_assign_progress_and_atomic_handoff() {
     thread::sleep(Duration::from_millis(50));
     assert!(app.edit_text().contains("HandoffOK"));
 
+    // Verify old cursor is hidden and new cursor is visible after handoff.
+    let st_after_handoff = runtime.get_state();
+    let old_cur = st_after_handoff
+        .cursors
+        .iter()
+        .find(|c| c.cursor_id == cur_a.cursor_id)
+        .unwrap();
+    assert!(!old_cur.visible, "old owner cursor must be hidden after handoff");
+    assert_eq!(old_cur.target_window, None);
+    let new_cur = st_after_handoff
+        .cursors
+        .iter()
+        .find(|c| c.cursor_id == handoff.to_cursor_id)
+        .unwrap();
+    assert!(new_cur.visible, "new owner cursor must be visible after handoff");
+    assert_eq!(new_cur.target_window, Some(wid));
+
+    // Unassign window -> agent-b's cursor becomes hidden and overlay hides it too.
+    runtime.unassign_window("agent-b", wid).unwrap();
+    thread::sleep(Duration::from_millis(50));
+    let st_after_unassign = runtime.get_state();
+    let unassigned_cur = st_after_unassign
+        .cursors
+        .iter()
+        .find(|c| c.cursor_id == handoff.to_cursor_id)
+        .unwrap();
+    assert!(!unassigned_cur.visible, "unassigned cursor must be hidden");
+    assert_eq!(unassigned_cur.target_window, None);
+    if let Some(ov_stats) = runtime.overlay_stats() {
+        assert_eq!(
+            ov_stats.visible_cursors, 0,
+            "overlay must not render hidden cursors"
+        );
+    }
+
     // Verify WindowHandoff event and Lean4 kernel_mode in audit log.
     let evs = runtime.get_events(None, 100);
     assert!(evs
@@ -952,4 +991,600 @@ fn write_test_badge_png(path: &std::path::Path) {
     enc.set_depth(png::BitDepth::Eight);
     let mut writer = enc.write_header().unwrap();
     writer.write_image_data(&data).unwrap();
+}
+
+/// Spawns a tiny local loopback mock CDP server supporting `/json/list` and RFC 6455 WebSocket.
+fn spawn_mock_cdp_server() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    use base64::Engine as _;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock CDP");
+    let port = listener.local_addr().unwrap().port();
+    let seen_methods = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_clone = Arc::clone(&seen_methods);
+
+    // 1x1 valid PNG bytes for Page.captureScreenshot.
+    let mut png_bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png_bytes, 2, 2);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&[255u8; 16]).unwrap();
+    }
+    let png_b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+
+    thread::spawn(move || {
+        for stream_res in listener.incoming().take(16) {
+            let Ok(mut stream) = stream_res else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut req_buf = Vec::new();
+            let mut b = [0u8; 1];
+            while !req_buf.ends_with(b"\r\n\r\n") && req_buf.len() < 8192 {
+                if stream.read_exact(&mut b).is_err() {
+                    break;
+                }
+                req_buf.push(b[0]);
+            }
+            let req_str = String::from_utf8_lossy(&req_buf);
+            let first_line = req_str.lines().next().unwrap_or("");
+            if first_line.starts_with("GET /json/list") {
+                let body = serde_json::json!([{
+                    "id": "page-1",
+                    "title": "Mock Chrome Page",
+                    "type": "page",
+                    "url": "http://127.0.0.1/",
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/page-1")
+                }])
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else if first_line.starts_with("GET /devtools/page/") {
+                let upgrade = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: mock-accept\r\n\r\n";
+                if stream.write_all(upgrade.as_bytes()).is_err() {
+                    continue;
+                }
+                loop {
+                    let mut hdr = [0u8; 2];
+                    if stream.read_exact(&mut hdr).is_err() {
+                        break;
+                    }
+                    let masked = (hdr[1] & 0x80) != 0;
+                    let len_code = hdr[1] & 0x7f;
+                    let len: usize = match len_code {
+                        0..=125 => usize::from(len_code),
+                        126 => {
+                            let mut lb = [0u8; 2];
+                            if stream.read_exact(&mut lb).is_err() {
+                                break;
+                            }
+                            usize::from(u16::from_be_bytes(lb))
+                        }
+                        _ => {
+                            let mut lb = [0u8; 8];
+                            if stream.read_exact(&mut lb).is_err() {
+                                break;
+                            }
+                            u64::from_be_bytes(lb) as usize
+                        }
+                    };
+                    let mut mask = [0u8; 4];
+                    if masked && stream.read_exact(&mut mask).is_err() {
+                        break;
+                    }
+                    let mut payload = vec![0u8; len];
+                    if stream.read_exact(&mut payload).is_err() {
+                        break;
+                    }
+                    if masked {
+                        for (i, byte) in payload.iter_mut().enumerate() {
+                            *byte ^= mask[i % 4];
+                        }
+                    }
+                    let Ok(msg): Result<serde_json::Value, _> = serde_json::from_slice(&payload)
+                    else {
+                        break;
+                    };
+                    let id = msg["id"].as_u64().unwrap_or(1);
+                    let method = msg["method"].as_str().unwrap_or("").to_string();
+                    seen_clone.lock().unwrap().push(method.clone());
+
+                    let result = match method.as_str() {
+                        "Page.captureScreenshot" => serde_json::json!({ "data": png_b64 }),
+                        "Accessibility.getFullAXTree" => serde_json::json!({
+                            "nodes": [
+                                {
+                                    "nodeId": "1",
+                                    "role": { "value": "RootWebArea" },
+                                    "name": { "value": "Mock Page" },
+                                    "childIds": ["2"]
+                                },
+                                {
+                                    "nodeId": "2",
+                                    "role": { "value": "button" },
+                                    "name": { "value": "Submit" },
+                                    "childIds": []
+                                }
+                            ]
+                        }),
+                        "Runtime.evaluate" => serde_json::json!({
+                            "result": { "value": { "ok": true } }
+                        }),
+                        _ => serde_json::json!({}),
+                    };
+                    let reply = serde_json::json!({ "id": id, "result": result }).to_string();
+                    let rb = reply.as_bytes();
+                    let mut frame = Vec::with_capacity(rb.len() + 10);
+                    frame.push(0x81);
+                    if rb.len() < 126 {
+                        frame.push(rb.len() as u8);
+                    } else {
+                        frame.push(126);
+                        frame.extend_from_slice(&(rb.len() as u16).to_be_bytes());
+                    }
+                    frame.extend_from_slice(rb);
+                    if stream.write_all(&frame).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    (port, seen_methods)
+}
+
+#[test]
+fn phase4_cdp_backend_e2e_against_local_mock_server() {
+    use crunch_mouse_core::{
+        BackendKind, BackendSelector, ElementAction, ImageFormat, InputBackend, RectI32, WindowId,
+        WindowInfo,
+    };
+    use crunch_mouse_win32::{CdpBackend, CdpEndpointConfig};
+
+    let (port, seen) = spawn_mock_cdp_server();
+    let cdp = CdpBackend::new();
+
+    // Non-loopback host MUST be rejected per FR-028!
+    let bad = cdp.register_endpoint(CdpEndpointConfig {
+        endpoint_id: "remote".into(),
+        host: "192.168.1.50".into(),
+        port,
+        matched_apps: vec!["chrome.exe".into()],
+        title_filter: None,
+    });
+    assert!(matches!(bad, Err(CoreError::PermissionDenied { .. })));
+
+    // Register loopback endpoint for chrome.exe.
+    cdp.register_endpoint(CdpEndpointConfig {
+        endpoint_id: "local-chrome".into(),
+        host: "127.0.0.1".into(),
+        port,
+        matched_apps: vec!["chrome.exe".into()],
+        title_filter: Some("Mock Chrome".into()),
+    })
+    .unwrap();
+
+    let chrome_win = WindowInfo {
+        window_id: WindowId::new(0x1234, 42, 99),
+        canonical_id: "win:1234:42:99".into(),
+        hwnd: 0x1234,
+        pid: 42,
+        process_start_time_100ns: 99,
+        title: "Mock Chrome Page - Google Chrome".into(),
+        class_name: "Chrome_WidgetWin_1".into(),
+        app_name: "chrome.exe".into(),
+        window_rect: RectI32::new(0, 0, 800, 600),
+        client_rect: RectI32::new(0, 0, 800, 600),
+        dpi: 96,
+        visible: true,
+        minimized: false,
+        is_elevated: Some(false),
+        owner_agent: None,
+        available_backends: vec![BackendKind::Cdp],
+    };
+
+    // BackendSelector prefers CDP over Win32Message for chrome.exe in StrictIsolated mode!
+    let backends: Vec<Box<dyn crunch_mouse_core::InputBackend>> = vec![
+        Box::new(crunch_mouse_win32::Win32MessageBackend::new()),
+        Box::new(cdp.clone()),
+    ];
+
+    let click_out = BackendSelector::execute_with_fallback(
+        &backends,
+        OperationMode::StrictIsolated,
+        &chrome_win,
+        &InputAction::Click {
+            x: 120,
+            y: 80,
+            button: MouseButton::Left,
+        },
+    )
+    .unwrap();
+    assert_eq!(click_out.backend, BackendKind::Cdp);
+    assert!(cdp.capabilities(&chrome_win).non_interfering);
+    assert!(click_out.side_effects.dispatched_to_target);
+    assert!(!click_out.side_effects.modified_clipboard);
+    assert_ne!(get_foreground_hwnd(), chrome_win.hwnd);
+
+    let type_out = BackendSelector::execute_with_fallback(
+        &backends,
+        OperationMode::StrictIsolated,
+        &chrome_win,
+        &InputAction::TypeText {
+            text: "日本語CDP入力OK".into(),
+            sensitive: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(type_out.backend, BackendKind::Cdp);
+
+    let inv_out = BackendSelector::execute_with_fallback(
+        &backends,
+        OperationMode::StrictIsolated,
+        &chrome_win,
+        &InputAction::InvokeElement {
+            element_id: "#submit".into(),
+            element_action: ElementAction::Invoke,
+        },
+    )
+    .unwrap();
+    assert_eq!(inv_out.backend, BackendKind::Cdp);
+
+    let shot = cdp
+        .capture_screenshot(&chrome_win, ImageFormat::Png, 80)
+        .unwrap();
+    assert!(matches!(shot.status, CaptureStatus::Captured { .. }));
+    assert_eq!(shot.mime_type, "image/png");
+    assert_eq!(shot.meta.unwrap().image_size.width, 2);
+
+    let tree = cdp.get_ui_tree(&chrome_win, 4, 50).unwrap();
+    assert!(tree.untrusted_external_data, "CDP AX/DOM tree MUST be untrusted (FR-026)");
+    assert_eq!(tree.element_count, 2);
+    assert_eq!(tree.root.children[0].name, "Submit");
+
+    let recorded = seen.lock().unwrap().clone();
+    assert!(recorded.contains(&"Input.dispatchMouseEvent".to_string()));
+    assert!(recorded.contains(&"Input.insertText".to_string()));
+    assert!(recorded.contains(&"Runtime.evaluate".to_string()));
+    assert!(recorded.contains(&"Page.captureScreenshot".to_string()));
+    assert!(recorded.contains(&"Accessibility.getFullAXTree".to_string()));
+}
+
+#[test]
+fn phase4_jsonrpc_app_adapter_blender_ipc_mock() {
+    use crunch_mouse_core::{
+        AdapterRegistry, AppAdapterBackend, BackendKind, BackendSelector, RectI32, WindowId,
+        WindowInfo,
+    };
+    use crunch_mouse_win32::{JsonRpcAppAdapter, JsonRpcAppAdapterConfig};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock adapter");
+    let port = listener.local_addr().unwrap().port();
+    let expected_token = "blender-secret-123";
+
+    thread::spawn(move || {
+        for stream_res in listener.incoming().take(4) {
+            let Ok(mut stream) = stream_res else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let auth_ok = req.contains(&format!("Authorization: Bearer {expected_token}"));
+            let resp = if !auth_ok {
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            } else {
+                let body = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": { "ok": true, "evidence": "blender_cube_selected" }
+                })
+                .to_string();
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            };
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    // Reject non-loopback host per FR-028.
+    let bad = JsonRpcAppAdapter::new(JsonRpcAppAdapterConfig {
+        adapter_id: "remote_blender".into(),
+        name: "Remote".into(),
+        host: "10.0.0.5".into(),
+        port,
+        path: "/rpc".into(),
+        matched_apps: vec!["blender.exe".into()],
+        semantic_actions: vec![],
+        auth_token: None,
+    });
+    assert!(matches!(bad, Err(CoreError::PermissionDenied { .. })));
+
+    let blender_win = WindowInfo {
+        window_id: WindowId::new(0x5555, 77, 100),
+        canonical_id: "win:5555:77:100".into(),
+        hwnd: 0x5555,
+        pid: 77,
+        process_start_time_100ns: 100,
+        title: "Blender 4.2 - Scene.blend".into(),
+        class_name: "GHOST_WindowClass".into(),
+        app_name: "blender.exe".into(),
+        window_rect: RectI32::new(0, 0, 1280, 720),
+        client_rect: RectI32::new(0, 0, 1280, 720),
+        dpi: 96,
+        visible: true,
+        minimized: false,
+        is_elevated: Some(false),
+        owner_agent: None,
+        available_backends: vec![BackendKind::AppAdapter],
+    };
+
+    // Wrong token -> PermissionDenied.
+    let bad_auth = JsonRpcAppAdapter::blender_ipc(port, Some("wrong".into())).unwrap();
+    let reg_bad = Arc::new(AdapterRegistry::new());
+    reg_bad.register(Arc::new(bad_auth));
+    let res_bad = BackendSelector::execute_with_fallback(
+        &[Box::new(AppAdapterBackend::new(reg_bad))],
+        OperationMode::StrictIsolated,
+        &blender_win,
+        &InputAction::Click {
+            x: 320,
+            y: 240,
+            button: MouseButton::Left,
+        },
+    );
+    assert!(matches!(res_bad, Err(CoreError::PermissionDenied { .. })));
+
+    // Valid token -> succeeds via AppAdapter with zero interference!
+    let good = JsonRpcAppAdapter::blender_ipc(port, Some(expected_token.into())).unwrap();
+    let reg_good = Arc::new(AdapterRegistry::new());
+    reg_good.register(Arc::new(good));
+    let out = BackendSelector::execute_with_fallback(
+        &[
+            Box::new(crunch_mouse_win32::Win32MessageBackend::new()),
+            Box::new(AppAdapterBackend::new(reg_good)),
+        ],
+        OperationMode::StrictIsolated,
+        &blender_win,
+        &InputAction::Click {
+            x: 320,
+            y: 240,
+            button: MouseButton::Left,
+        },
+    )
+    .unwrap();
+    assert_eq!(out.backend, BackendKind::AppAdapter);
+    assert_eq!(
+        out.verification,
+        VerificationStatus::Verified {
+            evidence: "blender_cube_selected".into()
+        }
+    );
+    assert!(out.side_effects.dispatched_to_target);
+    assert!(!out.side_effects.modified_clipboard);
+    assert_ne!(get_foreground_hwnd(), blender_win.hwnd);
+}
+
+#[test]
+fn phase4_vlm_jpeg_crop_diff_overlay_and_replay_visual_and_execute() {
+    use crunch_mouse_core::{CoordinateSpace, ImageFormat, PointF64, RectI32, ReplayMode, ReplayStepStatus};
+
+    let scratch_log = std::env::var("CRUNCH_SCRATCH")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join("phase4_replay_test.jsonl");
+    let _ = std::fs::remove_file(&scratch_log);
+
+    let runtime = Win32Runtime::new(RuntimeConfig {
+        mode: OperationMode::StrictIsolated,
+        enable_overlay: false,
+        enable_hotkey: false,
+        enable_human_monitor: false,
+        audit_log_path: Some(scratch_log.clone()),
+        ..Default::default()
+    });
+
+    let mut app =
+        TestWin32App::spawn("crunch-mouse Phase 4 VLM & Replay", 140, 140, 440, 360).expect("spawn");
+    let win = app.window_info().unwrap();
+    let wid = win.window_id;
+    let cur = runtime.create_cursor("p4-agent", None, None, None).unwrap();
+    runtime
+        .acquire_window("p4-agent", wid, Some(&cur.cursor_id))
+        .unwrap();
+
+    // 1. VLM capture optimization: PNG vs JPEG+downscale + exact crop_rect coordinate roundtrip!
+    let cap_png = runtime
+        .screenshot(
+            "p4-agent",
+            Some(&cur.cursor_id),
+            Some(wid),
+            CaptureTarget::Client,
+            CaptureOptions {
+                format: ImageFormat::Png,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let cap_jpg = runtime
+        .screenshot(
+            "p4-agent",
+            Some(&cur.cursor_id),
+            Some(wid),
+            CaptureTarget::Client,
+            CaptureOptions {
+                max_width: Some(220),
+                format: ImageFormat::Jpeg,
+                quality: 75,
+                crop_rect: Some(RectI32::new(10, 10, 310, 210)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(cap_jpg.mime_type, "image/jpeg");
+    assert_eq!(&cap_jpg.png_bytes[0..2], &[0xFF, 0xD8], "valid JPEG SOI header");
+    assert!(
+        cap_jpg.png_bytes.len() < cap_png.png_bytes.len(),
+        "VLM JPEG+downscale ({}) must be smaller than full PNG ({})",
+        cap_jpg.png_bytes.len(),
+        cap_png.png_bytes.len()
+    );
+    let jpg_meta = cap_jpg.meta.unwrap();
+    assert_eq!(jpg_meta.image_size.width, 220);
+    // Center of the cropped/downscaled JPEG image MUST map back to center of crop_rect (160, 110)!
+    let (client_pt, _) = runtime
+        .resolve_point(
+            &win,
+            PointF64::new(
+                f64::from(jpg_meta.image_size.width) / 2.0,
+                f64::from(jpg_meta.image_size.height) / 2.0,
+            ),
+            CoordinateSpace::CaptureImage,
+            Some(&jpg_meta.snapshot_id),
+        )
+        .unwrap();
+    assert!((client_pt.x - 160).abs() <= 2, "got client_pt.x={}", client_pt.x);
+    assert!((client_pt.y - 110).abs() <= 2, "got client_pt.y={}", client_pt.y);
+
+    // 2. Real action + sensitive redacted action + diff overlay verification.
+    let _ = runtime
+        .screenshot(
+            "p4-agent",
+            Some(&cur.cursor_id),
+            Some(wid),
+            CaptureTarget::Client,
+            CaptureOptions::default(),
+        )
+        .unwrap();
+
+    let click_out = runtime
+        .execute_action(
+            "p4-agent",
+            &cur.cursor_id,
+            wid,
+            InputAction::Click {
+                x: 120,
+                y: 220,
+                button: MouseButton::Left,
+            },
+            None,
+            true,
+        )
+        .unwrap();
+    assert!(click_out.dispatched);
+
+    let type_out = runtime
+        .execute_action(
+            "p4-agent",
+            &cur.cursor_id,
+            wid,
+            InputAction::TypeText {
+                text: "ReplayVisibleText".into(),
+                sensitive: false,
+            },
+            None,
+            true,
+        )
+        .unwrap();
+    assert!(matches!(
+        type_out.verification,
+        VerificationStatus::Verified { .. }
+    ));
+
+    runtime
+        .execute_action(
+            "p4-agent",
+            &cur.cursor_id,
+            wid,
+            InputAction::TypeText {
+                text: "TopSecretNeverReplay".into(),
+                sensitive: true,
+            },
+            None,
+            false,
+        )
+        .unwrap();
+
+    let cap_diff = runtime
+        .screenshot(
+            "p4-agent",
+            Some(&cur.cursor_id),
+            Some(wid),
+            CaptureTarget::Client,
+            CaptureOptions {
+                include_diff_overlay: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let diff = cap_diff.diff.expect("diff against previous Client frame");
+    assert!(diff.meaningful_change, "visual change expected after typing");
+    assert!(!diff.changed_regions.is_empty());
+
+    // Verify JSONL never contains secret plaintext.
+    let raw_log = std::fs::read_to_string(&scratch_log).unwrap();
+    assert!(raw_log.contains("[REDACTED]"));
+    assert!(!raw_log.contains("TopSecretNeverReplay"));
+
+    // 3. Visual Replay: ZERO additional OS clicks dispatched!
+    let clicks_before_visual = app.snapshot().left_clicks;
+    let vis_summary = runtime
+        .replay_audit_log(&scratch_log, ReplayMode::Visual, 10.0)
+        .unwrap();
+    assert_eq!(vis_summary.mode, ReplayMode::Visual);
+    assert_eq!(vis_summary.total_entries, 3);
+    assert_eq!(vis_summary.replayed, 2);
+    assert_eq!(vis_summary.skipped_redacted, 1);
+    assert_eq!(
+        app.snapshot().left_clicks,
+        clicks_before_visual,
+        "visual replay MUST dispatch zero OS inputs"
+    );
+
+    // 4. Execute Replay: re-executes non-redacted steps, SKIPS [REDACTED] secret!
+    let exec_summary = runtime
+        .replay_audit_log(&scratch_log, ReplayMode::Execute, 10.0)
+        .unwrap();
+    assert_eq!(exec_summary.mode, ReplayMode::Execute);
+    assert_eq!(exec_summary.replayed, 2);
+    assert_eq!(exec_summary.skipped_redacted, 1);
+    assert_eq!(exec_summary.rejected, 0);
+    assert!(
+        app.snapshot().left_clicks > clicks_before_visual,
+        "execute replay should dispatch recorded click"
+    );
+    // Secret string must have occurred only once (from original run, NEVER replayed)!
+    assert_eq!(
+        app.edit_text().matches("TopSecretNeverReplay").count(),
+        1,
+        "redacted secret MUST NEVER be re-executed during replay"
+    );
+
+    // 5. Close target window -> Execute Replay MUST reject stale WindowId!
+    app.close_now();
+    let stale_summary = runtime
+        .replay_audit_log(&scratch_log, ReplayMode::Execute, 10.0)
+        .unwrap();
+    assert!(stale_summary.rejected >= 2);
+    assert!(stale_summary
+        .steps
+        .iter()
+        .any(|s| s.status == ReplayStepStatus::RejectedStale));
+
+    let _ = std::fs::remove_file(&scratch_log);
 }

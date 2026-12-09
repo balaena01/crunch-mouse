@@ -26,8 +26,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::capture::{
-    capture_hwnd_print_window, capture_target, create_d3d11_device, crop_rgba, finalize_capture,
-    fnv1a_64, readback_d3d11_texture, CaptureOptions, RgbaImage, WinRtGuard,
+    capture_hwnd_print_window, capture_target, create_d3d11_device, crop_rgba,
+    finalize_capture_with_prev, fnv1a_64, readback_d3d11_texture, CaptureOptions, RgbaImage,
+    WinRtGuard,
 };
 use crate::dpi::init_dpi_awareness;
 use crate::uia::UiAutomationBackend;
@@ -260,6 +261,7 @@ enum PoolCmd {
 pub struct WgcSessionPool {
     tx: Mutex<mpsc::Sender<PoolCmd>>,
     active_count: Arc<AtomicUsize>,
+    last_frames: Mutex<HashMap<WindowId, RgbaImage>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -286,6 +288,7 @@ impl WgcSessionPool {
         Self {
             tx: Mutex::new(tx),
             active_count,
+            last_frames: Mutex::new(HashMap::new()),
             handle,
         }
     }
@@ -297,6 +300,9 @@ impl WgcSessionPool {
     pub fn invalidate(&self, window_id: WindowId) {
         if let Ok(tx) = self.tx.lock() {
             let _ = tx.send(PoolCmd::Invalidate { window_id });
+        }
+        if let Ok(mut frames) = self.last_frames.lock() {
+            frames.remove(&window_id);
         }
     }
 
@@ -317,54 +323,29 @@ impl WgcSessionPool {
         }
 
         let Some(win) = window else {
-            return CaptureResult {
-                status: CaptureStatus::WindowNotFound,
-                meta: None,
-                png_bytes: Vec::new(),
-                pixel_digest: None,
-            };
+            return CaptureResult::failed(CaptureStatus::WindowNotFound);
         };
 
         let hwnd = u64_to_hwnd(win.hwnd);
         if hwnd.0.is_null() || !unsafe { IsWindow(hwnd) }.as_bool() {
             self.invalidate(win.window_id);
-            return CaptureResult {
-                status: CaptureStatus::WindowNotFound,
-                meta: None,
-                png_bytes: Vec::new(),
-                pixel_digest: None,
-            };
+            return CaptureResult::failed(CaptureStatus::WindowNotFound);
         }
         if unsafe { IsIconic(hwnd) }.as_bool() || win.minimized {
             self.invalidate(win.window_id);
-            return CaptureResult {
-                status: CaptureStatus::Minimized,
-                meta: None,
-                png_bytes: Vec::new(),
-                pixel_digest: None,
-            };
+            return CaptureResult::failed(CaptureStatus::Minimized);
         }
         let mut affinity = 0u32;
         if unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) }.is_ok()
             && (affinity == WDA_MONITOR.0 || affinity == WDA_EXCLUDEFROMCAPTURE.0)
         {
             self.invalidate(win.window_id);
-            return CaptureResult {
-                status: CaptureStatus::ProtectedContent,
-                meta: None,
-                png_bytes: Vec::new(),
-                pixel_digest: None,
-            };
+            return CaptureResult::failed(CaptureStatus::ProtectedContent);
         }
         if win.window_rect.is_empty() {
-            return CaptureResult {
-                status: CaptureStatus::Unavailable {
-                    reason: "window has zero width or height".into(),
-                },
-                meta: None,
-                png_bytes: Vec::new(),
-                pixel_digest: None,
-            };
+            return CaptureResult::failed(CaptureStatus::Unavailable {
+                reason: "window has zero width or height".into(),
+            });
         }
 
         if options.force_print_window {
@@ -379,61 +360,57 @@ impl WgcSessionPool {
                     format!("print_window_fallback (wgc_pool: {wgc_err})"),
                 ),
                 Err(pw_err) => {
-                    return CaptureResult {
-                        status: CaptureStatus::Unavailable {
-                            reason: format!(
-                                "WGC pool failed ({wgc_err}); PrintWindow failed ({pw_err})"
-                            ),
-                        },
-                        meta: None,
-                        png_bytes: Vec::new(),
-                        pixel_digest: None,
-                    };
+                    return CaptureResult::failed(CaptureStatus::Unavailable {
+                        reason: format!(
+                            "WGC pool failed ({wgc_err}); PrintWindow failed ({pw_err})"
+                        ),
+                    });
                 }
             },
         };
 
-        let desired_abs_rect = match target {
-            CaptureTarget::Window => win.window_rect,
-            CaptureTarget::Client => {
-                if win.client_rect.is_empty() {
-                    win.window_rect
-                } else {
-                    win.client_rect
-                }
-            }
-            CaptureTarget::SubRect { rect } => RectI32::new(
-                win.client_rect.left + rect.left,
-                win.client_rect.top + rect.top,
-                win.client_rect.left + rect.right,
-                win.client_rect.top + rect.bottom,
-            ),
-            CaptureTarget::UiElement { element_id } => {
-                match UiAutomationBackend::get_element_rect(win, element_id) {
-                    Ok(r) if !r.is_empty() => r,
-                    Ok(_) => {
-                        return CaptureResult {
-                            status: CaptureStatus::Unavailable {
-                                reason: format!("UI element '{element_id}' has empty bounding rect"),
-                            },
-                            meta: None,
-                            png_bytes: Vec::new(),
-                            pixel_digest: None,
-                        };
+        let desired_abs_rect = if let Some(crop) = options.crop_rect {
+            RectI32::new(
+                win.client_rect.left + crop.left,
+                win.client_rect.top + crop.top,
+                win.client_rect.left + crop.right,
+                win.client_rect.top + crop.bottom,
+            )
+        } else {
+            match target {
+                CaptureTarget::Window => win.window_rect,
+                CaptureTarget::Client => {
+                    if win.client_rect.is_empty() {
+                        win.window_rect
+                    } else {
+                        win.client_rect
                     }
-                    Err(e) => {
-                        return CaptureResult {
-                            status: CaptureStatus::Unavailable {
+                }
+                CaptureTarget::SubRect { rect } => RectI32::new(
+                    win.client_rect.left + rect.left,
+                    win.client_rect.top + rect.top,
+                    win.client_rect.left + rect.right,
+                    win.client_rect.top + rect.bottom,
+                ),
+                CaptureTarget::UiElement { element_id } => {
+                    match UiAutomationBackend::get_element_rect(win, element_id) {
+                        Ok(r) if !r.is_empty() => r,
+                        Ok(_) => {
+                            return CaptureResult::failed(CaptureStatus::Unavailable {
+                                reason: format!(
+                                    "UI element '{element_id}' has empty bounding rect"
+                                ),
+                            });
+                        }
+                        Err(e) => {
+                            return CaptureResult::failed(CaptureStatus::Unavailable {
                                 reason: format!("failed to locate UI element '{element_id}': {e}"),
-                            },
-                            meta: None,
-                            png_bytes: Vec::new(),
-                            pixel_digest: None,
-                        };
+                            });
+                        }
                     }
                 }
+                CaptureTarget::Desktop | CaptureTarget::Monitor { .. } => unreachable!(),
             }
-            CaptureTarget::Desktop | CaptureTarget::Monitor { .. } => unreachable!(),
         };
 
         let capture_rect = if desired_abs_rect != win.window_rect {
@@ -456,8 +433,15 @@ impl WgcSessionPool {
             win.window_rect
         };
 
-        finalize_capture(
+        let prev_clean = self
+            .last_frames
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&win.window_id).cloned());
+
+        let (result, clean_img) = finalize_capture_with_prev(
             img,
+            prev_clean.as_ref(),
             method,
             win.window_id,
             win.window_rect,
@@ -465,11 +449,24 @@ impl WgcSessionPool {
             capture_rect,
             win.dpi,
             options,
-        )
+        );
+
+        if let Ok(mut frames) = self.last_frames.lock() {
+            if frames.len() >= 16 && !frames.contains_key(&win.window_id) {
+                frames.clear();
+            }
+            frames.insert(win.window_id, clean_img);
+        }
+
+        result
     }
 
-    /// Fast raw pixel digest over a window or client-relative ROI without PNG encoding (FR-012).
-    pub fn capture_roi_digest(&self, win: &WindowInfo, client_roi: Option<RectI32>) -> Option<u64> {
+    /// Captures a raw RGBA8 buffer of a window or client-relative ROI without encoding (FR-012 / Phase 4).
+    pub fn capture_raw_rgba(
+        &self,
+        win: &WindowInfo,
+        client_roi: Option<RectI32>,
+    ) -> Option<(u32, u32, Vec<u8>)> {
         let hwnd = u64_to_hwnd(win.hwnd);
         if hwnd.0.is_null()
             || !unsafe { IsWindow(hwnd) }.as_bool()
@@ -492,7 +489,13 @@ impl WgcSessionPool {
         } else {
             img
         };
-        Some(fnv1a_64(&cropped.data))
+        Some((cropped.width, cropped.height, cropped.data))
+    }
+
+    /// Fast raw pixel digest over a window or client-relative ROI without PNG encoding (FR-012).
+    pub fn capture_roi_digest(&self, win: &WindowInfo, client_roi: Option<RectI32>) -> Option<u64> {
+        self.capture_raw_rgba(win, client_roi)
+            .map(|(_, _, data)| fnv1a_64(&data))
     }
 
     fn grab_raw_window_rgba(

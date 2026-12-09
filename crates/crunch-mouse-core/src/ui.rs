@@ -1,7 +1,30 @@
 use serde::{Deserialize, Serialize};
 
 use crate::coords::{RectI32, SnapshotMeta};
+use crate::diff::ImageDiffResult;
 use crate::window::WindowId;
+
+/// Encoded image format for VLM-optimized captures (Phase 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageFormat {
+    #[default]
+    Png,
+    Jpeg,
+}
+
+impl ImageFormat {
+    pub const fn mime_type(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+        }
+    }
+}
+
+fn default_png_mime() -> String {
+    ImageFormat::Png.mime_type().to_string()
+}
 
 /// Structured UI element node from UI Automation or DOM (FR-011).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,15 +78,34 @@ pub enum CaptureStatus {
 }
 
 /// Result of a capture request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CaptureResult {
     pub status: CaptureStatus,
     pub meta: Option<SnapshotMeta>,
-    /// PNG bytes when `status` is `CaptureStatus::Captured`.
+    /// Encoded image bytes (PNG or JPEG according to `mime_type`) when `status` is `CaptureStatus::Captured`.
     #[serde(skip)]
     pub png_bytes: Vec<u8>,
+    /// MIME type of the encoded image bytes (`"image/png"` or `"image/jpeg"`).
+    #[serde(default = "default_png_mime")]
+    pub mime_type: String,
     /// Lightweight hash/digest of pixel buffer for before/after verification (FR-012).
     pub pixel_digest: Option<u64>,
+    /// Optional structured diff against the previous capture of this window (FR-012 / Phase 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<ImageDiffResult>,
+}
+
+impl CaptureResult {
+    pub fn failed(status: CaptureStatus) -> Self {
+        Self {
+            status,
+            meta: None,
+            png_bytes: Vec::new(),
+            mime_type: ImageFormat::Png.mime_type().to_string(),
+            pixel_digest: None,
+            diff: None,
+        }
+    }
 }
 
 /// Digest used for pre/post operation state comparison (FR-012).

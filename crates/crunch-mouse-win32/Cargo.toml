@@ -6,7 +6,9 @@ license.workspace = true
 description = "Windows native Win32/WinRT/COM backends for crunch-mouse"
 
 [dependencies]
+base64.workspace = true
 crunch-mouse-core.workspace = true
+jpeg-encoder.workspace = true
 png.workspace = true
 serde.workspace = true
 serde_json.workspace = true

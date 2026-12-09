@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use crunch_mouse_core::{
     CaptureStatus, CaptureTarget, CharacterProfile, CoordinateSpace, CoreError, CursorColor,
-    ElementAction, InputAction, KernelRequest, KernelResource, LockMode, MonitorInfo, MouseButton,
-    OperationMode, PointF64, VerificationStatus,
+    ElementAction, ImageFormat, InputAction, KernelRequest, KernelResource, LockMode, MonitorInfo,
+    MouseButton, OperationMode, PointF64, VerificationStatus,
 };
 use crunch_mouse_win32::{
     get_foreground_hwnd, get_physical_cursor_pos, list_monitors, measure_process_cpu_percent,
@@ -26,8 +26,24 @@ pub struct ProbeReport {
     pub capture: CaptureProbeResult,
     pub phase2: Phase2ProbeResult,
     pub phase3: Phase3ProbeResult,
+    pub phase4: Phase4ProbeResult,
     pub non_interference: NonInterferenceSummary,
     pub live_app_readonly_probes: Vec<LiveAppProbe>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Phase4ProbeResult {
+    pub png_bytes: usize,
+    pub png_capture_ms: f64,
+    pub vlm_jpeg_bytes: usize,
+    pub vlm_jpeg_capture_ms: f64,
+    pub jpeg_size_reduction_percent: f64,
+    pub diff_compute_ms: f64,
+    pub diff_meaningful_change: bool,
+    pub diff_ratio: f64,
+    pub diff_ssim: f64,
+    pub diff_changed_regions: usize,
+    pub diff_overlay_rendered: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -977,6 +993,104 @@ pub fn run_phase0_probe(
     };
 
     // ------------------------------------------------------------------
+    // 4d. Phase 4: VLM Capture Optimization (PNG vs JPEG+Downscale) & Image Diff
+    // ------------------------------------------------------------------
+    let mon_p4 = InterferenceMonitor::start();
+    let t_png = Instant::now();
+    let p4_png = runtime
+        .screenshot(
+            "agent-0",
+            Some(&cursor_ids[0]),
+            Some(window_id),
+            CaptureTarget::Client,
+            CaptureOptions {
+                format: ImageFormat::Png,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    let png_capture_ms = t_png.elapsed().as_secs_f64() * 1000.0;
+
+    let t_jpg = Instant::now();
+    let p4_jpg = runtime
+        .screenshot(
+            "agent-0",
+            Some(&cursor_ids[0]),
+            Some(window_id),
+            CaptureTarget::Client,
+            CaptureOptions {
+                max_width: Some(320),
+                format: ImageFormat::Jpeg,
+                quality: 75,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    let vlm_jpeg_capture_ms = t_jpg.elapsed().as_secs_f64() * 1000.0;
+
+    // Trigger an actual visual text update in the target window, then capture with diff overlay.
+    let _ = runtime.screenshot(
+        "agent-0",
+        Some(&cursor_ids[0]),
+        Some(window_id),
+        CaptureTarget::Client,
+        CaptureOptions {
+            format: ImageFormat::Png,
+            ..Default::default()
+        },
+    );
+    let _ = runtime.execute_action(
+        "agent-0",
+        &cursor_ids[0],
+        window_id,
+        InputAction::TypeText {
+            text: "Phase4DiffCheck".into(),
+            sensitive: false,
+        },
+        None,
+        true,
+    );
+    let t_diff = Instant::now();
+    let p4_diff_cap = runtime
+        .screenshot(
+            "agent-0",
+            Some(&cursor_ids[0]),
+            Some(window_id),
+            CaptureTarget::Client,
+            CaptureOptions {
+                format: ImageFormat::Png,
+                include_diff_overlay: true,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    let diff_compute_ms = t_diff.elapsed().as_secs_f64() * 1000.0;
+    let (p4_drifts, p4_focus) = mon_p4.finish();
+
+    let png_len = p4_png.png_bytes.len();
+    let jpg_len = p4_jpg.png_bytes.len();
+    let reduction = if png_len > 0 {
+        (1.0 - (jpg_len as f64 / png_len as f64)) * 100.0
+    } else {
+        0.0
+    };
+    let diff_info = p4_diff_cap.diff.as_ref();
+    let phase4_res = Phase4ProbeResult {
+        png_bytes: png_len,
+        png_capture_ms: round3(png_capture_ms),
+        vlm_jpeg_bytes: jpg_len,
+        vlm_jpeg_capture_ms: round3(vlm_jpeg_capture_ms),
+        jpeg_size_reduction_percent: round1(reduction),
+        diff_compute_ms: round3(diff_compute_ms),
+        diff_meaningful_change: diff_info.is_some_and(|d| d.meaningful_change),
+        diff_ratio: diff_info.map(|d| d.diff_ratio).unwrap_or(0.0),
+        diff_ssim: diff_info.map(|d| d.ssim).unwrap_or(1.0),
+        diff_changed_regions: diff_info.map(|d| d.changed_regions.len()).unwrap_or(0),
+        diff_overlay_rendered: matches!(p4_diff_cap.status, CaptureStatus::Captured { .. })
+            && !p4_diff_cap.png_bytes.is_empty(),
+    };
+
+    // ------------------------------------------------------------------
     // 5. Read-Only Live App Compatibility Probe (ZERO writes/focus changes!)
     // ------------------------------------------------------------------
     let mut live_probes = Vec::new();
@@ -1022,8 +1136,10 @@ pub fn run_phase0_probe(
         let _ = runtime.destroy_cursor(cid);
     }
 
-    let total_drifts = ov_drifts + pm_drifts + uia_drifts + cap_drifts + par_drifts + p3_drifts;
-    let total_focus = ov_focus + pm_focus + uia_focus + cap_focus + par_focus + p3_focus;
+    let total_drifts =
+        ov_drifts + pm_drifts + uia_drifts + cap_drifts + par_drifts + p3_drifts + p4_drifts;
+    let total_focus =
+        ov_focus + pm_focus + uia_focus + cap_focus + par_focus + p3_focus + p4_focus;
 
     Ok(ProbeReport {
         monitors,
@@ -1034,6 +1150,7 @@ pub fn run_phase0_probe(
         capture: capture_res,
         phase2: phase2_res,
         phase3: phase3_res,
+        phase4: phase4_res,
         non_interference: NonInterferenceSummary {
             total_physical_cursor_drifts: total_drifts,
             total_focus_steals: total_focus,

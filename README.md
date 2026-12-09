@@ -26,13 +26,16 @@ The workspace is structured into four crates with clean seams for Phase 2–4 ex
   - Per-Monitor V2 DPI awareness and window discovery (`window_discovery.rs`, `dpi.rs`).
   - Non-interfering `Win32MessageBackend` (`PostMessageW` / `SendMessageTimeoutW`, including UTF-16 `WM_CHAR` for ASCII & Japanese Unicode).
   - Non-interfering `UiAutomationBackend` (`IUIAutomation` structured UI tree, `IsPassword` detection, and `Invoke`/`Value`/`Toggle`/`ExpandCollapse`/`Scroll`/`SelectionItem` patterns without `SetFocus`).
-  - Pooled Windows Graphics Capture (`WgcSessionPool` on a dedicated WinRT MTA worker for 1–30+ FPS warm captures with D3D11 hardware + WARP software fallback and `PrintWindow(PW_RENDERFULLCONTENT)` fallback), plus fast pixel-ROI + UIA before/after outcome verification and explicit `Minimized` / `ProtectedContent` / `Unavailable` reporting.
+  - Non-interfering loopback-only `CdpBackend` (`127.0.0.1` / `localhost` / `::1`) for Chrome, Edge, VS Code, and Electron (`Input.dispatchMouseEvent`, `Input.insertText`, `Input.dispatchKeyEvent`, `Page.captureScreenshot`, `Accessibility.getFullAXTree` / `DOM.getDocument` tagged `untrusted_external_data = true`).
+  - Pluggable `AppAdapter` architecture (`AdapterRegistry`, `AppAdapterBackend`) with loopback JSON-RPC 2.0 `JsonRpcAppAdapter` and `blender_ipc` preset for OpenGL/Vulkan/CAD apps.
+  - Pooled Windows Graphics Capture (`WgcSessionPool` on a dedicated WinRT MTA worker for 1–30+ FPS warm captures with D3D11 hardware + WARP software fallback and `PrintWindow(PW_RENDERFULLCONTENT)` fallback), VLM-optimized JPEG/PNG + downscale + crop + diff overlay capture, pixel-level SSIM/SAD/bounding-box diff verification (`compute_image_diff`), and explicit `Minimized` / `ProtectedContent` / `Unavailable` reporting.
+  - Operation history replay (`replay_audit_log`) supporting visual-only overlay playback (zero OS input) and re-verified live execution (re-checking `WindowId`, permissions, `OperationMode`, and Lean 4 kernel while skipping `[REDACTED]` secrets).
   - Non-blocking `HumanPriorityMonitor` (`GetLastInputInfo` + `GetForegroundWindow` + `GetCursorPos` polling, zero blocking input hooks) and owned dialog discovery (`discover_owned_dialogs`).
-  - Click-through, non-activating virtual cursor overlay (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST`) with Z-order occlusion hiding so cursors never float over unrelated foreground windows.
+  - Click-through, non-activating virtual cursor overlay (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST`) with character PNG icon badges, task progress bars, and Z-order occlusion hiding so cursors never float over unrelated foreground windows.
   - Global emergency-stop hotkey (`RegisterHotKey`, default `Ctrl+Alt+Shift+Escape`).
   - Self-contained `TestWin32App`, `TestOwnedDialog`, and `TestOccluderWindow` for safe automated verification without touching user applications.
 - **`crates/crunch-mouse-mcp`** — Model-agnostic MCP Server over stdio JSON-RPC 2.0 (plus optional loopback-only `127.0.0.1` HTTP JSON-RPC with mandatory Bearer authentication).
-- **`crates/crunch-mouse-cli`** — Single `crunch-mouse` executable providing `mcp`, `probe`, and `windows` subcommands.
+- **`crates/crunch-mouse-cli`** — Single `crunch-mouse` executable providing `mcp`, `probe`, `demo`, `windows`, and `replay` subcommands.
 
 ## Build & Verify
 
@@ -84,9 +87,19 @@ Verifies virtual cursor overlay latency/idle CPU, `PostMessageW` background inpu
 .\target\release\crunch-mouse.exe probe --json
 ```
 
-See [docs/phase0-report.md](docs/phase0-report.md), [docs/phase2-report.md](docs/phase2-report.md), and [docs/phase3-report.md](docs/phase3-report.md) for measured results on Windows 11, formal Lean 4 proofs, and the compatibility matrix.
+See [docs/phase0-report.md](docs/phase0-report.md), [docs/phase2-report.md](docs/phase2-report.md), [docs/phase3-report.md](docs/phase3-report.md), and [docs/phase4-report.md](docs/phase4-report.md) for measured results on Windows 11, formal Lean 4 proofs, VLM/diff benchmarks, and Linux feasibility analysis.
 
-### 4. Run as an MCP Server (Windows & WSL)
+### 4. Replay Recorded Audit Logs (Visual & Live Execute)
+
+```powershell
+# Visual-only replay on transparent overlay (default, zero OS input dispatched)
+.\target\release\crunch-mouse.exe replay --log .\audit.jsonl --speed 2.0
+
+# Re-verified live execute replay (re-checks WindowId, permissions, mode, Lean 4 kernel; skips [REDACTED] secrets)
+.\target\release\crunch-mouse.exe replay --log .\audit.jsonl --execute
+```
+
+### 5. Run as an MCP Server (Windows & WSL)
 
 `crunch-mouse mcp` speaks standard newline-delimited MCP JSON-RPC 2.0 on `stdin`/`stdout` (logs go strictly to `stderr`).
 
@@ -125,7 +138,7 @@ $env:CRUNCH_MOUSE_TOKEN = "replace-with-strong-random-token"
 
 Binds strictly to `127.0.0.1` and requires `Authorization: Bearer <token>` on every request. On stdio client disconnect (EOF), all cursors, locks, and held inputs owned by that session are automatically cleaned up.
 
-## Exposed MCP Tools (Phase 1 + Phase 2 + Phase 3 — 31 Tools)
+## Exposed MCP Tools (Phase 1–4 — 35 Tools)
 
 | Tool | Purpose |
 | --- | --- |
@@ -133,11 +146,11 @@ Binds strictly to `127.0.0.1` and requires `Authorization: Bearer <token>` on ev
 | `get_capabilities` | Query backend capabilities and isolation mode |
 | `create_cursor` / `destroy_cursor` | Create (optionally character-branded with PNG icon & progress) and destroy virtual cursors |
 | `acquire_window` / `release_window` | Acquire/release exclusive operational ownership of a window (optional `lock_process`) |
-| `screenshot` | Pooled WGC capture of window/client/sub-rect/UI element/monitor/desktop PNG + `SnapshotMeta` |
-| `get_ui_tree` | Read structured UI Automation element tree (tagged untrusted external data) |
-| `move` / `click` / `drag` / `scroll` | Non-interfering mouse actions across any coordinate space with stale-snapshot & outcome checks |
+| `screenshot` | Pooled WGC or CDP capture (PNG/JPEG, `quality`, `max_width`/`max_height`, `crop_rect`, `include_diff_overlay`) + `SnapshotMeta` & `diff` |
+| `get_ui_tree` | Read structured UI Automation or CDP AX/DOM element tree (tagged untrusted external data) |
+| `move` / `click` / `drag` / `scroll` | Non-interfering mouse actions across any coordinate space with stale-snapshot & SSIM/pixel-diff verification |
 | `type_text` / `press_key` | Non-interfering Unicode text and key delivery (auto-redacted on sensitive / password fields) |
-| `invoke_element` | Direct UI Automation pattern execution (`invoke`, `set_value`, `toggle`, `expand`, `collapse`, `scroll`, `select`) |
+| `invoke_element` | Direct UI Automation / CDP / AppAdapter element action (`invoke`, `set_value`, `toggle`, `expand`, `collapse`, `scroll`, `select`) |
 | `get_state` | Inspect mode, kernel mode, emergency stop latch, cursors, window owners, locks, and human-paused agents |
 | `pause` / `resume` | Pause and resume a specific agent |
 | `emergency_stop` | Immediately latch global stop and release held virtual mouse/key states |
@@ -149,6 +162,9 @@ Binds strictly to `127.0.0.1` and requires `Authorization: Bearer <token>` on ev
 | `handoff_window` | Atomic single-owner window & task handoff between agents validated by the Lean 4 kernel |
 | `update_task_progress` | Update `task_id`, `progress` (`0..=100`), and `activity_label` on the live overlay |
 | `get_kernel_status` | Inspect active kernel mode (`lean4` / `rust_mirror`), latency, proven theorems, and proof/OS boundaries |
+| `register_cdp_endpoint` | Register a loopback-only (`127.0.0.1` / `localhost` / `::1`) CDP endpoint for Chrome/Edge/VS Code/Electron |
+| `register_adapter` / `list_adapters` | Register (`blender_ipc` preset or custom loopback JSON-RPC 2.0) and list application adapters & CDP endpoints |
+| `replay_audit_log` | Replay a JSONL audit log visually (zero OS input) or in re-verified live execute mode (skipping `[REDACTED]` secrets) |
 
 ## Security Model
 

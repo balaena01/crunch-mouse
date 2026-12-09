@@ -659,6 +659,7 @@ impl InputBackend for UiAutomationBackend {
                 may_have_executed: true,
             },
             latency_ms,
+            diff: None,
         })
     }
 }

@@ -512,6 +512,7 @@ impl InputBackend for Win32MessageBackend {
                 may_have_executed: dispatched,
             },
             latency_ms,
+            diff: None,
         })
     }
 }

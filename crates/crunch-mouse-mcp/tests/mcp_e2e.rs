@@ -45,7 +45,7 @@ fn mcp_stdio_end_to_end_lifecycle_and_safety_guards() {
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
     );
     let tools = list_tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 31, "must expose all 19 Phase 1 + 7 Phase 2 + 5 Phase 3 MCP tools");
+    assert_eq!(tools.len(), 35, "must expose all 19 Phase 1 + 7 Phase 2 + 5 Phase 3 + 4 Phase 4 MCP tools");
 
     // 2. list_windows & get_capabilities
     let list_w = rpc_call(
@@ -476,4 +476,122 @@ fn mcp_phase3_assign_progress_handoff_and_kernel_status() {
         }),
     );
     assert_eq!(parse_tool_json(&unassign)["unassigned"], true);
+}
+
+#[test]
+fn mcp_phase4_vlm_screenshot_adapters_cdp_and_replay() {
+    let scratch_log = std::env::var("CRUNCH_SCRATCH")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join("mcp_phase4_replay.jsonl");
+    let _ = std::fs::remove_file(&scratch_log);
+
+    let runtime = Win32Runtime::new(RuntimeConfig {
+        mode: OperationMode::StrictIsolated,
+        enable_overlay: false,
+        enable_hotkey: false,
+        enable_human_monitor: false,
+        audit_log_path: Some(scratch_log.clone()),
+        ..Default::default()
+    });
+    let app =
+        TestWin32App::spawn("crunch-mouse MCP Phase 4", 190, 170, 440, 340).expect("spawn app");
+    let wid_str = app.window_id().unwrap().canonical();
+
+    // 1. Register loopback CDP endpoint (and reject non-loopback).
+    let bad_cdp = rpc_call(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "register_cdp_endpoint", "arguments": {"endpoint_id": "bad", "host": "8.8.8.8", "port": 9222}}
+        }),
+    );
+    assert_eq!(bad_cdp["result"]["isError"], true);
+
+    let ok_cdp = rpc_call(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "register_cdp_endpoint", "arguments": {"endpoint_id": "chrome-local", "host": "127.0.0.1", "port": 9222}}
+        }),
+    );
+    assert_eq!(parse_tool_json(&ok_cdp)["registered"], true);
+
+    // 2. Register Blender IPC adapter preset and verify via list_adapters.
+    let ok_adapter = rpc_call(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "register_adapter", "arguments": {"preset": "blender_ipc", "port": 9455, "auth_token": "tok"}}
+        }),
+    );
+    assert_eq!(parse_tool_json(&ok_adapter)["registered"], true);
+
+    let listed = rpc_call(
+        &runtime,
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "list_adapters", "arguments": {}}}),
+    );
+    let listed_body = parse_tool_json(&listed);
+    assert_eq!(listed_body["adapters"].as_array().unwrap().len(), 1);
+    assert_eq!(listed_body["cdp_endpoints"].as_array().unwrap().len(), 1);
+
+    // 3. Assign window, capture VLM JPEG screenshot with downscale + diff overlay.
+    let assigned = rpc_call(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {"name": "assign_window", "arguments": {"agent_id": "p4-mcp", "window_id": wid_str, "auto_create_cursor": true}}
+        }),
+    );
+    let cur_id = parse_tool_json(&assigned)["cursor"]["cursor_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let shot_jpg = rpc_call(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": {
+                "name": "screenshot",
+                "arguments": {
+                    "agent_id": "p4-mcp", "cursor_id": cur_id, "window_id": wid_str,
+                    "target": "client", "format": "jpeg", "quality": 75, "max_width": 240
+                }
+            }
+        }),
+    );
+    assert_eq!(shot_jpg["result"]["content"][1]["mimeType"], "image/jpeg");
+    assert_eq!(parse_tool_json(&shot_jpg)["mime_type"], "image/jpeg");
+
+    // 4. Perform one click + one redacted secret, then replay_audit_log in visual mode.
+    let _ = rpc_call(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": "click", "arguments": {"agent_id": "p4-mcp", "cursor_id": cur_id, "window_id": wid_str, "x": 100, "y": 200}}
+        }),
+    );
+    let _ = rpc_call(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+            "params": {"name": "type_text", "arguments": {"agent_id": "p4-mcp", "cursor_id": cur_id, "window_id": wid_str, "text": "SecretMcp", "sensitive": true}}
+        }),
+    );
+
+    let replay = rpc_call(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": {"name": "replay_audit_log", "arguments": {"path": scratch_log.display().to_string(), "mode": "visual", "speed_scale": 10.0}}
+        }),
+    );
+    let replay_body = parse_tool_json(&replay);
+    assert_eq!(replay_body["mode"], "visual");
+    assert_eq!(replay_body["total_entries"], 2);
+    assert_eq!(replay_body["replayed"], 1);
+    assert_eq!(replay_body["skipped_redacted"], 1);
+
+    let _ = std::fs::remove_file(&scratch_log);
 }

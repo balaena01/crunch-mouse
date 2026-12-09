@@ -3,8 +3,9 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use crunch_mouse_core::{
-    CaptureResult, CaptureStatus, CaptureTarget, EngineState, RectI32, SizeU32, SnapshotMeta,
-    WindowId, WindowInfo,
+    compute_image_diff, draw_diff_overlay_rgba, CaptureResult, CaptureStatus, CaptureTarget,
+    EngineState, ImageDiffResult, ImageFormat, RectI32, SizeU32, SnapshotMeta, WindowId,
+    WindowInfo,
 };
 use windows::core::{factory, Interface};
 use windows::Foundation::TypedEventHandler;
@@ -68,14 +69,37 @@ impl Drop for WinRtGuard {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CaptureOptions {
     pub max_width: Option<u32>,
     pub max_height: Option<u32>,
+    /// Encoded image format for VLM optimization (`Png` default or `Jpeg`).
+    pub format: ImageFormat,
+    /// JPEG quality (`10..=100`, default `80`). Ignored when `format` is `Png`.
+    pub quality: u8,
+    /// Optional client-relative crop rectangle applied before downscaling.
+    pub crop_rect: Option<RectI32>,
+    /// When true, highlights changed pixel regions against the previous capture of the same window.
+    pub include_diff_overlay: bool,
     /// If true, forces PrintWindow instead of trying WGC first (useful for A/B probing).
     pub force_print_window: bool,
 }
 
+impl Default for CaptureOptions {
+    fn default() -> Self {
+        Self {
+            max_width: None,
+            max_height: None,
+            format: ImageFormat::Png,
+            quality: 80,
+            crop_rect: None,
+            include_diff_overlay: false,
+            force_print_window: false,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct RgbaImage {
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -98,12 +122,7 @@ pub fn capture_target(
         | CaptureTarget::SubRect { .. }
         | CaptureTarget::UiElement { .. } => {
             let Some(win) = window else {
-                return CaptureResult {
-                    status: CaptureStatus::WindowNotFound,
-                    meta: None,
-                    png_bytes: Vec::new(),
-                    pixel_digest: None,
-                };
+                return CaptureResult::failed(CaptureStatus::WindowNotFound);
             };
             capture_window_target(win, target, options)
         }
@@ -117,22 +136,12 @@ fn capture_window_target(
 ) -> CaptureResult {
     let hwnd = u64_to_hwnd(window.hwnd);
     if hwnd.0.is_null() || !unsafe { IsWindow(hwnd) }.as_bool() {
-        return CaptureResult {
-            status: CaptureStatus::WindowNotFound,
-            meta: None,
-            png_bytes: Vec::new(),
-            pixel_digest: None,
-        };
+        return CaptureResult::failed(CaptureStatus::WindowNotFound);
     }
 
     // Explicitly report minimized windows instead of silent black frames (FR-009).
     if unsafe { IsIconic(hwnd) }.as_bool() || window.minimized {
-        return CaptureResult {
-            status: CaptureStatus::Minimized,
-            meta: None,
-            png_bytes: Vec::new(),
-            pixel_digest: None,
-        };
+        return CaptureResult::failed(CaptureStatus::Minimized);
     }
 
     // Explicitly detect protected content (DRM / WDA_EXCLUDEFROMCAPTURE).
@@ -140,23 +149,13 @@ fn capture_window_target(
     if unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) }.is_ok()
         && (affinity == WDA_MONITOR.0 || affinity == WDA_EXCLUDEFROMCAPTURE.0)
     {
-        return CaptureResult {
-            status: CaptureStatus::ProtectedContent,
-            meta: None,
-            png_bytes: Vec::new(),
-            pixel_digest: None,
-        };
+        return CaptureResult::failed(CaptureStatus::ProtectedContent);
     }
 
     if window.window_rect.is_empty() {
-        return CaptureResult {
-            status: CaptureStatus::Unavailable {
-                reason: "window has zero width or height".into(),
-            },
-            meta: None,
-            png_bytes: Vec::new(),
-            pixel_digest: None,
-        };
+        return CaptureResult::failed(CaptureStatus::Unavailable {
+            reason: "window has zero width or height".into(),
+        });
     }
 
     // Capture full window surface using WGC first (captures occluded DWM windows!),
@@ -170,14 +169,9 @@ fn capture_window_target(
                     format!("print_window_fallback (wgc: {wgc_err})"),
                 ),
                 Err(pw_err) => {
-                    return CaptureResult {
-                        status: CaptureStatus::Unavailable {
-                            reason: format!("WGC failed ({wgc_err}); PrintWindow failed ({pw_err})"),
-                        },
-                        meta: None,
-                        png_bytes: Vec::new(),
-                        pixel_digest: None,
-                    };
+                    return CaptureResult::failed(CaptureStatus::Unavailable {
+                        reason: format!("WGC failed ({wgc_err}); PrintWindow failed ({pw_err})"),
+                    });
                 }
             },
         }
@@ -185,63 +179,57 @@ fn capture_window_target(
         match capture_hwnd_print_window(hwnd, window.window_rect) {
             Ok(image) => (image, "print_window".to_string()),
             Err(err) => {
-                return CaptureResult {
-                    status: CaptureStatus::Unavailable {
-                        reason: format!("PrintWindow failed: {err}"),
-                    },
-                    meta: None,
-                    png_bytes: Vec::new(),
-                    pixel_digest: None,
-                };
+                return CaptureResult::failed(CaptureStatus::Unavailable {
+                    reason: format!("PrintWindow failed: {err}"),
+                });
             }
         }
     };
 
     // Determine desired desktop-absolute crop rect relative to `window.window_rect`.
-    let desired_abs_rect = match target {
-        CaptureTarget::Window => window.window_rect,
-        CaptureTarget::Client => {
-            if window.client_rect.is_empty() {
-                window.window_rect
-            } else {
-                window.client_rect
+    let desired_abs_rect = if let Some(crop) = options.crop_rect {
+        RectI32::new(
+            window.client_rect.left + crop.left,
+            window.client_rect.top + crop.top,
+            window.client_rect.left + crop.right,
+            window.client_rect.top + crop.bottom,
+        )
+    } else {
+        match target {
+            CaptureTarget::Window => window.window_rect,
+            CaptureTarget::Client => {
+                if window.client_rect.is_empty() {
+                    window.window_rect
+                } else {
+                    window.client_rect
+                }
             }
-        }
-        CaptureTarget::SubRect { rect } => {
-            // `rect` is in client coordinates when targeting a window.
-            RectI32::new(
-                window.client_rect.left + rect.left,
-                window.client_rect.top + rect.top,
-                window.client_rect.left + rect.right,
-                window.client_rect.top + rect.bottom,
-            )
-        }
-        CaptureTarget::UiElement { element_id } => {
-            match UiAutomationBackend::get_element_rect(window, element_id) {
-                Ok(r) if !r.is_empty() => r,
-                Ok(_) => {
-                    return CaptureResult {
-                        status: CaptureStatus::Unavailable {
+            CaptureTarget::SubRect { rect } => {
+                // `rect` is in client coordinates when targeting a window.
+                RectI32::new(
+                    window.client_rect.left + rect.left,
+                    window.client_rect.top + rect.top,
+                    window.client_rect.left + rect.right,
+                    window.client_rect.top + rect.bottom,
+                )
+            }
+            CaptureTarget::UiElement { element_id } => {
+                match UiAutomationBackend::get_element_rect(window, element_id) {
+                    Ok(r) if !r.is_empty() => r,
+                    Ok(_) => {
+                        return CaptureResult::failed(CaptureStatus::Unavailable {
                             reason: format!("UI element '{element_id}' has empty bounding rect"),
-                        },
-                        meta: None,
-                        png_bytes: Vec::new(),
-                        pixel_digest: None,
-                    };
-                }
-                Err(e) => {
-                    return CaptureResult {
-                        status: CaptureStatus::Unavailable {
+                        });
+                    }
+                    Err(e) => {
+                        return CaptureResult::failed(CaptureStatus::Unavailable {
                             reason: format!("failed to locate UI element '{element_id}': {e}"),
-                        },
-                        meta: None,
-                        png_bytes: Vec::new(),
-                        pixel_digest: None,
-                    };
+                        });
+                    }
                 }
             }
+            CaptureTarget::Desktop | CaptureTarget::Monitor { .. } => unreachable!(),
         }
-        CaptureTarget::Desktop | CaptureTarget::Monitor { .. } => unreachable!(),
     };
 
     let capture_rect = if desired_abs_rect != window.window_rect {
@@ -284,12 +272,7 @@ fn capture_desktop(options: &CaptureOptions) -> CaptureResult {
             96,
             options,
         ),
-        Err(reason) => CaptureResult {
-            status: CaptureStatus::Unavailable { reason },
-            meta: None,
-            png_bytes: Vec::new(),
-            pixel_digest: None,
-        },
+        Err(reason) => CaptureResult::failed(CaptureStatus::Unavailable { reason }),
     }
 }
 
@@ -300,14 +283,9 @@ fn capture_monitor(monitor_id: Option<&str>, options: &CaptureOptions) -> Captur
         None => monitors.into_iter().find(|m| m.is_primary),
     };
     let Some(mon) = mon else {
-        return CaptureResult {
-            status: CaptureStatus::Unavailable {
-                reason: "requested monitor not found".into(),
-            },
-            meta: None,
-            png_bytes: Vec::new(),
-            pixel_digest: None,
-        };
+        return CaptureResult::failed(CaptureStatus::Unavailable {
+            reason: "requested monitor not found".into(),
+        });
     };
     match capture_screen_rect_gdi(mon.rect) {
         Ok(img) => finalize_capture(
@@ -320,18 +298,13 @@ fn capture_monitor(monitor_id: Option<&str>, options: &CaptureOptions) -> Captur
             mon.dpi_x,
             options,
         ),
-        Err(reason) => CaptureResult {
-            status: CaptureStatus::Unavailable { reason },
-            meta: None,
-            png_bytes: Vec::new(),
-            pixel_digest: None,
-        },
+        Err(reason) => CaptureResult::failed(CaptureStatus::Unavailable { reason }),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finalize_capture(
-    mut img: RgbaImage,
+    img: RgbaImage,
     method: String,
     window_id: WindowId,
     window_rect: RectI32,
@@ -340,10 +313,72 @@ pub(crate) fn finalize_capture(
     dpi: u32,
     options: &CaptureOptions,
 ) -> CaptureResult {
+    let (res, _) = finalize_capture_with_prev(
+        img,
+        None,
+        method,
+        window_id,
+        window_rect,
+        client_rect,
+        capture_rect,
+        dpi,
+        options,
+    );
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_capture_with_prev(
+    mut img: RgbaImage,
+    prev_clean: Option<&RgbaImage>,
+    method: String,
+    window_id: WindowId,
+    window_rect: RectI32,
+    client_rect: RectI32,
+    capture_rect: RectI32,
+    dpi: u32,
+    options: &CaptureOptions,
+) -> (CaptureResult, RgbaImage) {
     img = maybe_downscale(img, options.max_width, options.max_height);
     let digest = fnv1a_64(&img.data);
-    match encode_png(&img) {
-        Ok(png_bytes) => {
+
+    let diff: Option<ImageDiffResult> = prev_clean.and_then(|prev| {
+        if prev.width == img.width && prev.height == img.height {
+            compute_image_diff(&prev.data, &img.data, img.width, img.height)
+        } else {
+            None
+        }
+    });
+
+    let encode_target = if options.include_diff_overlay {
+        if let Some(ref d) = diff {
+            if !d.changed_regions.is_empty() {
+                let mut annotated = img.clone();
+                draw_diff_overlay_rgba(
+                    &mut annotated.data,
+                    annotated.width,
+                    annotated.height,
+                    &d.changed_regions,
+                );
+                Some(annotated)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let to_encode = encode_target.as_ref().unwrap_or(&img);
+    let encoded = match options.format {
+        ImageFormat::Png => encode_png(to_encode),
+        ImageFormat::Jpeg => encode_jpeg(to_encode, options.quality),
+    };
+
+    let result = match encoded {
+        Ok(bytes) => {
             let meta = SnapshotMeta {
                 snapshot_id: String::new(), // assigned by EngineState::register_snapshot
                 window_id,
@@ -358,19 +393,17 @@ pub(crate) fn finalize_capture(
             CaptureResult {
                 status: CaptureStatus::Captured { method },
                 meta: Some(meta),
-                png_bytes,
+                png_bytes: bytes,
+                mime_type: options.format.mime_type().to_string(),
                 pixel_digest: Some(digest),
+                diff,
             }
         }
-        Err(reason) => CaptureResult {
-            status: CaptureStatus::Unavailable {
-                reason: format!("PNG encode failed: {reason}"),
-            },
-            meta: None,
-            png_bytes: Vec::new(),
-            pixel_digest: None,
-        },
-    }
+        Err(reason) => CaptureResult::failed(CaptureStatus::Unavailable {
+            reason: format!("{:?} encode failed: {reason}", options.format),
+        }),
+    };
+    (result, img)
 }
 
 /// Captures a single frame of `hwnd` via Windows Graphics Capture (D3D11 hardware or WARP software).
@@ -725,6 +758,26 @@ fn encode_png(img: &RgbaImage) -> Result<Vec<u8>, String> {
             .write_image_data(&img.data)
             .map_err(|e| format!("png write_image_data: {e}"))?;
     }
+    Ok(buf)
+}
+
+fn encode_jpeg(img: &RgbaImage, quality: u8) -> Result<Vec<u8>, String> {
+    let mut rgb = Vec::with_capacity((img.width * img.height * 3) as usize);
+    for px in img.data.as_chunks::<4>().0 {
+        rgb.push(px[0]);
+        rgb.push(px[1]);
+        rgb.push(px[2]);
+    }
+    let mut buf = Vec::new();
+    let encoder = jpeg_encoder::Encoder::new(&mut buf, quality.clamp(10, 100));
+    encoder
+        .encode(
+            &rgb,
+            img.width.min(u32::from(u16::MAX)) as u16,
+            img.height.min(u32::from(u16::MAX)) as u16,
+            jpeg_encoder::ColorType::Rgb,
+        )
+        .map_err(|e| format!("jpeg encode: {e}"))?;
     Ok(buf)
 }
 

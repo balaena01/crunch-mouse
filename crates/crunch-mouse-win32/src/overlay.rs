@@ -7,10 +7,14 @@ use std::time::{Duration, Instant};
 use crunch_mouse_core::{CursorColor, CursorStatus, EngineState, PointI32, VirtualCursor};
 use serde::{Deserialize, Serialize};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
-    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
+    GdiFlush, GetDC, GetStockObject, GetTextExtentPoint32W, ReleaseDC, SelectObject, SetBkMode,
+    SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_GUI_FONT, DEFAULT_PITCH,
+    DIB_RGB_COLORS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_BOLD,
+    FW_SEMIBOLD, HDC, HFONT, HGDIOBJ, OUT_TT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -24,12 +28,275 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::dpi::init_dpi_awareness;
 use crate::window_discovery::{hwnd_to_u64, is_point_occluded_for_window, u64_to_hwnd};
 
-const SURFACE_W: i32 = 340;
+const SURFACE_W: i32 = 380;
 const SURFACE_H: i32 = 124;
 const HOTSPOT_X: i32 = 32;
 const HOTSPOT_Y: i32 = 32;
 const RIPPLE_DURATION_MS: u64 = 350;
 const BADGE_SIZE: usize = 24;
+const LABEL_FONT_PX: i32 = 13;
+const MONOGRAM_FONT_PX: i32 = 13;
+
+/// Cached grayscale coverage mask rasterized from a Windows GDI Unicode font.
+#[derive(Clone)]
+struct TextMask {
+    width: usize,
+    height: usize,
+    /// Per-pixel coverage (`0..=255`), blended onto premultiplied BGRA without corrupting alpha.
+    alpha: Vec<u8>,
+}
+
+/// Offscreen GDI Unicode text rasterizer for transparent layered windows.
+///
+/// Renders white text on a black 32-bit DIB and extracts luminance coverage as an alpha mask
+/// so `UpdateLayeredWindow` premultiplied alpha is never zeroed out by GDI text calls.
+struct TextRasterizer {
+    mem_dc: HDC,
+    label_font: HFONT,
+    label_font_owned: bool,
+    monogram_font: HFONT,
+    monogram_font_owned: bool,
+    cache: HashMap<(String, bool, i32), TextMask>,
+}
+
+impl TextRasterizer {
+    fn new() -> Option<Self> {
+        let mem_dc = unsafe { CreateCompatibleDC(HDC::default()) };
+        if mem_dc.0.is_null() {
+            return None;
+        }
+        let (label_font, label_font_owned) = create_ui_font(LABEL_FONT_PX, FW_SEMIBOLD.0 as i32)?;
+        let (monogram_font, monogram_font_owned) =
+            create_ui_font(MONOGRAM_FONT_PX, FW_BOLD.0 as i32).unwrap_or((label_font, false));
+        Some(Self {
+            mem_dc,
+            label_font,
+            label_font_owned,
+            monogram_font,
+            monogram_font_owned,
+            cache: HashMap::new(),
+        })
+    }
+
+    fn font_for(&self, bold: bool) -> HFONT {
+        if bold {
+            self.monogram_font
+        } else {
+            self.label_font
+        }
+    }
+
+    fn measure_utf16(&self, utf16: &[u16], bold: bool) -> Option<(i32, i32)> {
+        if utf16.is_empty() {
+            return Some((0, LABEL_FONT_PX));
+        }
+        let font = self.font_for(bold);
+        let old = unsafe { SelectObject(self.mem_dc, HGDIOBJ(font.0)) };
+        let mut sz = SIZE::default();
+        let ok = unsafe { GetTextExtentPoint32W(self.mem_dc, utf16, &mut sz) }.as_bool();
+        unsafe {
+            let _ = SelectObject(self.mem_dc, old);
+        }
+        if ok && sz.cx > 0 && sz.cy > 0 {
+            Some((sz.cx, sz.cy))
+        } else {
+            None
+        }
+    }
+
+    /// Truncates `text` cleanly on Unicode scalar boundaries with trailing `...` to fit `max_px`.
+    fn truncate_to_width(&self, text: &str, max_px: i32, bold: bool) -> Option<(String, i32, i32)> {
+        let max_px = max_px.max(12);
+        let full_u16: Vec<u16> = text.encode_utf16().collect();
+        let (full_w, full_h) = self.measure_utf16(&full_u16, bold)?;
+        if full_w <= max_px {
+            return Some((text.to_string(), full_w, full_h));
+        }
+
+        let chars: Vec<char> = text.chars().collect();
+        let mut lo = 0usize;
+        let mut hi = chars.len();
+        let mut best: Option<(String, i32, i32)> = None;
+
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let mut candidate: String = chars[..mid].iter().collect();
+            candidate.push_str("...");
+            let u16s: Vec<u16> = candidate.encode_utf16().collect();
+            let Some((w, h)) = self.measure_utf16(&u16s, bold) else {
+                break;
+            };
+            if w <= max_px {
+                best = Some((candidate, w, h));
+                lo = mid + 1;
+            } else if mid == 0 {
+                break;
+            } else {
+                hi = mid - 1;
+            }
+        }
+
+        if let Some(found) = best {
+            Some(found)
+        } else {
+            let fallback = "...".to_string();
+            let u16s: Vec<u16> = fallback.encode_utf16().collect();
+            let (w, h) = self.measure_utf16(&u16s, bold)?;
+            Some((fallback, w.min(max_px), h))
+        }
+    }
+
+    fn rasterize(&mut self, text: &str, max_px: i32, bold: bool) -> Option<TextMask> {
+        if text.is_empty() || max_px <= 0 {
+            return None;
+        }
+        let key = (text.to_string(), bold, max_px);
+        if let Some(cached) = self.cache.get(&key) {
+            return Some(cached.clone());
+        }
+
+        let (fitted, text_w, text_h) = self.truncate_to_width(text, max_px, bold)?;
+        let w = (text_w + 2).clamp(1, max_px + 2);
+        let h = (text_h + 2).clamp(1, 32);
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let dib =
+            unsafe { CreateDIBSection(self.mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }
+                .ok()?;
+        if bits.is_null() {
+            unsafe {
+                let _ = DeleteObject(dib);
+            }
+            return None;
+        }
+
+        let pixel_count = (w as usize) * (h as usize);
+        unsafe {
+            std::ptr::write_bytes(bits as *mut u8, 0, pixel_count * 4);
+        }
+
+        let old_bmp = unsafe { SelectObject(self.mem_dc, dib) };
+        let font = self.font_for(bold);
+        let old_font = unsafe { SelectObject(self.mem_dc, HGDIOBJ(font.0)) };
+        unsafe {
+            let _ = SetBkMode(self.mem_dc, TRANSPARENT);
+            let _ = SetTextColor(self.mem_dc, COLORREF(0x00FF_FFFF));
+        }
+
+        let mut utf16: Vec<u16> = fitted.encode_utf16().collect();
+        let mut rect = RECT {
+            left: 1,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        unsafe {
+            let _ = DrawTextW(
+                self.mem_dc,
+                &mut utf16,
+                &mut rect,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let _ = GdiFlush();
+        }
+
+        let src = unsafe { std::slice::from_raw_parts(bits as *const u8, pixel_count * 4) };
+        let mut alpha = Vec::with_capacity(pixel_count);
+        for px in src.as_chunks::<4>().0 {
+            // White text on black background: BGRA luminance yields clean 0..=255 coverage.
+            let b = u32::from(px[0]);
+            let g = u32::from(px[1]);
+            let r = u32::from(px[2]);
+            let cov = ((r * 77 + g * 150 + b * 29) >> 8).min(255) as u8;
+            alpha.push(cov);
+        }
+
+        unsafe {
+            let _ = SelectObject(self.mem_dc, old_font);
+            let _ = SelectObject(self.mem_dc, old_bmp);
+            let _ = DeleteObject(dib);
+        }
+
+        let mask = TextMask {
+            width: w as usize,
+            height: h as usize,
+            alpha,
+        };
+        if self.cache.len() >= 96 {
+            self.cache.clear();
+        }
+        self.cache.insert(key, mask.clone());
+        Some(mask)
+    }
+}
+
+impl Drop for TextRasterizer {
+    fn drop(&mut self) {
+        if self.monogram_font_owned && !self.monogram_font.0.is_null() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.monogram_font.0));
+            }
+        }
+        if self.label_font_owned && !self.label_font.0.is_null() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.label_font.0));
+            }
+        }
+        if !self.mem_dc.0.is_null() {
+            unsafe {
+                let _ = DeleteDC(self.mem_dc);
+            }
+        }
+    }
+}
+
+fn create_ui_font(px_height: i32, weight: i32) -> Option<(HFONT, bool)> {
+    const FACES: [&str; 3] = ["Yu Gothic UI", "Meiryo UI", "Segoe UI"];
+    for face in FACES {
+        let mut wide: Vec<u16> = face.encode_utf16().collect();
+        wide.push(0);
+        let font = unsafe {
+            CreateFontW(
+                -px_height,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.0 as u32,
+                OUT_TT_PRECIS.0 as u32,
+                CLIP_DEFAULT_PRECIS.0 as u32,
+                ANTIALIASED_QUALITY.0 as u32,
+                (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+                PCWSTR(wide.as_ptr()),
+            )
+        };
+        if !font.0.is_null() {
+            return Some((font, true));
+        }
+    }
+    let stock = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
+    if !stock.0.is_null() {
+        Some((HFONT(stock.0), false))
+    } else {
+        None
+    }
+}
 
 /// Cached circular-clipped 24x24 RGBA portrait icon loaded from PNG (FR-003 / Phase 3).
 struct CachedBadge {
@@ -271,6 +538,7 @@ fn run_overlay_loop(
 
     let mut windows_map: HashMap<String, CursorWindow> = HashMap::new();
     let mut icon_cache = IconCache::new();
+    let mut text_rasterizer = TextRasterizer::new();
     let mut latest_cursors: Vec<VirtualCursor> = Vec::new();
     let mut dirty = false;
 
@@ -381,6 +649,16 @@ fn run_overlay_loop(
                 true
             };
 
+            if !should_show {
+                if let Some(cw) = windows_map.get_mut(&cursor.cursor_id) {
+                    if cw.shown && !cw.hwnd.0.is_null() {
+                        let _ = unsafe { ShowWindow(cw.hwnd, SW_HIDE) };
+                        cw.shown = false;
+                    }
+                }
+                continue;
+            }
+
             let cw = windows_map
                 .entry(cursor.cursor_id.clone())
                 .or_insert_with(|| {
@@ -396,16 +674,8 @@ fn run_overlay_loop(
                 continue;
             }
 
-            if !should_show {
-                if cw.shown {
-                    let _ = unsafe { ShowWindow(cw.hwnd, SW_HIDE) };
-                    cw.shown = false;
-                }
-                continue;
-            }
-
             visible_count += 1;
-            render_cursor_window(cw.hwnd, cursor, now_ms, &mut icon_cache);
+            render_cursor_window(cw.hwnd, cursor, now_ms, &mut icon_cache, &mut text_rasterizer);
             let flags = if cw.shown {
                 SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE
             } else {
@@ -482,7 +752,22 @@ fn render_cursor_window(
     cursor: &VirtualCursor,
     now_ms: u64,
     icon_cache: &mut IconCache,
+    text_rasterizer: &mut Option<TextRasterizer>,
 ) {
+    let canvas = compose_cursor_canvas(cursor, now_ms, icon_cache, text_rasterizer);
+    present_layered_dib(
+        hwnd,
+        PointI32::new(cursor.position.x - HOTSPOT_X, cursor.position.y - HOTSPOT_Y),
+        &canvas,
+    );
+}
+
+fn compose_cursor_canvas(
+    cursor: &VirtualCursor,
+    now_ms: u64,
+    icon_cache: &mut IconCache,
+    text_rasterizer: &mut Option<TextRasterizer>,
+) -> PixelCanvas {
     let mut canvas = PixelCanvas::new(SURFACE_W as usize, SURFACE_H as usize);
 
     // 1. Click ripple animation if clicked recently.
@@ -519,7 +804,7 @@ fn render_cursor_window(
     // 3. Pointer arrow polygon with dark border + colored fill.
     canvas.draw_pointer(HOTSPOT_X, HOTSPOT_Y, cursor.color);
 
-    // 4. Character badge + status + name/activity pill + optional task progress bar (Phase 3).
+    // 4. Character badge + status + Unicode name/activity pill + optional task progress bar.
     let status_color = match cursor.status {
         CursorStatus::Idle => CursorColor::rgba(140, 220, 140, 240),
         CursorStatus::Working => CursorColor::rgba(80, 190, 255, 240),
@@ -544,16 +829,30 @@ fn render_cursor_window(
     } else {
         format!("{display_name}: {}", cursor.activity_label)
     };
-    let truncated: String = label.chars().take(32).collect();
 
     let badge_x = HOTSPOT_X + 16;
     let badge_y = HOTSPOT_Y + 10;
     let pill_x = badge_x + BADGE_SIZE as i32 + 4;
-    let pill_y = badge_y + 2;
-    let text_w = (truncated.len() as i32) * 6;
-    let pill_w = (text_w + 22).clamp(56, SURFACE_W - pill_x - 4);
+    let pill_y = badge_y + 1;
+    let max_pill_w = (SURFACE_W - pill_x - 4).max(64);
+    let max_text_w = (max_pill_w - 22).max(24);
     let has_progress = cursor.task_progress.is_some();
-    let pill_h = if has_progress { 24 } else { 19 };
+
+    let label_mask = text_rasterizer
+        .as_mut()
+        .and_then(|r| r.rasterize(&label, max_text_w, false));
+
+    let (pill_w, pill_h) = if let Some(ref mask) = label_mask {
+        let w = (mask.width as i32 + 22).clamp(56, max_pill_w);
+        let h = if has_progress { 27 } else { 22 };
+        (w, h)
+    } else {
+        let truncated_ascii: String = label.chars().take(32).collect();
+        let text_w = (truncated_ascii.chars().count() as i32) * 6;
+        let w = (text_w + 22).clamp(56, max_pill_w);
+        let h = if has_progress { 24 } else { 19 };
+        (w, h)
+    };
 
     // Draw pill background & border.
     canvas.fill_rect(
@@ -561,16 +860,21 @@ fn render_cursor_window(
         pill_y,
         pill_w,
         pill_h,
-        CursorColor::rgba(20, 24, 34, 220),
+        CursorColor::rgba(20, 24, 34, 224),
     );
     canvas.stroke_rect(pill_x, pill_y, pill_w, pill_h, cursor.color);
-    canvas.fill_circle(pill_x + 8, pill_y + 9, 4, status_color);
-    canvas.draw_ascii_text(
-        pill_x + 16,
-        pill_y + 5,
-        &truncated,
-        CursorColor::rgba(245, 248, 255, 255),
-    );
+
+    let text_area_h = if has_progress { pill_h - 6 } else { pill_h };
+    canvas.fill_circle(pill_x + 8, pill_y + text_area_h / 2, 4, status_color);
+
+    let text_color = CursorColor::rgba(245, 248, 255, 255);
+    if let Some(ref mask) = label_mask {
+        let ty = pill_y + ((text_area_h - mask.height as i32) / 2).max(1);
+        canvas.blit_text_mask_with_shadow(pill_x + 15, ty, mask, text_color);
+    } else {
+        let truncated_ascii: String = label.chars().take(32).collect();
+        canvas.draw_ascii_text(pill_x + 16, pill_y + 5, &truncated_ascii, text_color);
+    }
 
     // Optional progress bar inside the bottom of the pill.
     if let Some(pct) = cursor.task_progress {
@@ -584,7 +888,7 @@ fn render_cursor_window(
         }
     }
 
-    // Draw 24x24 circular character PNG badge, or graceful colored monogram fallback.
+    // Draw 24x24 circular character PNG badge, or graceful Unicode monogram fallback.
     let badge_cx = badge_x + (BADGE_SIZE as i32) / 2;
     let badge_cy = badge_y + (BADGE_SIZE as i32) / 2;
     let badge_loaded = cursor
@@ -612,25 +916,30 @@ fn render_cursor_window(
             (BADGE_SIZE as f64) * 0.5,
             cursor.color,
         );
-        let initial = display_name
-            .chars()
-            .next()
-            .unwrap_or('A')
-            .to_ascii_uppercase()
-            .to_string();
-        canvas.draw_ascii_text(
-            badge_cx - 2,
-            badge_cy - 3,
-            &initial,
-            CursorColor::rgba(255, 255, 255, 255),
-        );
+        let first_ch = display_name.chars().next().unwrap_or('A');
+        let initial = if first_ch.is_ascii() {
+            first_ch.to_ascii_uppercase().to_string()
+        } else {
+            first_ch.to_string()
+        };
+        let mono_mask = text_rasterizer
+            .as_mut()
+            .and_then(|r| r.rasterize(&initial, BADGE_SIZE as i32 - 4, true));
+        if let Some(ref mask) = mono_mask {
+            let mx = badge_cx - (mask.width as i32) / 2;
+            let my = badge_cy - (mask.height as i32) / 2;
+            canvas.blit_text_mask_with_shadow(mx, my, mask, CursorColor::rgba(255, 255, 255, 255));
+        } else {
+            canvas.draw_ascii_text(
+                badge_cx - 2,
+                badge_cy - 3,
+                &initial,
+                CursorColor::rgba(255, 255, 255, 255),
+            );
+        }
     }
 
-    present_layered_dib(
-        hwnd,
-        PointI32::new(cursor.position.x - HOTSPOT_X, cursor.position.y - HOTSPOT_Y),
-        &canvas,
-    );
+    canvas
 }
 
 fn present_layered_dib(hwnd: HWND, dst_pos: PointI32, canvas: &PixelCanvas) {
@@ -828,7 +1137,33 @@ impl PixelCanvas {
         }
     }
 
-    /// Minimal built-in 5x7 ASCII bitmap font (no GDI font handles or alpha corruption).
+    /// Blends a GDI-rasterized Unicode coverage mask onto premultiplied BGRA with a subtle drop shadow.
+    fn blit_text_mask_with_shadow(&mut self, ox: i32, oy: i32, mask: &TextMask, c: CursorColor) {
+        self.blit_text_mask(ox, oy + 1, mask, CursorColor::rgba(0, 0, 0, 150));
+        self.blit_text_mask(ox, oy, mask, c);
+    }
+
+    fn blit_text_mask(&mut self, ox: i32, oy: i32, mask: &TextMask, c: CursorColor) {
+        for y in 0..mask.height {
+            for x in 0..mask.width {
+                let cov = mask.alpha[y * mask.width + x];
+                if cov == 0 {
+                    continue;
+                }
+                let eff_a = ((u32::from(c.a) * u32::from(cov)) / 255) as u8;
+                if eff_a == 0 {
+                    continue;
+                }
+                self.blend_pixel(
+                    ox + x as i32,
+                    oy + y as i32,
+                    CursorColor::rgba(c.r, c.g, c.b, eff_a),
+                );
+            }
+        }
+    }
+
+    /// Minimal built-in 5x7 ASCII bitmap font fallback (used only if GDI font creation fails).
     fn draw_ascii_text(&mut self, start_x: i32, start_y: i32, text: &str, c: CursorColor) {
         let mut x = start_x;
         for ch in text.chars() {
@@ -910,5 +1245,114 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '%' => [0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13],
         ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
         _ => [0x0E, 0x11, 0x02, 0x04, 0x04, 0x00, 0x04],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unicode_japanese_label_renders_non_transparent_distinct_glyphs() {
+        let mut rasterizer = TextRasterizer::new().expect("GDI TextRasterizer must initialize");
+
+        let jp_mask = rasterizer
+            .rasterize("夜汐くじら · 確認中", 280, false)
+            .expect("Japanese label must rasterize");
+        let q_mask = rasterizer
+            .rasterize("??????????", 280, false)
+            .expect("fallback '?' label must rasterize");
+
+        assert!(jp_mask.width > 40 && jp_mask.height >= 10);
+        let jp_lit = jp_mask.alpha.iter().filter(|&&a| a >= 128).count();
+        assert!(
+            jp_lit >= 80,
+            "expected at least 80 bright coverage pixels for Japanese text, got {jp_lit}"
+        );
+        assert_ne!(
+            jp_mask.alpha, q_mask.alpha,
+            "Japanese glyphs must not collapse to '?' fallback"
+        );
+
+        // Verify Japanese single-char monogram '夜' is distinct from '?' too.
+        let mono_jp = rasterizer.rasterize("夜", 20, true).expect("kanji monogram");
+        let mono_q = rasterizer.rasterize("?", 20, true).expect("'?' monogram");
+        assert!(mono_jp.alpha.iter().filter(|&&a| a >= 128).count() >= 15);
+        assert_ne!(mono_jp.alpha, mono_q.alpha);
+
+        // Compose full layered cursor canvas and verify premultiplied BGRA alpha is preserved!
+        let mut cursor = VirtualCursor::new(
+            "agent-jp",
+            "cur-jp",
+            CursorColor::from_hex("#40C4FF").unwrap(),
+        );
+        cursor.character_name = Some("夜汐くじら".into());
+        cursor.activity_label = "GitHub リポジトリを確認中...".into();
+        cursor.task_progress = Some(60);
+
+        let mut icon_cache = IconCache::new();
+        let mut opt_rast = Some(rasterizer);
+        let canvas = compose_cursor_canvas(&cursor, 0, &mut icon_cache, &mut opt_rast);
+
+        let badge_x = HOTSPOT_X + 16;
+        let badge_y = HOTSPOT_Y + 10;
+        let pill_x = badge_x + BADGE_SIZE as i32 + 4;
+        let pill_y = badge_y + 1;
+
+        let mut opaque_white_text_pixels = 0usize;
+        for y in (pill_y + 2)..(pill_y + 20) {
+            for x in (pill_x + 15)..(SURFACE_W - 6) {
+                let idx = (y as usize * canvas.width + x as usize) * 4;
+                let (b, g, r, a) = (
+                    canvas.bgra_premul[idx],
+                    canvas.bgra_premul[idx + 1],
+                    canvas.bgra_premul[idx + 2],
+                    canvas.bgra_premul[idx + 3],
+                );
+                // Every pixel inside the pill MUST have intact alpha (never zeroed by GDI!)
+                if a >= 220 && r >= 170 && g >= 170 && b >= 170 {
+                    opaque_white_text_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            opaque_white_text_pixels >= 60,
+            "expected >= 60 bright opaque white text pixels inside pill, got {opaque_white_text_pixels}"
+        );
+
+        // Verify badge monogram area also has bright opaque pixels for '夜'.
+        let mut badge_white_pixels = 0usize;
+        for y in (badge_y + 3)..(badge_y + BADGE_SIZE as i32 - 3) {
+            for x in (badge_x + 3)..(badge_x + BADGE_SIZE as i32 - 3) {
+                let idx = (y as usize * canvas.width + x as usize) * 4;
+                let (b, g, r, a) = (
+                    canvas.bgra_premul[idx],
+                    canvas.bgra_premul[idx + 1],
+                    canvas.bgra_premul[idx + 2],
+                    canvas.bgra_premul[idx + 3],
+                );
+                if a >= 220 && r >= 180 && g >= 180 && b >= 180 {
+                    badge_white_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            badge_white_pixels >= 10,
+            "expected >= 10 bright opaque pixels for Japanese monogram '夜', got {badge_white_pixels}"
+        );
+    }
+
+    #[test]
+    fn unicode_truncation_respects_utf8_boundaries_and_max_width() {
+        let rasterizer = TextRasterizer::new().expect("GDI TextRasterizer must initialize");
+        let long_jp = "夜汐くじら: これは非常に長い日本語の作業ラベルでキャンバス幅を超えるケースの検証です";
+        let max_px = 160;
+        let (fitted, w, h) = rasterizer
+            .truncate_to_width(long_jp, max_px, false)
+            .expect("truncation must succeed");
+        assert!(fitted.ends_with("..."), "expected trailing '...', got '{fitted}'");
+        assert!(fitted.starts_with("夜汐くじら"), "must preserve leading Japanese text");
+        assert!(w <= max_px, "truncated width {w} must be <= {max_px}");
+        assert!(h > 0);
     }
 }

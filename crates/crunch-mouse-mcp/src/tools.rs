@@ -1,15 +1,87 @@
+use std::path::Path;
+
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use crunch_mouse_core::{
     AgentPermissions, AllowedOp, CaptureStatus, CaptureTarget, CharacterProfile, CoordinateSpace,
-    CursorColor, ElementAction, InputAction, LockMode, LockWaitPolicy, MouseButton, PointF64,
-    RectI32, ResourceKind, ResumePolicy, WindowId,
+    CursorColor, ElementAction, ImageFormat, InputAction, LockMode, LockWaitPolicy, MouseButton,
+    PointF64, RectI32, ReplayMode, ResourceKind, ResumePolicy, WindowId,
 };
-use crunch_mouse_win32::{CaptureOptions, Win32Runtime};
+use crunch_mouse_win32::{
+    CaptureOptions, CdpEndpointConfig, JsonRpcAppAdapter, JsonRpcAppAdapterConfig, Win32Runtime,
+};
 use serde_json::{json, Value};
 
-/// Returns MCP tool schemas for all 19 Phase 1 tools (FR-021).
+/// Returns MCP tool schemas for all 35 tools (Phase 1–4, FR-021).
 pub fn tool_definitions() -> Value {
+    let mut base = base_tool_definitions();
+    if let Some(arr) = base.as_array_mut() {
+        arr.extend(phase4_tool_definitions());
+    }
+    base
+}
+
+fn phase4_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "register_cdp_endpoint",
+            "description": "Register a loopback-only (127.0.0.1/localhost/::1) Chrome DevTools Protocol (CDP) endpoint for non-interfering browser/Electron input, capture, and AX/DOM tree inspection.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["endpoint_id", "port"],
+                "properties": {
+                    "endpoint_id": { "type": "string" },
+                    "host": { "type": "string", "default": "127.0.0.1" },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "matched_apps": { "type": "array", "items": { "type": "string" } },
+                    "title_filter": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "register_adapter",
+            "description": "Register a pluggable loopback JSON-RPC 2.0 application adapter (e.g., blender_ipc preset for OpenGL/Vulkan viewports) for non-interfering app-specific automation.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["port"],
+                "properties": {
+                    "preset": { "type": "string", "enum": ["blender_ipc"] },
+                    "adapter_id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "host": { "type": "string", "default": "127.0.0.1" },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "path": { "type": "string", "default": "/rpc" },
+                    "matched_apps": { "type": "array", "items": { "type": "string" } },
+                    "semantic_actions": { "type": "array", "items": { "type": "string" } },
+                    "auth_token": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "list_adapters",
+            "description": "List all registered application adapters and loopback CDP endpoints.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "replay_audit_log",
+            "description": "Replay a JSONL audit log either visually on the transparent overlay (zero OS input) or in execute mode (re-verifying window identity, permissions, operation mode, and Lean 4 kernel while skipping [REDACTED] secrets).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["visual", "execute"], "default": "visual" },
+                    "speed_scale": { "type": "number", "default": 1.0 }
+                }
+            }
+        }),
+    ]
+}
+
+fn base_tool_definitions() -> Value {
     json!([
         {
             "name": "list_windows",
@@ -115,6 +187,18 @@ pub fn tool_definitions() -> Value {
                     "element_id": { "type": "string" },
                     "max_width": { "type": "integer" },
                     "max_height": { "type": "integer" },
+                    "format": { "type": "string", "enum": ["png", "jpeg"], "default": "png" },
+                    "quality": { "type": "integer", "minimum": 10, "maximum": 100, "default": 80 },
+                    "crop_rect": {
+                        "type": "object",
+                        "properties": {
+                            "left": { "type": "integer" },
+                            "top": { "type": "integer" },
+                            "right": { "type": "integer" },
+                            "bottom": { "type": "integer" }
+                        }
+                    },
+                    "include_diff_overlay": { "type": "boolean", "default": false },
                     "include_image": { "type": "boolean", "default": true }
                 }
             }
@@ -638,6 +722,32 @@ fn dispatch_inner(runtime: &Win32Runtime, name: &str, args: &Value) -> Result<Va
                 },
                 other => return Err(format!("unknown capture target '{other}'")),
             };
+            let format = match args
+                .get("format")
+                .and_then(Value::as_str)
+                .unwrap_or("png")
+            {
+                "png" => ImageFormat::Png,
+                "jpeg" | "jpg" => ImageFormat::Jpeg,
+                other => return Err(format!("unknown image format '{other}'")),
+            };
+            let quality = args
+                .get("quality")
+                .and_then(Value::as_u64)
+                .unwrap_or(80)
+                .clamp(10, 100) as u8;
+            let crop_rect = args.get("crop_rect").map(|r| {
+                RectI32::new(
+                    r.get("left").and_then(Value::as_i64).unwrap_or(0) as i32,
+                    r.get("top").and_then(Value::as_i64).unwrap_or(0) as i32,
+                    r.get("right").and_then(Value::as_i64).unwrap_or(0) as i32,
+                    r.get("bottom").and_then(Value::as_i64).unwrap_or(0) as i32,
+                )
+            });
+            let include_diff_overlay = args
+                .get("include_diff_overlay")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let options = CaptureOptions {
                 max_width: args
                     .get("max_width")
@@ -647,6 +757,10 @@ fn dispatch_inner(runtime: &Win32Runtime, name: &str, args: &Value) -> Result<Va
                     .get("max_height")
                     .and_then(Value::as_u64)
                     .map(|v| v as u32),
+                format,
+                quality,
+                crop_rect,
+                include_diff_overlay,
                 force_print_window: false,
             };
             let include_image = args
@@ -661,8 +775,11 @@ fn dispatch_inner(runtime: &Win32Runtime, name: &str, args: &Value) -> Result<Va
                 "untrusted_external_data": true,
                 "status": cap.status,
                 "meta": cap.meta,
+                "mime_type": cap.mime_type,
                 "pixel_digest": cap.pixel_digest,
+                "diff": cap.diff,
                 "png_bytes_len": cap.png_bytes.len(),
+                "image_bytes_len": cap.png_bytes.len(),
             });
 
             let mut content = vec![json!({
@@ -675,7 +792,7 @@ fn dispatch_inner(runtime: &Win32Runtime, name: &str, args: &Value) -> Result<Va
             {
                 content.push(json!({
                     "type": "image",
-                    "mimeType": "image/png",
+                    "mimeType": cap.mime_type,
                     "data": BASE64.encode(&cap.png_bytes),
                 }));
             }
@@ -1145,6 +1262,135 @@ fn dispatch_inner(runtime: &Win32Runtime, name: &str, args: &Value) -> Result<Va
         "get_kernel_status" => {
             let status = runtime.kernel_status();
             Ok(text_result(&json!(status)))
+        }
+        "register_cdp_endpoint" => {
+            let endpoint_id = req_str(args, "endpoint_id")?.to_string();
+            let host = args
+                .get("host")
+                .and_then(Value::as_str)
+                .unwrap_or("127.0.0.1")
+                .to_string();
+            let port = args
+                .get("port")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "missing numeric 'port'".to_string())? as u16;
+            let matched_apps = args
+                .get("matched_apps")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let title_filter = args
+                .get("title_filter")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let registered = runtime
+                .register_cdp_endpoint(CdpEndpointConfig {
+                    endpoint_id,
+                    host,
+                    port,
+                    matched_apps,
+                    title_filter,
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(text_result(&json!({ "registered": true, "endpoint": registered })))
+        }
+        "register_adapter" => {
+            let port = args
+                .get("port")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "missing numeric 'port'".to_string())? as u16;
+            let auth_token = args
+                .get("auth_token")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let info = if args.get("preset").and_then(Value::as_str) == Some("blender_ipc") {
+                let adapter =
+                    JsonRpcAppAdapter::blender_ipc(port, auth_token).map_err(|e| e.to_string())?;
+                runtime.register_adapter(std::sync::Arc::new(adapter))
+            } else {
+                let adapter_id = req_str(args, "adapter_id")?.to_string();
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&adapter_id)
+                    .to_string();
+                let host = args
+                    .get("host")
+                    .and_then(Value::as_str)
+                    .unwrap_or("127.0.0.1")
+                    .to_string();
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("/rpc")
+                    .to_string();
+                let matched_apps: Vec<String> = args
+                    .get("matched_apps")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let semantic_actions: Vec<String> = args
+                    .get("semantic_actions")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                runtime
+                    .register_jsonrpc_adapter(JsonRpcAppAdapterConfig {
+                        adapter_id,
+                        name,
+                        host,
+                        port,
+                        path,
+                        matched_apps,
+                        semantic_actions,
+                        auth_token,
+                    })
+                    .map_err(|e| e.to_string())?
+            };
+            Ok(text_result(&json!({ "registered": true, "adapter": info })))
+        }
+        "list_adapters" => {
+            let adapters = runtime.list_adapters();
+            let cdp_endpoints = runtime.list_cdp_endpoints();
+            Ok(text_result(&json!({
+                "adapters": adapters,
+                "cdp_endpoints": cdp_endpoints,
+            })))
+        }
+        "replay_audit_log" => {
+            let path = req_str(args, "path")?;
+            let mode = match args
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("visual")
+            {
+                "visual" => ReplayMode::Visual,
+                "execute" => ReplayMode::Execute,
+                other => return Err(format!("unknown replay mode '{other}'")),
+            };
+            let speed_scale = args
+                .get("speed_scale")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0);
+            let summary = runtime
+                .replay_audit_log(Path::new(path), mode, speed_scale)
+                .map_err(|e| e.to_string())?;
+            Ok(text_result(&json!(summary)))
         }
         other => Err(format!("unknown tool '{other}'")),
     }

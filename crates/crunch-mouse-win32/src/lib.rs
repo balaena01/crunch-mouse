@@ -1,5 +1,7 @@
+pub mod app_adapter;
 pub mod capture;
 pub mod capture_pool;
+pub mod cdp;
 pub mod dialog;
 pub mod dpi;
 pub mod hotkey;
@@ -12,8 +14,10 @@ pub mod uia;
 pub mod win32_input;
 pub mod window_discovery;
 
+pub use app_adapter::{JsonRpcAppAdapter, JsonRpcAppAdapterConfig};
 pub use capture::{capture_target, CaptureOptions};
 pub use capture_pool::WgcSessionPool;
+pub use cdp::{validate_loopback_host, CdpBackend, CdpEndpointConfig};
 pub use dialog::discover_owned_dialogs;
 pub use dpi::{init_dpi_awareness, list_monitors, monitor_for_window, window_dpi};
 pub use hotkey::{

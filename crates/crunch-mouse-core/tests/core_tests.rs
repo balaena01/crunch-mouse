@@ -236,6 +236,7 @@ impl InputBackend for MockBackend {
                 may_have_executed: self.may_have_executed,
             },
             latency_ms: 0.5,
+            diff: None,
         })
     }
 }
@@ -829,4 +830,222 @@ fn abnormal_exit_closed_window_cleanup_and_lease_expiry() {
     assert_eq!(expired.len(), 1);
     assert_eq!(expired[0].0, "agent-stale");
     assert!(engine.list_locks().is_empty());
+}
+
+#[test]
+fn phase4_image_diff_detects_changed_regions_ssim_and_noop() {
+    use crunch_mouse_core::{compute_image_diff, draw_diff_overlay_rgba};
+
+    let (w, h) = (64u32, 64u32);
+    let before = vec![40u8; (w * h * 4) as usize];
+    let mut after = before.clone();
+
+    // Identical frames -> no meaningful change, SSIM == 1.0, zero regions.
+    let same = compute_image_diff(&before, &after, w, h).unwrap();
+    assert!(!same.meaningful_change);
+    assert_eq!(same.changed_pixels, 0);
+    assert!(same.changed_regions.is_empty());
+    assert!((same.ssim - 1.0).abs() < 1e-6);
+
+    // Paint a bright 16x16 square at (16, 16)..(32, 32).
+    for y in 16..32u32 {
+        for x in 16..32u32 {
+            let i = ((y * w + x) * 4) as usize;
+            after[i] = 240;
+            after[i + 1] = 200;
+            after[i + 2] = 60;
+            after[i + 3] = 255;
+        }
+    }
+    let diff = compute_image_diff(&before, &after, w, h).unwrap();
+    assert!(diff.meaningful_change);
+    assert_eq!(diff.changed_pixels, 256);
+    assert!(diff.diff_ratio > 0.05);
+    assert!(diff.ssim < 0.99);
+    assert_eq!(diff.changed_regions.len(), 1);
+    let r = diff.changed_regions[0];
+    assert_eq!((r.left, r.top, r.right, r.bottom), (16, 16, 32, 32));
+
+    // Overlay draws magenta outline pixels on the changed region border.
+    draw_diff_overlay_rgba(&mut after, w, h, &diff.changed_regions);
+    let top_left = ((16 * w + 16) * 4) as usize;
+    assert_eq!((after[top_left], after[top_left + 1], after[top_left + 2]), (255, 40, 200));
+}
+
+#[test]
+fn phase4_adapter_registry_matches_window_and_prioritizes_over_win32() {
+    use std::sync::Arc;
+    use crunch_mouse_core::{AdapterInfo, AdapterRegistry, AppAdapter, AppAdapterBackend};
+
+    struct DummyBlenderAdapter;
+    impl AppAdapter for DummyBlenderAdapter {
+        fn info(&self) -> AdapterInfo {
+            AdapterInfo {
+                adapter_id: "blender_mock".into(),
+                name: "Blender Mock".into(),
+                matched_apps: vec!["blender.exe".into()],
+                endpoint: Some("http://127.0.0.1:9999/rpc".into()),
+                non_interfering: true,
+                supported_ops: vec![AllowedOp::Click, AllowedOp::TypeText],
+                semantic_actions: vec!["select_object".into()],
+            }
+        }
+        fn execute(
+            &self,
+            _window: &WindowInfo,
+            _action: &InputAction,
+        ) -> Result<ExecutionOutcome, CoreError> {
+            Ok(ExecutionOutcome {
+                backend: BackendKind::AppAdapter,
+                dispatched: true,
+                verification: VerificationStatus::Verified {
+                    evidence: "blender_mock_ok".into(),
+                },
+                side_effects: SideEffectReport {
+                    dispatched_to_target: true,
+                    may_have_executed: true,
+                    ..Default::default()
+                },
+                latency_ms: 0.2,
+                diff: None,
+            })
+        }
+    }
+
+    let reg = Arc::new(AdapterRegistry::new());
+    reg.register(Arc::new(DummyBlenderAdapter));
+    assert_eq!(reg.list().len(), 1);
+
+    let blender_win = sample_window(0x900, 50, 1234, "blender.exe");
+    let notepad_win = sample_window(0x901, 51, 1234, "notepad.exe");
+    let click = InputAction::Click {
+        x: 10,
+        y: 10,
+        button: MouseButton::Left,
+    };
+
+    let win32_calls = Arc::new(AtomicUsize::new(0));
+    let backends: Vec<Box<dyn InputBackend>> = vec![
+        Box::new(MockBackend {
+            kind: BackendKind::Win32Message,
+            non_interfering: true,
+            succeeds: true,
+            may_have_executed: true,
+            calls: Arc::clone(&win32_calls),
+        }),
+        Box::new(AppAdapterBackend::new(Arc::clone(&reg))),
+    ];
+
+    // Blender window MUST select AppAdapter over Win32Message!
+    let out = BackendSelector::execute_with_fallback(
+        &backends,
+        OperationMode::StrictIsolated,
+        &blender_win,
+        &click,
+    )
+    .unwrap();
+    assert_eq!(out.backend, BackendKind::AppAdapter);
+    assert_eq!(win32_calls.load(Ordering::SeqCst), 0);
+
+    // Non-matching app (notepad.exe) falls straight through to Win32Message!
+    let out2 = BackendSelector::execute_with_fallback(
+        &backends,
+        OperationMode::StrictIsolated,
+        &notepad_win,
+        &click,
+    )
+    .unwrap();
+    assert_eq!(out2.backend, BackendKind::Win32Message);
+    assert_eq!(win32_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn cursor_position_and_visibility_lifecycle_across_assign_handoff_and_unassign() {
+    let mut engine = EngineState::new(OperationMode::StrictIsolated);
+
+    // Window with distinct non-zero client_rect (108..592, 138..492) -> center (350, 315).
+    let win = sample_window(0xA100, 77, 5000, "editor.exe");
+    let expected_center = PointI32::new(
+        win.client_rect.left + win.client_rect.width() / 2,
+        win.client_rect.top + win.client_rect.height() / 2,
+    );
+
+    // 1. assign_window creates cursor centered in client_rect and visible = true.
+    let cur_a = engine
+        .assign_window("agent-a", &win, Some("t1".into()), None, None, None, true)
+        .unwrap();
+    assert!(cur_a.visible, "assigned cursor must be visible");
+    assert_eq!(cur_a.target_window, Some(win.window_id));
+    assert_eq!(
+        cur_a.position, expected_center,
+        "assign_window must center cursor in client_rect"
+    );
+
+    // 2. assign_window falls back to window_rect center when client_rect has zero/negative size.
+    let mut empty_client_win = sample_window(0xA101, 78, 5001, "canvas.exe");
+    empty_client_win.window_rect = RectI32::new(200, 300, 600, 700);
+    empty_client_win.client_rect = RectI32::new(200, 300, 200, 300);
+    let cur_c = engine
+        .assign_window("agent-c", &empty_client_win, None, None, None, None, true)
+        .unwrap();
+    assert!(cur_c.visible);
+    assert_eq!(cur_c.position, PointI32::new(400, 500));
+
+    // 3. Move agent-a's cursor to a valid in-window coordinate, then handoff to agent-b.
+    let in_window_pos = PointI32::new(win.client_rect.left + 80, win.client_rect.top + 90);
+    engine.apply_cursor_update(
+        &cur_a.cursor_id,
+        Some(in_window_pos),
+        &InputAction::Move { x: 80, y: 90 },
+        "editing",
+    );
+    let (handoff1, _) = engine
+        .handoff_window("agent-a", "agent-b", &win, Some("t2".into()), None, None, None)
+        .unwrap();
+    let old_a = engine.get_cursor(&cur_a.cursor_id).unwrap();
+    assert_eq!(old_a.target_window, None);
+    assert!(!old_a.visible, "handoff source cursor must be auto-hidden");
+
+    let new_b = engine.get_cursor(&handoff1.to_cursor_id).unwrap();
+    assert_eq!(new_b.target_window, Some(win.window_id));
+    assert!(new_b.visible, "handoff destination cursor must be visible");
+    assert_eq!(
+        new_b.position, in_window_pos,
+        "handoff destination should inherit valid in-window position"
+    );
+
+    // 4. Handoff when source cursor is outside window bounds falls back to window center
+    //    and re-shows a previously hidden destination cursor (agent-a).
+    engine.get_cursor_mut(&handoff1.to_cursor_id).unwrap().position = PointI32::new(0, 0);
+    let (handoff2, _) = engine
+        .handoff_window("agent-b", "agent-a", &win, Some("t3".into()), None, None, None)
+        .unwrap();
+    let old_b = engine.get_cursor(&handoff1.to_cursor_id).unwrap();
+    assert_eq!(old_b.target_window, None);
+    assert!(!old_b.visible, "agent-b cursor must be hidden after handoff");
+
+    let reused_a = engine.get_cursor(&handoff2.to_cursor_id).unwrap();
+    assert_eq!(reused_a.target_window, Some(win.window_id));
+    assert!(reused_a.visible, "reused destination cursor must become visible");
+    assert_eq!(
+        reused_a.position, expected_center,
+        "out-of-bounds source position must fall back to window center"
+    );
+
+    // 5. unassign_window clears target_window and hides the cursor.
+    engine.unassign_window("agent-a", win.window_id).unwrap();
+    let after_unassign = engine.get_cursor(&cur_a.cursor_id).unwrap();
+    assert_eq!(after_unassign.target_window, None);
+    assert!(
+        !after_unassign.visible,
+        "unassigned cursor must be auto-hidden"
+    );
+
+    // 6. Re-assigning the same agent to a window restores visible = true at window center.
+    let reassigned = engine
+        .assign_window("agent-a", &win, None, None, None, None, true)
+        .unwrap();
+    assert!(reassigned.visible);
+    assert_eq!(reassigned.target_window, Some(win.window_id));
+    assert_eq!(reassigned.position, expected_center);
 }

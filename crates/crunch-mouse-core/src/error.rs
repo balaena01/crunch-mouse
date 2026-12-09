@@ -99,4 +99,7 @@ pub enum CoreError {
 
     #[error("formal kernel rejected '{operation}': {reason}")]
     KernelRejected { operation: String, reason: String },
+
+    #[error("I/O error: {reason}")]
+    IoError { reason: String },
 }

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::cursor::MouseButton;
+use crate::diff::ImageDiffResult;
 use crate::error::CoreError;
 use crate::mode::OperationMode;
 use crate::permissions::AllowedOp;
@@ -181,6 +182,8 @@ pub struct ExecutionOutcome {
     pub verification: VerificationStatus,
     pub side_effects: SideEffectReport,
     pub latency_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<ImageDiffResult>,
 }
 
 /// Common interface implemented by every input backend (FR-005).

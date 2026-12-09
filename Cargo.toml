@@ -22,6 +22,7 @@ thiserror = "2.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4.5", features = ["derive"] }
 base64 = "0.22"
+jpeg-encoder = "0.6"
 png = "0.17"
 windows = { version = "0.58", features = [
     "Foundation",

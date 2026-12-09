@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use crunch_mouse_core::OperationMode;
+use crunch_mouse_core::{OperationMode, ReplayMode};
 use crunch_mouse_mcp::{serve_stdio, spawn_loopback_http};
 use crunch_mouse_win32::{RuntimeConfig, Win32Runtime};
 use tracing_subscriber::EnvFilter;
@@ -78,6 +78,24 @@ enum Commands {
         #[arg(long)]
         all: bool,
         /// Emit JSON instead of a table
+        #[arg(long)]
+        json: bool,
+    },
+    /// Replay a recorded JSONL audit log visually on the overlay (default) or in live execute mode (FR-030)
+    Replay {
+        /// Path to the JSONL audit log file
+        #[arg(long)]
+        log: PathBuf,
+        /// Re-execute actions against live windows after re-verifying safety/kernel checks (default: visual-only)
+        #[arg(long)]
+        execute: bool,
+        /// Playback speed multiplier for visual replay (default: 1.0)
+        #[arg(long, default_value_t = 1.0)]
+        speed: f64,
+        /// Disable overlay window during headless replay
+        #[arg(long)]
+        no_overlay: bool,
+        /// Emit JSON replay summary
         #[arg(long)]
         json: bool,
     },
@@ -204,6 +222,50 @@ fn main() {
                     );
                 }
                 println!("\nTotal windows: {}", list.len());
+            }
+        }
+        Commands::Replay {
+            log,
+            execute,
+            speed,
+            no_overlay,
+            json,
+        } => {
+            let runtime = Win32Runtime::new(RuntimeConfig {
+                mode: OperationMode::StrictIsolated,
+                enable_overlay: !no_overlay,
+                enable_hotkey: false,
+                enable_human_monitor: false,
+                ..Default::default()
+            });
+            let mode = if execute {
+                ReplayMode::Execute
+            } else {
+                ReplayMode::Visual
+            };
+            match runtime.replay_audit_log(&log, mode, speed) {
+                Ok(summary) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&summary).unwrap_or_default()
+                        );
+                    } else {
+                        println!(
+                            "Replay ({:?}): total={} replayed={} skipped_redacted={} rejected={} failed={}",
+                            summary.mode,
+                            summary.total_entries,
+                            summary.replayed,
+                            summary.skipped_redacted,
+                            summary.rejected,
+                            summary.failed
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!("replay failed: {e}");
+                    std::process::exit(1);
+                }
             }
         }
     }
@@ -355,6 +417,26 @@ fn print_human_probe_report(r: &probe::ProbeReport) {
         r.phase3.character_badge_rendered,
         r.phase3.character_badge_avg_frame_ms,
         r.phase3.character_badge_focus_steals
+    );
+    println!(
+        "\n[4d] Phase 4: VLM Capture Optimization & Image Diff"
+    );
+    println!(
+        "  png={} bytes ({:.3}ms) | vlm_jpeg(q=75,w<=320)={} bytes ({:.3}ms, {:.1}% smaller)",
+        r.phase4.png_bytes,
+        r.phase4.png_capture_ms,
+        r.phase4.vlm_jpeg_bytes,
+        r.phase4.vlm_jpeg_capture_ms,
+        r.phase4.jpeg_size_reduction_percent
+    );
+    println!(
+        "  image_diff: latency={:.3}ms meaningful={} diff_ratio={:.4} ssim={:.4} regions={} overlay_ok={}",
+        r.phase4.diff_compute_ms,
+        r.phase4.diff_meaningful_change,
+        r.phase4.diff_ratio,
+        r.phase4.diff_ssim,
+        r.phase4.diff_changed_regions,
+        r.phase4.diff_overlay_rendered
     );
     println!(
         "\n[5] Non-Interference Summary: drifts={} focus_steals={} out_of_target={}",

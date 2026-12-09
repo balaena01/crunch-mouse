@@ -1,17 +1,21 @@
+pub mod adapter;
 pub mod backend;
 pub mod coords;
 pub mod cursor;
 pub mod dialog;
+pub mod diff;
 pub mod engine;
 pub mod error;
 pub mod human;
 pub mod kernel;
 pub mod mode;
 pub mod permissions;
+pub mod replay;
 pub mod resources;
 pub mod ui;
 pub mod window;
 
+pub use adapter::{AdapterInfo, AdapterRegistry, AppAdapter, AppAdapterBackend};
 pub use backend::{
     BackendCapabilities, BackendKind, BackendSelector, ElementAction, ExecutionOutcome,
     InputAction, InputBackend, SideEffectReport, VerificationStatus,
@@ -25,6 +29,7 @@ pub use cursor::{
     ScrollState, VirtualCursor,
 };
 pub use dialog::{validate_dialog_inheritance, DialogInfo, DialogInheritancePolicy, DialogKind};
+pub use diff::{compute_image_diff, draw_diff_overlay_rgba, ImageDiffResult};
 pub use engine::{
     AuditEntry, EngineEvent, EngineSnapshot, EngineState, EventRecord, HandoffOutcome,
     HeldInputRelease,
@@ -41,8 +46,12 @@ pub use kernel::{
 };
 pub use mode::OperationMode;
 pub use permissions::{AgentPermissions, AllowedOp, SensitiveActionCategory, UntrustedData};
+pub use replay::{
+    is_entry_redacted, ReplayMode, ReplayStepResult, ReplayStepStatus, ReplaySummary,
+};
 pub use resources::{LockGrant, LockMode, LockWaitPolicy, ResourceKind, ResourceManager};
 pub use ui::{
-    CaptureResult, CaptureStatus, CaptureTarget, UiElementNode, UiSnapshotDigest, UiTreeSnapshot,
+    CaptureResult, CaptureStatus, CaptureTarget, ImageFormat, UiElementNode, UiSnapshotDigest,
+    UiTreeSnapshot,
 };
 pub use window::{WindowId, WindowInfo};

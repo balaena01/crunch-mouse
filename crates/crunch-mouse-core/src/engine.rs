@@ -66,6 +66,9 @@ pub struct AuditEntry {
     pub resource_locks: Vec<String>,
     pub latency_ms: f64,
     pub error: Option<String>,
+    /// Structured action payload for replay (FR-030). Strictly `None` when redacted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_payload: Option<InputAction>,
 }
 
 /// Sequenced engine event wrapper for polling/streaming (FR-023).
@@ -770,6 +773,10 @@ impl EngineState {
         };
 
         self.acquire_window(agent_id, window, Some(&cursor_id))?;
+        if let Some(cur) = self.cursors.get_mut(&cursor_id) {
+            cur.position = window_center_point(window);
+            cur.visible = true;
+        }
         self.push_event(EngineEvent::WindowAssigned {
             window_id: window.window_id,
             agent_id: agent_id.to_string(),
@@ -784,6 +791,21 @@ impl EngineState {
         agent_id: &str,
         window_id: WindowId,
     ) -> Result<Vec<HeldInputRelease>, CoreError> {
+        match self.window_owners.get(&window_id) {
+            Some(owner) if owner == agent_id => {}
+            Some(owner) => {
+                return Err(CoreError::WindowAlreadyOwned {
+                    window_id,
+                    owner: owner.clone(),
+                });
+            }
+            None => {
+                return Err(CoreError::WindowNotAcquired {
+                    window_id,
+                    agent_id: agent_id.to_string(),
+                });
+            }
+        }
         let mut releases = Vec::new();
         for cursor in self.cursors.values_mut() {
             if cursor.agent_id == agent_id && cursor.target_window == Some(window_id) {
@@ -791,6 +813,7 @@ impl EngineState {
                 let keys = std::mem::take(&mut cursor.held_keys);
                 let had_drag = cursor.dragging.take().is_some();
                 cursor.buttons.clear();
+                cursor.visible = false;
                 if !pressed.is_empty() || !keys.is_empty() || had_drag {
                     releases.push(HeldInputRelease {
                         cursor_id: cursor.cursor_id.clone(),
@@ -854,18 +877,18 @@ impl EngineState {
 
         // 1. Collect & clear any held buttons/keys/drags on from_agent's cursors targeting this window.
         let mut releases = Vec::new();
-        let mut last_pos = PointI32::new(
-            window.client_rect.left + window.client_rect.width() / 2,
-            window.client_rect.top + window.client_rect.height() / 2,
-        );
+        let mut last_pos = window_center_point(window);
         for cursor in self.cursors.values_mut() {
             if cursor.agent_id == from_agent_id && cursor.target_window == Some(window.window_id) {
-                last_pos = cursor.position;
+                if point_in_window_bounds(cursor.position, window) {
+                    last_pos = cursor.position;
+                }
                 let pressed = cursor.buttons.pressed_buttons();
                 let keys = std::mem::take(&mut cursor.held_keys);
                 let had_drag = cursor.dragging.take().is_some();
                 cursor.buttons.clear();
                 cursor.target_window = None;
+                cursor.visible = false;
                 cursor.status = CursorStatus::Idle;
                 cursor.activity_label = format!("Handed off -> {to_agent_id}");
                 if !pressed.is_empty() || !keys.is_empty() || had_drag {
@@ -901,6 +924,7 @@ impl EngineState {
                     }
                     cur.target_window = Some(window.window_id);
                     cur.position = last_pos;
+                    cur.visible = true;
                     cur.activity_label = note
                         .clone()
                         .unwrap_or_else(|| format!("Received from {from_agent_id}"));
@@ -919,6 +943,7 @@ impl EngineState {
                 if let Some(cur) = self.cursors.get_mut(&c.cursor_id) {
                     cur.target_window = Some(window.window_id);
                     cur.position = last_pos;
+                    cur.visible = true;
                     cur.activity_label = note
                         .clone()
                         .unwrap_or_else(|| format!("Received from {from_agent_id}"));
@@ -1656,6 +1681,17 @@ impl EngineState {
             }
         };
 
+        let is_redacted = match action {
+            InputAction::TypeText { sensitive, .. } => *sensitive || is_password_field,
+            InputAction::InvokeElement { .. } => is_password_field,
+            _ => false,
+        };
+        let action_payload = if is_redacted {
+            None
+        } else {
+            Some(action.clone())
+        };
+
         self.next_audit_seq += 1;
         let entry = AuditEntry {
             seq: self.next_audit_seq,
@@ -1671,6 +1707,7 @@ impl EngineState {
             verification,
             latency_ms,
             error,
+            action_payload,
         };
         if self.audit_log.len() >= MAX_AUDIT_RING {
             self.audit_log.pop_front();
@@ -1774,4 +1811,27 @@ impl EngineState {
         }
         Ok(cursor)
     }
+}
+
+fn window_center_point(window: &WindowInfo) -> PointI32 {
+    let rect = if window.client_rect.width() > 0 && window.client_rect.height() > 0 {
+        window.client_rect
+    } else {
+        window.window_rect
+    };
+    PointI32::new(rect.left + rect.width() / 2, rect.top + rect.height() / 2)
+}
+
+fn point_in_window_bounds(pt: PointI32, window: &WindowInfo) -> bool {
+    let rect = if window.client_rect.width() > 0 && window.client_rect.height() > 0 {
+        window.client_rect
+    } else {
+        window.window_rect
+    };
+    rect.width() > 0
+        && rect.height() > 0
+        && pt.x >= rect.left
+        && pt.x < rect.right
+        && pt.y >= rect.top
+        && pt.y < rect.bottom
 }

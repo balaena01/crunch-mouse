@@ -1,26 +1,30 @@
-use std::collections::HashSet;
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crunch_mouse_core::{
-    AcquiredWindowTarget, AgentPermissions, AllowedOp, AuditEntry, BackendCapabilities,
+    compute_image_diff, is_entry_redacted, AcquiredWindowTarget, AdapterInfo, AdapterRegistry,
+    AgentPermissions, AllowedOp, AppAdapter, AppAdapterBackend, AuditEntry, BackendCapabilities,
     BackendSelector, CaptureResult, CaptureStatus, CaptureTarget, CharacterProfile,
-    CoordinateContext, CoordinateSpace, CoreError, CursorColor, DialogInfo,
+    CoordinateContext, CoordinateSpace, CoreError, CursorColor, CursorStatus, DialogInfo,
     DialogInheritancePolicy, EngineEvent, EngineSnapshot, EngineState, EventRecord,
     ExecutionOutcome, HandoffOutcome, HeldInputRelease, HumanActivitySample, InputAction,
     InputBackend, KernelAgentStatus, KernelDecision, KernelGate, KernelMode, KernelRequest,
     KernelResource, KernelStatus, LockGrant, LockMode, LockWaitPolicy, OperationMode, PointF64,
-    PointI32, PreemptionTransition, RectI32, ResourceKind, ResumePolicy, RustMirrorGate,
-    UiTreeSnapshot, VerificationStatus, VirtualCursor, WindowId, WindowInfo,
+    PointI32, PreemptionTransition, RectI32, ReplayMode, ReplayStepResult, ReplayStepStatus,
+    ReplaySummary, ResourceKind, ResumePolicy, RustMirrorGate, UiTreeSnapshot, VerificationStatus,
+    VirtualCursor, WindowId, WindowInfo,
 };
 
-use crate::capture::CaptureOptions;
+use crate::app_adapter::{JsonRpcAppAdapter, JsonRpcAppAdapterConfig};
+use crate::capture::{fnv1a_64, CaptureOptions};
 use crate::capture_pool::WgcSessionPool;
+use crate::cdp::{CdpBackend, CdpEndpointConfig};
 use crate::dialog::discover_owned_dialogs;
 use crate::dpi::{init_dpi_awareness, monitor_for_window};
 use crate::hotkey::{EmergencyStopHotkey, HotkeyConfig};
@@ -78,6 +82,8 @@ pub struct Win32Runtime {
     emergency_flag: Arc<AtomicBool>,
     kernel_gate: Arc<dyn KernelGate>,
     kernel_registered_agents: Mutex<HashSet<String>>,
+    adapter_registry: Arc<AdapterRegistry>,
+    cdp_backend: CdpBackend,
     backends: Vec<Box<dyn InputBackend>>,
     capture_pool: Arc<WgcSessionPool>,
     overlay: Option<Arc<OverlayManager>>,
@@ -101,7 +107,11 @@ impl Win32Runtime {
         engine.set_dialog_policy(config.dialog_inheritance);
         let state = Arc::new(Mutex::new(engine));
         let emergency_flag = Arc::new(AtomicBool::new(false));
+        let adapter_registry = Arc::new(AdapterRegistry::new());
+        let cdp_backend = CdpBackend::new();
         let backends: Vec<Box<dyn InputBackend>> = vec![
+            Box::new(AppAdapterBackend::new(Arc::clone(&adapter_registry))),
+            Box::new(cdp_backend.clone()),
             Box::new(Win32MessageBackend::new()),
             Box::new(UiAutomationBackend::new()),
         ];
@@ -178,6 +188,8 @@ impl Win32Runtime {
             emergency_flag,
             kernel_gate,
             kernel_registered_agents: Mutex::new(HashSet::new()),
+            adapter_registry,
+            cdp_backend,
             backends,
             capture_pool,
             overlay,
@@ -185,6 +197,38 @@ impl Win32Runtime {
             _human_monitor: human_monitor,
             audit_file,
         }
+    }
+
+    /// Registers a loopback-only CDP endpoint (Chrome/Edge/VS Code/Electron) for non-interfering input & capture (Phase 4).
+    pub fn register_cdp_endpoint(
+        &self,
+        cfg: CdpEndpointConfig,
+    ) -> Result<CdpEndpointConfig, CoreError> {
+        self.cdp_backend.register_endpoint(cfg)
+    }
+
+    pub fn list_cdp_endpoints(&self) -> Vec<CdpEndpointConfig> {
+        self.cdp_backend.list_endpoints()
+    }
+
+    /// Registers any pluggable `AppAdapter` implementation (Phase 4).
+    pub fn register_adapter(&self, adapter: Arc<dyn AppAdapter>) -> AdapterInfo {
+        let info = adapter.info();
+        self.adapter_registry.register(adapter);
+        info
+    }
+
+    /// Registers a loopback JSON-RPC 2.0 application adapter (e.g., Blender IPC bridge) (Phase 4).
+    pub fn register_jsonrpc_adapter(
+        &self,
+        cfg: JsonRpcAppAdapterConfig,
+    ) -> Result<AdapterInfo, CoreError> {
+        let adapter = Arc::new(JsonRpcAppAdapter::new(cfg)?);
+        Ok(self.register_adapter(adapter))
+    }
+
+    pub fn list_adapters(&self) -> Vec<AdapterInfo> {
+        self.adapter_registry.list()
     }
 
     pub fn kernel_mode(&self) -> KernelMode {
@@ -921,7 +965,22 @@ impl Win32Runtime {
             is_desktop,
         )?;
 
-        let mut res = self.capture_pool.capture(live.as_ref(), &target, &options);
+        let mut res = if let Some(ref win) = live {
+            let can_use_cdp = matches!(target, CaptureTarget::Window | CaptureTarget::Client)
+                && options.crop_rect.is_none()
+                && !options.include_diff_overlay
+                && !options.force_print_window
+                && self.cdp_backend.match_endpoint(win).is_some();
+            if can_use_cdp {
+                self.cdp_backend
+                    .capture_screenshot(win, options.format, options.quality)
+                    .unwrap_or_else(|_| self.capture_pool.capture(Some(win), &target, &options))
+            } else {
+                self.capture_pool.capture(Some(win), &target, &options)
+            }
+        } else {
+            self.capture_pool.capture(None, &target, &options)
+        };
         if matches!(res.status, CaptureStatus::Captured { .. }) {
             if let Some(meta) = res.meta.take() {
                 let registered = self.state.lock().unwrap().register_snapshot(meta);
@@ -931,7 +990,8 @@ impl Win32Runtime {
         Ok(res)
     }
 
-    /// Extracts a structured UI Automation tree (FR-011). Marked untrusted external data (FR-026).
+    /// Extracts a structured UI tree via CDP (when matched) or UI Automation (FR-011).
+    /// Always marked `untrusted_external_data = true` (FR-026).
     pub fn get_ui_tree(
         &self,
         agent_id: &str,
@@ -949,6 +1009,11 @@ impl Win32Runtime {
             AllowedOp::ReadUiTree,
             false,
         )?;
+        if self.cdp_backend.match_endpoint(&live).is_some() {
+            if let Ok(tree) = self.cdp_backend.get_ui_tree(&live, max_depth, max_nodes) {
+                return Ok(tree);
+            }
+        }
         UiAutomationBackend::get_ui_tree(&live, max_depth, max_nodes)
     }
 
@@ -1095,14 +1160,15 @@ impl Win32Runtime {
         };
 
         let roi = action_client_roi(&action, &live);
-        let (before_uia, before_pix) = if verify_outcome {
+        let (before_uia, before_rgba) = if verify_outcome {
             (
                 UiAutomationBackend::compute_tree_digest(&live),
-                self.capture_pool.capture_roi_digest(&live, roi),
+                self.capture_pool.capture_raw_rgba(&live, roi),
             )
         } else {
             (None, None)
         };
+        let before_pix = before_rgba.as_ref().map(|(_, _, data)| fnv1a_64(data));
 
         self.check_emergency_atomic()?;
 
@@ -1140,12 +1206,39 @@ impl Win32Runtime {
         if verify_outcome && !matches!(outcome.verification, VerificationStatus::Verified { .. }) {
             thread::sleep(Duration::from_millis(25));
             let after_uia = UiAutomationBackend::compute_tree_digest(&live);
-            let after_pix = self.capture_pool.capture_roi_digest(&live, roi);
+            let after_rgba = self.capture_pool.capture_raw_rgba(&live, roi);
+            let after_pix = after_rgba.as_ref().map(|(_, _, data)| fnv1a_64(data));
+
+            let computed_diff = match (&before_rgba, &after_rgba) {
+                (Some((w1, h1, b)), Some((w2, h2, a))) if w1 == w2 && h1 == h2 => {
+                    compute_image_diff(b, a, *w1, *h1)
+                }
+                _ => None,
+            };
+            outcome.diff = computed_diff.clone();
 
             if before_uia.is_some() && after_uia.is_some() && before_uia != after_uia {
                 outcome.verification = VerificationStatus::Verified {
                     evidence: "uia_tree_digest_changed".into(),
                 };
+            } else if let Some(ref d) = computed_diff {
+                if d.meaningful_change {
+                    outcome.verification = VerificationStatus::Verified {
+                        evidence: format!(
+                            "image_diff_changed(ratio={:.4},ssim={:.4},regions={})",
+                            d.diff_ratio,
+                            d.ssim,
+                            d.changed_regions.len()
+                        ),
+                    };
+                } else {
+                    outcome.verification = VerificationStatus::Unverified {
+                        reason: format!(
+                            "dispatched cleanly; image diff below threshold (ratio={:.4}, ssim={:.4})",
+                            d.diff_ratio, d.ssim
+                        ),
+                    };
+                }
             } else if before_pix.is_some() && after_pix.is_some() && before_pix != after_pix {
                 outcome.verification = VerificationStatus::Verified {
                     evidence: "pixel_roi_digest_changed".into(),
@@ -1214,6 +1307,265 @@ impl Win32Runtime {
 
     pub fn get_audit_log(&self, since_seq: Option<u64>, limit: usize) -> Vec<AuditEntry> {
         self.state.lock().unwrap().audit_entries(since_seq, limit)
+    }
+
+    /// Replays a recorded JSONL audit log (FR-030 / Phase 4).
+    ///
+    /// - `ReplayMode::Visual`: animates cursor motion, clicks, drags, and labels on the
+    ///   transparent virtual cursor overlay with ZERO OS input dispatched.
+    /// - `ReplayMode::Execute`: skips `[REDACTED]` secret entries, re-verifies live `WindowId`,
+    ///   permissions, `OperationMode`, and the Lean 4 formal kernel gate on every step.
+    pub fn replay_audit_log(
+        &self,
+        path: &Path,
+        mode: ReplayMode,
+        speed_scale: f64,
+    ) -> Result<ReplaySummary, CoreError> {
+        let file = File::open(path).map_err(|e| CoreError::IoError {
+            reason: format!("open audit log '{}': {e}", path.display()),
+        })?;
+        let mut entries = Vec::new();
+        for (idx, line_res) in BufReader::new(file).lines().enumerate() {
+            let line = line_res.map_err(|e| CoreError::IoError {
+                reason: format!("read audit log line {}: {e}", idx + 1),
+            })?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let entry: AuditEntry =
+                serde_json::from_str(trimmed).map_err(|e| CoreError::IoError {
+                    reason: format!("parse audit log line {}: {e}", idx + 1),
+                })?;
+            entries.push(entry);
+        }
+
+        let speed = if speed_scale.is_finite() && speed_scale > 0.0 {
+            speed_scale
+        } else {
+            1.0
+        };
+        let mut steps = Vec::with_capacity(entries.len());
+        let mut replayed = 0usize;
+        let mut skipped_redacted = 0usize;
+        let mut rejected = 0usize;
+        let mut failed = 0usize;
+
+        match mode {
+            ReplayMode::Visual => {
+                let mut visual_cursors: HashMap<String, VirtualCursor> = HashMap::new();
+                let mut color_idx = 0usize;
+                let step_delay = Duration::from_millis(((40.0 / speed).clamp(1.0, 150.0)) as u64);
+
+                for entry in &entries {
+                    let cur = visual_cursors
+                        .entry(entry.agent_id.clone())
+                        .or_insert_with(|| {
+                            let c = VirtualCursor::new(
+                                &entry.agent_id,
+                                format!("replay-{}", entry.agent_id),
+                                CursorColor::for_index(color_idx),
+                            );
+                            color_idx += 1;
+                            c
+                        });
+                    cur.status = CursorStatus::Working;
+                    cur.visible = true;
+
+                    if is_entry_redacted(entry) {
+                        cur.activity_label = format!("replay:{} [REDACTED]", entry.action);
+                        skipped_redacted += 1;
+                        steps.push(ReplayStepResult {
+                            seq: entry.seq,
+                            agent_id: entry.agent_id.clone(),
+                            action: entry.action.clone(),
+                            status: ReplayStepStatus::SkippedRedacted,
+                            reason: Some("redacted secret entry shown without payload".into()),
+                        });
+                    } else {
+                        cur.activity_label = format!("replay:{}", entry.action);
+                        if let Some(ref payload) = entry.action_payload {
+                            let origin = entry
+                                .target_window
+                                .and_then(|wid| self.resolve_window(wid).ok())
+                                .map(|w| (w.client_rect.left, w.client_rect.top))
+                                .unwrap_or((120, 120));
+                            let now = EngineState::now_ms();
+                            match payload {
+                                InputAction::Move { x, y }
+                                | InputAction::MouseDown { x, y, .. }
+                                | InputAction::MouseUp { x, y, .. }
+                                | InputAction::Scroll { x, y, .. } => {
+                                    cur.position = PointI32::new(origin.0 + *x, origin.1 + *y);
+                                }
+                                InputAction::Click { x, y, .. }
+                                | InputAction::DoubleClick { x, y, .. } => {
+                                    cur.position = PointI32::new(origin.0 + *x, origin.1 + *y);
+                                    cur.last_click_ms = Some(now);
+                                    cur.last_click_pos = Some(cur.position);
+                                }
+                                InputAction::Drag { to_x, to_y, .. } => {
+                                    cur.position = PointI32::new(origin.0 + *to_x, origin.1 + *to_y);
+                                    cur.last_click_ms = Some(now);
+                                    cur.last_click_pos = Some(cur.position);
+                                }
+                                _ => {}
+                            }
+                        }
+                        replayed += 1;
+                        steps.push(ReplayStepResult {
+                            seq: entry.seq,
+                            agent_id: entry.agent_id.clone(),
+                            action: entry.action.clone(),
+                            status: ReplayStepStatus::ReplayedVisual,
+                            reason: None,
+                        });
+                    }
+
+                    if let Some(ref ov) = self.overlay {
+                        ov.sync_cursors(visual_cursors.values().cloned().collect());
+                        thread::sleep(step_delay);
+                    }
+                }
+                // Restore actual live cursors onto the overlay.
+                self.sync_overlay();
+            }
+            ReplayMode::Execute => {
+                self.check_emergency_atomic()?;
+                for entry in &entries {
+                    if is_entry_redacted(entry) {
+                        skipped_redacted += 1;
+                        steps.push(ReplayStepResult {
+                            seq: entry.seq,
+                            agent_id: entry.agent_id.clone(),
+                            action: entry.action.clone(),
+                            status: ReplayStepStatus::SkippedRedacted,
+                            reason: Some("redacted secret entry is never re-executed".into()),
+                        });
+                        continue;
+                    }
+                    let Some(payload) = entry.action_payload.clone() else {
+                        steps.push(ReplayStepResult {
+                            seq: entry.seq,
+                            agent_id: entry.agent_id.clone(),
+                            action: entry.action.clone(),
+                            status: ReplayStepStatus::SkippedNoPayload,
+                            reason: Some("audit entry has no replayable action_payload".into()),
+                        });
+                        continue;
+                    };
+                    let Some(wid) = entry.target_window else {
+                        rejected += 1;
+                        steps.push(ReplayStepResult {
+                            seq: entry.seq,
+                            agent_id: entry.agent_id.clone(),
+                            action: entry.action.clone(),
+                            status: ReplayStepStatus::RejectedStale,
+                            reason: Some("missing target_window in audit entry".into()),
+                        });
+                        continue;
+                    };
+                    if self.resolve_window(wid).is_err() {
+                        rejected += 1;
+                        steps.push(ReplayStepResult {
+                            seq: entry.seq,
+                            agent_id: entry.agent_id.clone(),
+                            action: entry.action.clone(),
+                            status: ReplayStepStatus::RejectedStale,
+                            reason: Some(format!(
+                                "target window {} no longer exists or HWND was reused",
+                                wid.canonical()
+                            )),
+                        });
+                        continue;
+                    }
+                    let cursor_id = {
+                        let st = self.state.lock().unwrap();
+                        st.cursors()
+                            .into_iter()
+                            .find(|c| c.agent_id == entry.agent_id)
+                            .map(|c| c.cursor_id)
+                    };
+                    let Some(cursor_id) = cursor_id else {
+                        rejected += 1;
+                        steps.push(ReplayStepResult {
+                            seq: entry.seq,
+                            agent_id: entry.agent_id.clone(),
+                            action: entry.action.clone(),
+                            status: ReplayStepStatus::RejectedUnauthorized,
+                            reason: Some(format!(
+                                "no live cursor authorized for agent '{}'",
+                                entry.agent_id
+                            )),
+                        });
+                        continue;
+                    };
+
+                    let label = format!("replay:{}", entry.action);
+                    match self.execute_action_with_label(
+                        &entry.agent_id,
+                        &cursor_id,
+                        wid,
+                        payload,
+                        None,
+                        true,
+                        Some(&label),
+                    ) {
+                        Ok(_) => {
+                            replayed += 1;
+                            steps.push(ReplayStepResult {
+                                seq: entry.seq,
+                                agent_id: entry.agent_id.clone(),
+                                action: entry.action.clone(),
+                                status: ReplayStepStatus::ReplayedExecuted,
+                                reason: None,
+                            });
+                        }
+                        Err(err) => {
+                            let status = match err {
+                                CoreError::WindowNotFound { .. }
+                                | CoreError::StaleSnapshot { .. } => {
+                                    rejected += 1;
+                                    ReplayStepStatus::RejectedStale
+                                }
+                                CoreError::PermissionDenied { .. }
+                                | CoreError::KernelRejected { .. }
+                                | CoreError::ModeViolation { .. }
+                                | CoreError::WindowNotAcquired { .. }
+                                | CoreError::WindowAlreadyOwned { .. }
+                                | CoreError::PausedByHuman { .. }
+                                | CoreError::AgentNotActive { .. }
+                                | CoreError::EmergencyStopActive { .. } => {
+                                    rejected += 1;
+                                    ReplayStepStatus::RejectedUnauthorized
+                                }
+                                _ => {
+                                    failed += 1;
+                                    ReplayStepStatus::Failed
+                                }
+                            };
+                            steps.push(ReplayStepResult {
+                                seq: entry.seq,
+                                agent_id: entry.agent_id.clone(),
+                                action: entry.action.clone(),
+                                status,
+                                reason: Some(err.to_string()),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(ReplaySummary {
+            mode,
+            total_entries: entries.len(),
+            replayed,
+            skipped_redacted,
+            rejected,
+            failed,
+            steps,
+        })
     }
 
     pub fn pause(&self, agent_id: &str) {
