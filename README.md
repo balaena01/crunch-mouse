@@ -37,6 +37,31 @@ The workspace is structured into four crates with clean seams for Phase 2–4 ex
 - **`crates/crunch-mouse-mcp`** — Model-agnostic MCP Server over stdio JSON-RPC 2.0 (plus optional loopback-only `127.0.0.1` HTTP JSON-RPC with mandatory Bearer authentication).
 - **`crates/crunch-mouse-cli`** — Single `crunch-mouse` executable providing `mcp`, `probe`, `demo`, `windows`, and `replay` subcommands.
 
+## Prebuilt Binary (Windows x64)
+
+Download the standalone release binary from [GitHub Releases](https://github.com/balaena01/crunch-mouse/releases):
+
+- `crunch-mouse-win32-x64.exe` — standalone native Windows x64 executable (~4.9 MB, no runtime dependencies)
+- `SHA256SUMS` — SHA-256 checksums for release verification
+- `SOURCE` / `LICENSE` — build provenance metadata and MIT license
+
+Verify the downloaded binary in PowerShell:
+
+```powershell
+$expected = (Get-Content .\SHA256SUMS | Select-String 'crunch-mouse-win32-x64\.exe$').ToString().Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)[0].ToLowerInvariant()
+$actual = (Get-FileHash .\crunch-mouse-win32-x64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($actual -ne $expected) { throw "SHA-256 mismatch: $actual != $expected" }
+"OK: $actual"
+```
+
+## Standalone Binary & Lean 4 Formal Kernel
+
+The default GitHub Release distributes **`crunch-mouse-win32-x64.exe` alone (~4.9 MB)** rather than bundling `crunch-mouse-kernel.exe`:
+
+- **Automatic `RustMirrorGate` fallback**: When `crunch-mouse-kernel.exe` is not present, `crunch-mouse` runs `RustMirrorGate` (`kernel_mode: "rust_mirror"`), enforcing the same 7 formally proven invariants in pure Rust with zero external dependencies.
+- **Why Lean 4 is optional in releases**: A compiled Lean 4 executable statically links the Lean runtime (~112 MB, ~23× larger than `crunch-mouse.exe`). Keeping the release single-file enables fast downloads while CI continuously verifies all Lean 4 proofs (`lake build` and `lake build CrunchMouseKernel.AxiomCheck`).
+- **Optional local Lean 4 kernel**: If you want live execution through the Lean 4 kernel process (`kernel_mode: "lean4"`), build `kernel/` locally (see below) and place `crunch-mouse-kernel.exe` next to `crunch-mouse.exe`, or point to it with `--kernel <path>` / `CRUNCH_MOUSE_KERNEL`.
+
 ## Build & Verify
 
 Requirements: Windows 10/11 (x86_64), Rust (`stable-x86_64-pc-windows-msvc`), and optionally Lean 4 (`leanprover/lean4:v4.36.0`) to build the formally verified kernel binary.
@@ -49,13 +74,13 @@ lake build CrunchMouseKernel.AxiomCheck
 Pop-Location
 
 # Lint
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 
 # Run all unit, Win32 integration, and MCP E2E tests
-cargo test --workspace
+cargo test --locked --workspace
 
 # Build optimized release binary
-cargo build --release -p crunch-mouse-cli
+cargo build --release --locked -p crunch-mouse-cli
 ```
 
 ## CLI Usage
@@ -142,15 +167,15 @@ Binds strictly to `127.0.0.1` and requires `Authorization: Bearer <token>` on ev
 
 | Tool | Purpose |
 | --- | --- |
-| `list_windows` | Enumerate operable windows with unique `WindowId` and inferred backends |
+| `list_windows` | Enumerate operable windows with unique `WindowId` and inferred backends (compact by default; `verbose: true` for full metadata) |
 | `get_capabilities` | Query backend capabilities and isolation mode |
 | `create_cursor` / `destroy_cursor` | Create (optionally character-branded with PNG icon & progress) and destroy virtual cursors |
 | `acquire_window` / `release_window` | Acquire/release exclusive operational ownership of a window (optional `lock_process`) |
-| `screenshot` | Pooled WGC or CDP capture (PNG/JPEG, `quality`, `max_width`/`max_height`, `crop_rect`, `include_diff_overlay`) + `SnapshotMeta` & `diff` |
-| `get_ui_tree` | Read structured UI Automation or CDP AX/DOM element tree (tagged untrusted external data) |
-| `move` / `click` / `drag` / `scroll` | Non-interfering mouse actions across any coordinate space with stale-snapshot & SSIM/pixel-diff verification |
+| `screenshot` | Pooled WGC or CDP capture (PNG/JPEG, `quality`, `max_width`/`max_height`, `crop_rect`, `grid`/`grid_step` edge ticks, `include_diff_overlay`) + `SnapshotMeta` & `diff` |
+| `get_ui_tree` | Read structured UI Automation or CDP AX/DOM element tree (compact by default; `compact: false` for full bounds/patterns; tagged untrusted external data) |
+| `move` / `click` / `drag` / `scroll` | Non-interfering mouse actions across any coordinate space with smooth `duration_ms`, `wait_after_ms`, stale-snapshot & SSIM/pixel-diff verification |
 | `type_text` / `press_key` | Non-interfering Unicode text and key delivery (auto-redacted on sensitive / password fields) |
-| `invoke_element` | Direct UI Automation / CDP / AppAdapter element action (`invoke`, `set_value`, `toggle`, `expand`, `collapse`, `scroll`, `select`) |
+| `invoke_element` | Direct UI Automation / CDP / AppAdapter element action (`invoke`, `set_value`, `toggle`, `expand`, `collapse`, `scroll`, `select`; reports UWP `focus_warning` when needed) |
 | `get_state` | Inspect mode, kernel mode, emergency stop latch, cursors, window owners, locks, and human-paused agents |
 | `pause` / `resume` | Pause and resume a specific agent |
 | `emergency_stop` | Immediately latch global stop and release held virtual mouse/key states |

@@ -1088,30 +1088,30 @@ fn strict_isolated_human_input_on_other_window_never_pauses_background_ai() {
         ),
     ];
 
-    let crunch_code_hwnd = 0x9999u64;
+    let other_app_hwnd = 0x9999u64;
 
-    // Baseline sample while user is in Crunch Code (TAP ARENA).
+    // Baseline sample while user is working in an unrelated foreground app.
     let t0 = engine.process_human_sample(
         HumanActivitySample {
             last_input_tick_ms: 100,
-            foreground_hwnd: crunch_code_hwnd,
+            foreground_hwnd: other_app_hwnd,
             cursor_pos: PointI32::new(250, 250),
-            cursor_root_hwnd: crunch_code_hwnd,
+            cursor_root_hwnd: other_app_hwnd,
             sampled_at_ms: 1_000,
         },
         &targets,
     );
     assert!(t0.is_empty());
 
-    // User furiously clicks & moves mouse inside overlapping coordinates (260, 260) in Crunch Code
-    // while Chrome (othello-ai) sits behind it -> MUST NOT pause othello-ai!
+    // User furiously clicks & moves mouse inside overlapping coordinates (260, 260) in another app
+    // while Chrome (board-ai) sits behind it -> MUST NOT pause board-ai!
     for step in 1..=5u32 {
         let tr = engine.process_human_sample(
             HumanActivitySample {
                 last_input_tick_ms: 100 + step * 50,
-                foreground_hwnd: crunch_code_hwnd,
+                foreground_hwnd: other_app_hwnd,
                 cursor_pos: PointI32::new(250 + (step as i32) * 10, 260),
-                cursor_root_hwnd: crunch_code_hwnd,
+                cursor_root_hwnd: other_app_hwnd,
                 sampled_at_ms: 1_000 + u64::from(step) * 50,
             },
             &targets,
@@ -1130,11 +1130,11 @@ fn strict_isolated_human_input_on_other_window_never_pauses_background_ai() {
         .authorize_action("othello-ai", &cur.cursor_id, &chrome_win, &click, None)
         .is_ok());
 
-    // Now human directly touches an owned dialog of othello-ai -> MUST pause othello-ai!
+    // Now human directly touches an owned dialog of the agent -> MUST pause!
     let t_pause = engine.process_human_sample(
         HumanActivitySample {
             last_input_tick_ms: 500,
-            foreground_hwnd: crunch_code_hwnd,
+            foreground_hwnd: other_app_hwnd,
             cursor_pos: PointI32::new(300, 300),
             cursor_root_hwnd: dialog_win.hwnd,
             sampled_at_ms: 2_000,
@@ -1146,13 +1146,13 @@ fn strict_isolated_human_input_on_other_window_never_pauses_background_ai() {
         [PreemptionTransition::PausedByHuman { .. }]
     ));
 
-    // Human returns to Crunch Code and keeps clicking TAP ARENA for >= 400ms -> othello-ai AutoResumes!
+    // Human returns to the unrelated foreground app and keeps clicking for >= 400ms -> agent AutoResumes!
     let t_resume = engine.process_human_sample(
         HumanActivitySample {
             last_input_tick_ms: 950,
-            foreground_hwnd: crunch_code_hwnd,
+            foreground_hwnd: other_app_hwnd,
             cursor_pos: PointI32::new(310, 310),
-            cursor_root_hwnd: crunch_code_hwnd,
+            cursor_root_hwnd: other_app_hwnd,
             sampled_at_ms: 2_500,
         },
         &targets,

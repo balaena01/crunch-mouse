@@ -3,7 +3,8 @@ name = "crunch-mouse-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "CLI entrypoint for crunch-mouse (mcp, probe, windows)"
+repository.workspace = true
+description = "CLI entrypoint for crunch-mouse (mcp, probe, demo, windows, replay)"
 
 [[bin]]
 name = "crunch-mouse"

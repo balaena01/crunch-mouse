@@ -3,6 +3,7 @@ name = "crunch-mouse-win32"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Windows native Win32/WinRT/COM backends for crunch-mouse"
 
 [dependencies]

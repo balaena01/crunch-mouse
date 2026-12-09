@@ -53,7 +53,7 @@ enum Commands {
         /// Emit machine-readable JSON report
         #[arg(long)]
         json: bool,
-        /// Optional directory to save diagnostic PNG captures (e.g. $CRUNCH_SCRATCH)
+        /// Optional directory to save diagnostic PNG captures (e.g. ./probe-artifacts)
         #[arg(long)]
         save_artifacts_dir: Option<PathBuf>,
         /// Optional path to Lean 4 formal kernel binary (or CRUNCH_MOUSE_KERNEL env)

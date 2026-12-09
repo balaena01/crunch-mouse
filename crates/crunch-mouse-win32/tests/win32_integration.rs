@@ -578,10 +578,24 @@ fn phase2_human_preemption_dialog_inheritance_target_close_and_wgc_pool() {
 
 #[test]
 fn phase3_lean4_kernel_rejects_all_seven_forbidden_cases() {
-    let bin = discover_kernel_binary(None)
-        .expect("compiled Lean 4 kernel binary kernel/.lake/build/bin/crunch-mouse-kernel.exe must exist");
-    let gate = LeanKernelGate::spawn(bin, OperationMode::StrictIsolated).expect("spawn Lean 4 kernel");
-    assert_eq!(gate.mode(), KernelMode::Lean4);
+    let (gate, expected_mode): (Box<dyn KernelGate>, KernelMode) =
+        if let Some(bin) = discover_kernel_binary(None) {
+            (
+                Box::new(
+                    LeanKernelGate::spawn(bin, OperationMode::StrictIsolated)
+                        .expect("spawn Lean 4 kernel"),
+                ),
+                KernelMode::Lean4,
+            )
+        } else {
+            (
+                Box::new(crunch_mouse_core::RustMirrorGate::new(
+                    OperationMode::StrictIsolated,
+                )),
+                KernelMode::RustMirror,
+            )
+        };
+    assert_eq!(gate.mode(), expected_mode);
 
     // Register agent-a (restricted to win:1) and agent-b (allow all).
     assert_eq!(
@@ -821,7 +835,12 @@ fn phase3_character_png_badge_gm_assign_progress_and_atomic_handoff() {
         enable_human_monitor: false,
         ..Default::default()
     });
-    assert_eq!(runtime.kernel_mode(), KernelMode::Lean4);
+    let expected_kernel = if discover_kernel_binary(None).is_some() {
+        KernelMode::Lean4
+    } else {
+        KernelMode::RustMirror
+    };
+    assert_eq!(runtime.kernel_mode(), expected_kernel);
 
     let app = TestWin32App::spawn("crunch-mouse P3 Handoff", 160, 150, 440, 340)
         .expect("spawn test app");
@@ -887,15 +906,15 @@ fn phase3_character_png_badge_gm_assign_progress_and_atomic_handoff() {
             wid,
             Some("task-102".into()),
             Some(CharacterProfile {
-                character_id: Some("char-kujira".into()),
-                character_name: Some("Kujira".into()),
+                character_id: Some("char-sora".into()),
+                character_name: Some("Sora".into()),
                 icon_path: Some(badge_path.display().to_string()),
             }),
             CursorColor::from_hex("#40C4FF"),
             Some("Finish edit".into()),
         )
         .unwrap();
-    assert_eq!(handoff.kernel_mode, KernelMode::Lean4);
+    assert_eq!(handoff.kernel_mode, expected_kernel);
     assert_eq!(handoff.released_held_inputs, 1);
 
     // Agent A immediately loses access.
@@ -972,7 +991,7 @@ fn phase3_character_png_badge_gm_assign_progress_and_atomic_handoff() {
         .iter()
         .any(|e| matches!(e.event, EngineEvent::WindowHandoff { .. })));
     let audits = runtime.get_audit_log(None, 50);
-    assert!(audits.iter().all(|a| a.kernel_mode == KernelMode::Lean4));
+    assert!(audits.iter().all(|a| a.kernel_mode == expected_kernel));
 
     let _ = std::fs::remove_file(&badge_path);
 }
@@ -1603,7 +1622,12 @@ fn human_auto_resume_syncs_lean4_kernel_back_to_active_and_ignores_other_window(
         default_resume_policy: ResumePolicy::AutoAfterIdleMs { idle_ms: 150 },
         ..Default::default()
     });
-    assert_eq!(runtime.kernel_mode(), KernelMode::Lean4);
+    let expected_kernel = if discover_kernel_binary(None).is_some() {
+        KernelMode::Lean4
+    } else {
+        KernelMode::RustMirror
+    };
+    assert_eq!(runtime.kernel_mode(), expected_kernel);
 
     let app = TestWin32App::spawn("crunch-mouse Othello AutoResume", 150, 150, 420, 320)
         .expect("spawn target");

@@ -356,13 +356,19 @@ fn mcp_phase3_assign_progress_handoff_and_kernel_status() {
         TestWin32App::spawn("crunch-mouse MCP P3 Handoff", 190, 170, 420, 320).expect("spawn app");
     let wid_str = app.window_id().unwrap().canonical();
 
-    // 1. get_kernel_status confirms Lean 4 formal kernel is active with 7 theorems.
+    let expected_mode = if crunch_mouse_win32::discover_kernel_binary(None).is_some() {
+        "lean4"
+    } else {
+        "rust_mirror"
+    };
+
+    // 1. get_kernel_status confirms active formal kernel mode and all 7 proven theorems.
     let ks = rpc_call(
         &runtime,
         json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_kernel_status", "arguments": {}}}),
     );
     let ks_body = parse_tool_json(&ks);
-    assert_eq!(ks_body["kernel_mode"], "lean4");
+    assert_eq!(ks_body["kernel_mode"], expected_mode);
     assert_eq!(ks_body["proven_theorems"].as_array().unwrap().len(), 7);
 
     // 2. assign_window to gm-agent-a with character branding.
@@ -386,7 +392,7 @@ fn mcp_phase3_assign_progress_handoff_and_kernel_status() {
     );
     let assigned_body = parse_tool_json(&assigned);
     assert_eq!(assigned_body["assigned"], true);
-    assert_eq!(assigned_body["kernel_mode"], "lean4");
+    assert_eq!(assigned_body["kernel_mode"], expected_mode);
     let cur_a = assigned_body["cursor"]["cursor_id"]
         .as_str()
         .unwrap()

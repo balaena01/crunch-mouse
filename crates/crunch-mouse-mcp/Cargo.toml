@@ -3,6 +3,7 @@ name = "crunch-mouse-mcp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "MCP Server (stdio JSON-RPC 2.0 and optional loopback HTTP) for crunch-mouse"
 
 [dependencies]

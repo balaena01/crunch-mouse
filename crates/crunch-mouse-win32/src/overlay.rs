@@ -1257,7 +1257,7 @@ mod tests {
         let mut rasterizer = TextRasterizer::new().expect("GDI TextRasterizer must initialize");
 
         let jp_mask = rasterizer
-            .rasterize("夜汐くじら · 確認中", 280, false)
+            .rasterize("蒼井さくら · 確認中", 280, false)
             .expect("Japanese label must rasterize");
         let q_mask = rasterizer
             .rasterize("??????????", 280, false)
@@ -1274,8 +1274,8 @@ mod tests {
             "Japanese glyphs must not collapse to '?' fallback"
         );
 
-        // Verify Japanese single-char monogram '夜' is distinct from '?' too.
-        let mono_jp = rasterizer.rasterize("夜", 20, true).expect("kanji monogram");
+        // Verify Japanese single-char monogram '蒼' is distinct from '?' too.
+        let mono_jp = rasterizer.rasterize("蒼", 20, true).expect("kanji monogram");
         let mono_q = rasterizer.rasterize("?", 20, true).expect("'?' monogram");
         assert!(mono_jp.alpha.iter().filter(|&&a| a >= 128).count() >= 15);
         assert_ne!(mono_jp.alpha, mono_q.alpha);
@@ -1286,7 +1286,7 @@ mod tests {
             "cur-jp",
             CursorColor::from_hex("#40C4FF").unwrap(),
         );
-        cursor.character_name = Some("夜汐くじら".into());
+        cursor.character_name = Some("蒼井さくら".into());
         cursor.activity_label = "GitHub リポジトリを確認中...".into();
         cursor.task_progress = Some(60);
 
@@ -1338,20 +1338,20 @@ mod tests {
         }
         assert!(
             badge_white_pixels >= 10,
-            "expected >= 10 bright opaque pixels for Japanese monogram '夜', got {badge_white_pixels}"
+            "expected >= 10 bright opaque pixels for Japanese monogram '蒼', got {badge_white_pixels}"
         );
     }
 
     #[test]
     fn unicode_truncation_respects_utf8_boundaries_and_max_width() {
         let rasterizer = TextRasterizer::new().expect("GDI TextRasterizer must initialize");
-        let long_jp = "夜汐くじら: これは非常に長い日本語の作業ラベルでキャンバス幅を超えるケースの検証です";
+        let long_jp = "蒼井さくら: これは非常に長い日本語の作業ラベルでキャンバス幅を超えるケースの検証です";
         let max_px = 160;
         let (fitted, w, h) = rasterizer
             .truncate_to_width(long_jp, max_px, false)
             .expect("truncation must succeed");
         assert!(fitted.ends_with("..."), "expected trailing '...', got '{fitted}'");
-        assert!(fitted.starts_with("夜汐くじら"), "must preserve leading Japanese text");
+        assert!(fitted.starts_with("蒼井さくら"), "must preserve leading Japanese text");
         assert!(w <= max_px, "truncated width {w} must be <= {max_px}");
         assert!(h > 0);
     }

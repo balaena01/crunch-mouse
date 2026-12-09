@@ -1,0 +1,106 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'mouse-v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows x64 Release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --locked --workspace
+
+      - name: Build release binary
+        run: cargo build --release --locked -p crunch-mouse-cli
+
+      - name: Stage release artifacts and SHA256SUMS
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          Copy-Item target/release/crunch-mouse.exe dist/crunch-mouse-win32-x64.exe -Force
+          Copy-Item LICENSE dist/LICENSE -Force
+
+          $rustcVersion = (rustc --version).Trim()
+          $sourceLines = @(
+            "repository=https://github.com/balaena01/crunch-mouse"
+            "tag=$($env:GITHUB_REF_NAME)"
+            "commit=$($env:GITHUB_SHA)"
+            "target=x86_64-pc-windows-msvc"
+            "rustc=$rustcVersion"
+          )
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Resolve-Path dist) "SOURCE"),
+            (($sourceLines -join "`n") + "`n"),
+            $utf8NoBom
+          )
+
+          $files = @(
+            "crunch-mouse-win32-x64.exe"
+            "LICENSE"
+            "SOURCE"
+          )
+          $checksumLines = foreach ($name in $files) {
+            $hash = (Get-FileHash -Path (Join-Path dist $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Resolve-Path dist) "SHA256SUMS"),
+            (($checksumLines -join "`n") + "`n"),
+            $utf8NoBom
+          )
+
+          $exeSize = (Get-Item dist/crunch-mouse-win32-x64.exe).Length
+          Write-Host "Built crunch-mouse-win32-x64.exe: $exeSize bytes"
+          Write-Host "--- SHA256SUMS ---"
+          Get-Content dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $assets = @(
+            "dist/crunch-mouse-win32-x64.exe"
+            "dist/SHA256SUMS"
+            "dist/SOURCE"
+            "dist/LICENSE"
+          )
+
+          $prevNative = $PSNativeCommandUseErrorActionPreference
+          $PSNativeCommandUseErrorActionPreference = $false
+          gh release view $tag *> $null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $PSNativeCommandUseErrorActionPreference = $prevNative
+
+          if ($releaseExists) {
+            gh release upload $tag @assets --clobber
+          } else {
+            gh release create $tag @assets --title $tag --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
