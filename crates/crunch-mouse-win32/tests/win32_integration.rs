@@ -420,8 +420,25 @@ fn phase2_human_preemption_dialog_inheritance_target_close_and_wgc_pool() {
         )
         .unwrap();
     let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
-    assert!(matches!(c1.status, CaptureStatus::Captured { .. }));
-    assert!(runtime.wgc_pool_active_sessions() >= 1);
+    let c1_method = match &c1.status {
+        CaptureStatus::Captured { method } => method.as_str(),
+        other => panic!("expected CaptureStatus::Captured for c1, got {other:?}"),
+    };
+    assert!(!c1.png_bytes.is_empty(), "c1 screenshot bytes must be non-empty");
+    let used_print_window_fallback = c1_method.contains("print_window");
+    if used_print_window_fallback {
+        // Headless CI runners (no physical display / WGC) automatically fall back to PrintWindow.
+        assert_eq!(
+            runtime.wgc_pool_active_sessions(),
+            0,
+            "PrintWindow fallback should not leave an active WGC pool session"
+        );
+    } else {
+        assert!(
+            runtime.wgc_pool_active_sessions() >= 1,
+            "WGC capture ({c1_method}) should keep an active pooled session"
+        );
+    }
 
     let t_warm = Instant::now();
     let c2 = runtime
@@ -435,7 +452,13 @@ fn phase2_human_preemption_dialog_inheritance_target_close_and_wgc_pool() {
         .unwrap();
     let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
     assert!(matches!(c2.status, CaptureStatus::Captured { ref method } if method.contains("pooled") || method.contains("print_window")));
-    assert!(warm_ms < cold_ms + 50.0, "warm capture ({warm_ms}ms) should be fast vs cold ({cold_ms}ms)");
+    assert!(!c2.png_bytes.is_empty(), "c2 screenshot bytes must be non-empty");
+    if !used_print_window_fallback {
+        assert!(
+            warm_ms < cold_ms + 50.0,
+            "warm capture ({warm_ms}ms) should be fast vs cold ({cold_ms}ms)"
+        );
+    }
 
     // 2. Action outcome verification (FR-012): real change -> Verified, no-op -> Unverified.
     let real_out = runtime
