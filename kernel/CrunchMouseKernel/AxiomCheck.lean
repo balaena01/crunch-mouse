@@ -1,0 +1,15 @@
+import CrunchMouseKernel.Proofs
+
+#print axioms CrunchMouseKernel.no_double_exclusive_acquire
+#print axioms CrunchMouseKernel.unauthorized_execute_rejected
+#print axioms CrunchMouseKernel.unauthorized_acquire_rejected
+#print axioms CrunchMouseKernel.acyclic_wait_graph_register
+#print axioms CrunchMouseKernel.acyclic_wait_graph_acquire
+#print axioms CrunchMouseKernel.stopped_agent_execute_rejected
+#print axioms CrunchMouseKernel.stopped_agent_acquire_rejected
+#print axioms CrunchMouseKernel.released_resource_rejected
+#print axioms CrunchMouseKernel.execute_after_release_rejected
+#print axioms CrunchMouseKernel.strict_isolated_no_physical_input
+#print axioms CrunchMouseKernel.strict_isolated_no_physical_action
+#print axioms CrunchMouseKernel.valid_agent_transition
+#print axioms CrunchMouseKernel.atomic_handoff_preserves_single_owner

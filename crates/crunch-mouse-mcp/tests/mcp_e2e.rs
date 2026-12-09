@@ -45,7 +45,7 @@ fn mcp_stdio_end_to_end_lifecycle_and_safety_guards() {
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
     );
     let tools = list_tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 26, "must expose all 19 Phase 1 + 7 Phase 2 MCP tools");
+    assert_eq!(tools.len(), 31, "must expose all 19 Phase 1 + 7 Phase 2 + 5 Phase 3 MCP tools");
 
     // 2. list_windows & get_capabilities
     let list_w = rpc_call(
@@ -341,4 +341,139 @@ fn loopback_http_requires_bearer_token_and_binds_localhost() {
     s2.read_to_string(&mut r2).unwrap();
     assert!(r2.starts_with("HTTP/1.1 200"));
     assert!(r2.contains("\"jsonrpc\":\"2.0\""));
+}
+
+#[test]
+fn mcp_phase3_assign_progress_handoff_and_kernel_status() {
+    let runtime = Win32Runtime::new(RuntimeConfig {
+        mode: OperationMode::StrictIsolated,
+        enable_overlay: false,
+        enable_hotkey: false,
+        enable_human_monitor: false,
+        ..Default::default()
+    });
+    let app =
+        TestWin32App::spawn("crunch-mouse MCP P3 Handoff", 190, 170, 420, 320).expect("spawn app");
+    let wid_str = app.window_id().unwrap().canonical();
+
+    // 1. get_kernel_status confirms Lean 4 formal kernel is active with 7 theorems.
+    let ks = rpc_call(
+        &runtime,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_kernel_status", "arguments": {}}}),
+    );
+    let ks_body = parse_tool_json(&ks);
+    assert_eq!(ks_body["kernel_mode"], "lean4");
+    assert_eq!(ks_body["proven_theorems"].as_array().unwrap().len(), 7);
+
+    // 2. assign_window to gm-agent-a with character branding.
+    let assigned = rpc_call(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "assign_window",
+                "arguments": {
+                    "agent_id": "gm-agent-a",
+                    "window_id": wid_str,
+                    "task_id": "gm-task-1",
+                    "character_id": "char-1",
+                    "character_name": "Riku",
+                    "color": "#FF5252",
+                    "auto_create_cursor": true
+                }
+            }
+        }),
+    );
+    let assigned_body = parse_tool_json(&assigned);
+    assert_eq!(assigned_body["assigned"], true);
+    assert_eq!(assigned_body["kernel_mode"], "lean4");
+    let cur_a = assigned_body["cursor"]["cursor_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 3. update_task_progress
+    let prog = rpc_call(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "update_task_progress",
+                "arguments": {
+                    "agent_id": "gm-agent-a",
+                    "cursor_id": cur_a,
+                    "progress": 60,
+                    "activity_label": "Filling form"
+                }
+            }
+        }),
+    );
+    assert_eq!(parse_tool_json(&prog)["cursor"]["task_progress"], 60);
+
+    // 4. handoff_window atomically from gm-agent-a -> gm-agent-b
+    let handoff = rpc_call(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "handoff_window",
+                "arguments": {
+                    "from_agent_id": "gm-agent-a",
+                    "to_agent_id": "gm-agent-b",
+                    "window_id": wid_str,
+                    "to_task_id": "gm-task-2",
+                    "character_name": "Sora",
+                    "note": "Verify output"
+                }
+            }
+        }),
+    );
+    let handoff_body = parse_tool_json(&handoff);
+    assert_eq!(handoff_body["handed_off"], true);
+    let cur_b = handoff_body["handoff"]["to_cursor_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // gm-agent-a MUST be rejected immediately after handoff.
+    let old_click = rpc_call(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {
+                "name": "click",
+                "arguments": {
+                    "agent_id": "gm-agent-a", "cursor_id": cur_a, "window_id": wid_str,
+                    "x": 100, "y": 200
+                }
+            }
+        }),
+    );
+    assert_eq!(old_click["result"]["isError"], true);
+
+    // gm-agent-b MUST succeed immediately after handoff!
+    let new_click = rpc_call(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": {
+                "name": "click",
+                "arguments": {
+                    "agent_id": "gm-agent-b", "cursor_id": cur_b, "window_id": wid_str,
+                    "x": 100, "y": 200
+                }
+            }
+        }),
+    );
+    assert!(new_click["result"]["isError"].is_null());
+
+    // 5. unassign_window revokes ownership cleanly.
+    let unassign = rpc_call(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": "unassign_window", "arguments": {"agent_id": "gm-agent-b", "window_id": wid_str}}
+        }),
+    );
+    assert_eq!(parse_tool_json(&unassign)["unassigned"], true);
 }

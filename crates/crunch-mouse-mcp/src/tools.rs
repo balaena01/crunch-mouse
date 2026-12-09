@@ -1,9 +1,9 @@
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use crunch_mouse_core::{
-    AgentPermissions, CaptureStatus, CaptureTarget, CoordinateSpace, CursorColor, ElementAction,
-    InputAction, LockMode, LockWaitPolicy, MouseButton, PointF64, RectI32, ResourceKind,
-    ResumePolicy, WindowId,
+    AgentPermissions, AllowedOp, CaptureStatus, CaptureTarget, CharacterProfile, CoordinateSpace,
+    CursorColor, ElementAction, InputAction, LockMode, LockWaitPolicy, MouseButton, PointF64,
+    RectI32, ResourceKind, ResumePolicy, WindowId,
 };
 use crunch_mouse_win32::{CaptureOptions, Win32Runtime};
 use serde_json::{json, Value};
@@ -33,7 +33,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "create_cursor",
-            "description": "Create an independent virtual cursor for an AI agent without affecting the physical Windows mouse cursor.",
+            "description": "Create an independent (optionally character-branded) virtual cursor for an AI agent without affecting the physical Windows mouse cursor.",
             "inputSchema": {
                 "type": "object",
                 "required": ["agent_id"],
@@ -41,6 +41,10 @@ pub fn tool_definitions() -> Value {
                     "agent_id": { "type": "string" },
                     "color": { "type": "string", "description": "Optional hex color (#RRGGBB or #RRGGBBAA)" },
                     "task_id": { "type": "string" },
+                    "task_progress": { "type": "integer", "minimum": 0, "maximum": 100 },
+                    "character_id": { "type": "string" },
+                    "character_name": { "type": "string" },
+                    "icon_path": { "type": "string", "description": "Optional path to a PNG character portrait icon" },
                     "allowed_apps": { "type": "array", "items": { "type": "string" } },
                     "allow_capture_desktop": { "type": "boolean", "default": false }
                 }
@@ -411,6 +415,79 @@ pub fn tool_definitions() -> Value {
                     "idle_ms": { "type": "integer", "default": 5000 }
                 }
             }
+        },
+        {
+            "name": "assign_window",
+            "description": "GM/coordinator assigns a window exclusively to an agent with task ID, allowed operations, and optional character branding (cursor icon/name).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["agent_id", "window_id"],
+                "properties": {
+                    "agent_id": { "type": "string" },
+                    "window_id": { "type": "string" },
+                    "task_id": { "type": "string" },
+                    "allowed_ops": { "type": "array", "items": { "type": "string" } },
+                    "character_id": { "type": "string" },
+                    "character_name": { "type": "string" },
+                    "icon_path": { "type": "string" },
+                    "color": { "type": "string" },
+                    "auto_create_cursor": { "type": "boolean", "default": true }
+                }
+            }
+        },
+        {
+            "name": "unassign_window",
+            "description": "Revoke GM window assignment and cleanly release locks and held inputs.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["agent_id", "window_id"],
+                "properties": {
+                    "agent_id": { "type": "string" },
+                    "window_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "handoff_window",
+            "description": "Atomically transfer window ownership, exclusive lock, and cursor/task context from one agent to another via the Lean 4 formal kernel with zero ownership gap.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["from_agent_id", "to_agent_id", "window_id"],
+                "properties": {
+                    "from_agent_id": { "type": "string" },
+                    "to_agent_id": { "type": "string" },
+                    "window_id": { "type": "string" },
+                    "to_task_id": { "type": "string" },
+                    "character_id": { "type": "string" },
+                    "character_name": { "type": "string" },
+                    "icon_path": { "type": "string" },
+                    "color": { "type": "string" },
+                    "note": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "update_task_progress",
+            "description": "Update task_id, progress (0..100), and activity_label displayed on a virtual cursor overlay and engine state.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["agent_id"],
+                "properties": {
+                    "agent_id": { "type": "string" },
+                    "cursor_id": { "type": "string" },
+                    "task_id": { "type": "string" },
+                    "progress": { "type": "integer", "minimum": 0, "maximum": 100 },
+                    "activity_label": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "get_kernel_status",
+            "description": "Return active formal kernel mode (lean4 or rust_mirror), binary path, check/accept/reject counters, latency, proven theorems, and formal-vs-OS guarantee boundaries.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
         }
     ])
 }
@@ -463,6 +540,11 @@ fn dispatch_inner(runtime: &Win32Runtime, name: &str, args: &Value) -> Result<Va
                 .get("task_id")
                 .and_then(Value::as_str)
                 .map(str::to_string);
+            let task_progress = args
+                .get("task_progress")
+                .and_then(Value::as_u64)
+                .map(|v| v.min(100) as u8);
+            let character = parse_character_profile(args);
             let mut perms = AgentPermissions::default();
             if let Some(arr) = args.get("allowed_apps").and_then(Value::as_array) {
                 let apps: Vec<String> = arr
@@ -478,7 +560,14 @@ fn dispatch_inner(runtime: &Win32Runtime, name: &str, args: &Value) -> Result<Va
                 perms.allow_capture_desktop = allow_desk;
             }
             let cursor = runtime
-                .create_cursor(agent_id, color, Some(perms), task_id)
+                .create_cursor_with_profile(
+                    agent_id,
+                    color,
+                    Some(perms),
+                    task_id,
+                    character,
+                    task_progress,
+                )
                 .map_err(|e| e.to_string())?;
             Ok(text_result(&json!({ "cursor": cursor })))
         }
@@ -835,9 +924,11 @@ fn dispatch_inner(runtime: &Win32Runtime, name: &str, args: &Value) -> Result<Va
         "get_state" => {
             let state = runtime.get_state();
             let overlay = runtime.overlay_stats();
+            let kernel = runtime.kernel_status();
             Ok(text_result(&json!({
                 "state": state,
                 "overlay": overlay,
+                "kernel_mode": kernel.kernel_mode,
                 "hotkey_registered": runtime.is_hotkey_registered(),
             })))
         }
@@ -951,6 +1042,110 @@ fn dispatch_inner(runtime: &Win32Runtime, name: &str, args: &Value) -> Result<Va
                 "policy": policy,
             })))
         }
+        "assign_window" => {
+            let agent_id = req_str(args, "agent_id")?;
+            let window_id = req_window_id(args, "window_id")?;
+            let task_id = args
+                .get("task_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let color = args
+                .get("color")
+                .and_then(Value::as_str)
+                .and_then(CursorColor::from_hex);
+            let auto_create_cursor = args
+                .get("auto_create_cursor")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let character = parse_character_profile(args);
+            let permissions = parse_allowed_ops(args)?;
+            let (cursor, window) = runtime
+                .assign_window(
+                    agent_id,
+                    window_id,
+                    task_id,
+                    permissions,
+                    character,
+                    color,
+                    auto_create_cursor,
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(text_result(&json!({
+                "assigned": true,
+                "kernel_mode": runtime.kernel_mode(),
+                "cursor": cursor,
+                "window": window,
+            })))
+        }
+        "unassign_window" => {
+            let agent_id = req_str(args, "agent_id")?;
+            let window_id = req_window_id(args, "window_id")?;
+            runtime
+                .unassign_window(agent_id, window_id)
+                .map_err(|e| e.to_string())?;
+            Ok(text_result(&json!({
+                "unassigned": true,
+                "agent_id": agent_id,
+                "window_id": window_id.canonical(),
+            })))
+        }
+        "handoff_window" => {
+            let from_agent_id = req_str(args, "from_agent_id")?;
+            let to_agent_id = req_str(args, "to_agent_id")?;
+            let window_id = req_window_id(args, "window_id")?;
+            let to_task_id = args
+                .get("to_task_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let color = args
+                .get("color")
+                .and_then(Value::as_str)
+                .and_then(CursorColor::from_hex);
+            let note = args
+                .get("note")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let character = parse_character_profile(args);
+            let outcome = runtime
+                .handoff_window(
+                    from_agent_id,
+                    to_agent_id,
+                    window_id,
+                    to_task_id,
+                    character,
+                    color,
+                    note,
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(text_result(&json!({
+                "handed_off": true,
+                "handoff": outcome,
+            })))
+        }
+        "update_task_progress" => {
+            let agent_id = req_str(args, "agent_id")?;
+            let cursor_id = args.get("cursor_id").and_then(Value::as_str);
+            let task_id = args
+                .get("task_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let progress = args
+                .get("progress")
+                .and_then(Value::as_u64)
+                .map(|v| v.min(100) as u8);
+            let activity_label = args
+                .get("activity_label")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let cursor = runtime
+                .update_task_progress(agent_id, cursor_id, task_id, progress, activity_label)
+                .map_err(|e| e.to_string())?;
+            Ok(text_result(&json!({ "cursor": cursor })))
+        }
+        "get_kernel_status" => {
+            let status = runtime.kernel_status();
+            Ok(text_result(&json!(status)))
+        }
         other => Err(format!("unknown tool '{other}'")),
     }
 }
@@ -1040,4 +1235,58 @@ fn parse_resource_kind(args: &Value) -> Result<ResourceKind, String> {
         "display_configuration" => Ok(ResourceKind::DisplayConfiguration),
         other => Err(format!("unknown resource_kind '{other}'")),
     }
+}
+
+fn parse_character_profile(args: &Value) -> Option<CharacterProfile> {
+    let character_id = args
+        .get("character_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let character_name = args
+        .get("character_name")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let icon_path = args
+        .get("icon_path")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if character_id.is_some() || character_name.is_some() || icon_path.is_some() {
+        Some(CharacterProfile {
+            character_id,
+            character_name,
+            icon_path,
+        })
+    } else {
+        None
+    }
+}
+
+fn parse_allowed_ops(args: &Value) -> Result<Option<AgentPermissions>, String> {
+    let Some(arr) = args.get("allowed_ops").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let mut perms = AgentPermissions::default();
+    perms.allowed_ops.clear();
+    for v in arr {
+        let s = v
+            .as_str()
+            .ok_or_else(|| "allowed_ops elements must be strings".to_string())?;
+        let op = match s {
+            "move" => AllowedOp::Move,
+            "click" => AllowedOp::Click,
+            "double_click" => AllowedOp::DoubleClick,
+            "mouse_down_up" => AllowedOp::MouseDownUp,
+            "drag" => AllowedOp::Drag,
+            "scroll" => AllowedOp::Scroll,
+            "type_text" => AllowedOp::TypeText,
+            "press_key" => AllowedOp::PressKey,
+            "key_combo" => AllowedOp::KeyCombo,
+            "invoke_element" => AllowedOp::InvokeElement,
+            "screenshot" => AllowedOp::Screenshot,
+            "read_ui_tree" => AllowedOp::ReadUiTree,
+            other => return Err(format!("unknown or disallowed allowed_op '{other}'")),
+        };
+        perms.allowed_ops.insert(op);
+    }
+    Ok(Some(perms))
 }

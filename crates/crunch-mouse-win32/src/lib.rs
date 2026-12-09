@@ -4,6 +4,7 @@ pub mod dialog;
 pub mod dpi;
 pub mod hotkey;
 pub mod human_monitor;
+pub mod lean_kernel;
 pub mod overlay;
 pub mod runtime;
 pub mod test_app;
@@ -19,6 +20,7 @@ pub use hotkey::{
     clear_ctrl_c_handler, install_ctrl_c_handler, EmergencyStopHotkey, HotkeyConfig,
 };
 pub use human_monitor::{sample_human_activity, HumanPriorityMonitor};
+pub use lean_kernel::{build_kernel_gate, discover_kernel_binary, LeanKernelGate};
 pub use overlay::{OverlayManager, OverlayStats};
 pub use runtime::{RuntimeConfig, Win32Runtime};
 pub use test_app::{TestAppSnapshot, TestOccluderWindow, TestOwnedDialog, TestWin32App};

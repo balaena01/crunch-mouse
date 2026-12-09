@@ -8,6 +8,9 @@ A standalone, Windows-native **Multi-Agent Computer Use Engine** written in Rust
 
 The workspace is structured into four crates with clean seams for Phase 2–4 extensions (multi-agent resource locks, human preemption, Lean 4 formal action kernel, CDP / app adapters, and replay):
 
+- **`kernel/`** — Formally verified Lean 4 action kernel (`leanprover/lean4:v4.36.0`, zero `sorry`, standard axioms only):
+  - Machine-checks all 7 FR-020 theorems (exclusive lock non-overlap, unauthorized denial, acyclic wait graph, stopped/paused blocking, post-release denial, `STRICT_ISOLATED` physical-input ban, valid status transitions & atomic single-owner window handoff).
+  - Runs as a persistent stdio JSON-line process (`crunch-mouse-kernel.exe`) with sub-0.1ms check latency; falls back cleanly to `RustMirrorGate` when no binary is present.
 - **`crates/crunch-mouse-core`** — Pure, Win32-independent domain types and state machine:
   - `WindowId` combining `(hwnd, pid, process_start_time_100ns)` to prevent HWND-reuse mis-targeting.
   - `VirtualCursor` state (`agent_id`, `cursor_id`, `target_window`, `position`, `buttons`, `dragging`, `scroll`, `visible`, `color`, `permissions`, `task_id`, `status` including `paused_by_human`, `activity_label`).
@@ -33,9 +36,15 @@ The workspace is structured into four crates with clean seams for Phase 2–4 ex
 
 ## Build & Verify
 
-Requirements: Windows 10/11 (x86_64) and Rust (`stable-x86_64-pc-windows-msvc`).
+Requirements: Windows 10/11 (x86_64), Rust (`stable-x86_64-pc-windows-msvc`), and optionally Lean 4 (`leanprover/lean4:v4.36.0`) to build the formally verified kernel binary.
 
 ```powershell
+# (Optional) Build Lean 4 formally verified kernel & verify axioms (0 sorry)
+Push-Location kernel
+lake build
+lake build CrunchMouseKernel.AxiomCheck
+Pop-Location
+
 # Lint
 cargo clippy --workspace --all-targets -- -D warnings
 
@@ -75,7 +84,7 @@ Verifies virtual cursor overlay latency/idle CPU, `PostMessageW` background inpu
 .\target\release\crunch-mouse.exe probe --json
 ```
 
-See [docs/phase0-report.md](docs/phase0-report.md) and [docs/phase2-report.md](docs/phase2-report.md) for measured results on Windows 11 and the compatibility matrix.
+See [docs/phase0-report.md](docs/phase0-report.md), [docs/phase2-report.md](docs/phase2-report.md), and [docs/phase3-report.md](docs/phase3-report.md) for measured results on Windows 11, formal Lean 4 proofs, and the compatibility matrix.
 
 ### 4. Run as an MCP Server (Windows & WSL)
 
@@ -116,26 +125,30 @@ $env:CRUNCH_MOUSE_TOKEN = "replace-with-strong-random-token"
 
 Binds strictly to `127.0.0.1` and requires `Authorization: Bearer <token>` on every request. On stdio client disconnect (EOF), all cursors, locks, and held inputs owned by that session are automatically cleaned up.
 
-## Exposed MCP Tools (Phase 1 + Phase 2)
+## Exposed MCP Tools (Phase 1 + Phase 2 + Phase 3 — 31 Tools)
 
 | Tool | Purpose |
 | --- | --- |
 | `list_windows` | Enumerate operable windows with unique `WindowId` and inferred backends |
 | `get_capabilities` | Query backend capabilities and isolation mode |
-| `create_cursor` / `destroy_cursor` | Create and destroy independent virtual cursors |
+| `create_cursor` / `destroy_cursor` | Create (optionally character-branded with PNG icon & progress) and destroy virtual cursors |
 | `acquire_window` / `release_window` | Acquire/release exclusive operational ownership of a window (optional `lock_process`) |
 | `screenshot` | Pooled WGC capture of window/client/sub-rect/UI element/monitor/desktop PNG + `SnapshotMeta` |
 | `get_ui_tree` | Read structured UI Automation element tree (tagged untrusted external data) |
 | `move` / `click` / `drag` / `scroll` | Non-interfering mouse actions across any coordinate space with stale-snapshot & outcome checks |
 | `type_text` / `press_key` | Non-interfering Unicode text and key delivery (auto-redacted on sensitive / password fields) |
 | `invoke_element` | Direct UI Automation pattern execution (`invoke`, `set_value`, `toggle`, `expand`, `collapse`, `scroll`, `select`) |
-| `get_state` | Inspect mode, emergency stop latch, cursors, window owners, locks, and human-paused agents |
+| `get_state` | Inspect mode, kernel mode, emergency stop latch, cursors, window owners, locks, and human-paused agents |
 | `pause` / `resume` | Pause and resume a specific agent |
 | `emergency_stop` | Immediately latch global stop and release held virtual mouse/key states |
 | `acquire_resource` / `release_resource` / `get_locks` | Typed multi-agent resource locking (`shared_read` / `exclusive_write`, cycle detection, `STRICT_ISOLATED` guard) |
 | `list_dialogs` | Discover owned dialogs/popups and report elevation / inheritance eligibility |
 | `set_resume_policy` | Configure human-intervention resume policy (`auto_after_idle_ms`, `explicit_resume`, `replan`, `abort`) |
 | `get_events` / `get_audit_log` | Read structured FR-023 events and `[REDACTED]` FR-029 audit entries |
+| `assign_window` / `unassign_window` | GM/coordinator window assignment with task ID, allowed ops, and character cursor branding |
+| `handoff_window` | Atomic single-owner window & task handoff between agents validated by the Lean 4 kernel |
+| `update_task_progress` | Update `task_id`, `progress` (`0..=100`), and `activity_label` on the live overlay |
+| `get_kernel_status` | Inspect active kernel mode (`lean4` / `rust_mirror`), latency, proven theorems, and proof/OS boundaries |
 
 ## Security Model
 

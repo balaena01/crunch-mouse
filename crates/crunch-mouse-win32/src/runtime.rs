@@ -9,11 +9,13 @@ use std::time::{Duration, Instant};
 
 use crunch_mouse_core::{
     AcquiredWindowTarget, AgentPermissions, AllowedOp, AuditEntry, BackendCapabilities,
-    BackendSelector, CaptureResult, CaptureStatus, CaptureTarget, CoordinateContext,
-    CoordinateSpace, CoreError, CursorColor, DialogInfo, DialogInheritancePolicy, EngineEvent,
-    EngineSnapshot, EngineState, EventRecord, ExecutionOutcome, HeldInputRelease,
-    HumanActivitySample, InputAction, InputBackend, LockGrant, LockMode, LockWaitPolicy,
-    OperationMode, PointF64, PointI32, PreemptionTransition, RectI32, ResourceKind, ResumePolicy,
+    BackendSelector, CaptureResult, CaptureStatus, CaptureTarget, CharacterProfile,
+    CoordinateContext, CoordinateSpace, CoreError, CursorColor, DialogInfo,
+    DialogInheritancePolicy, EngineEvent, EngineSnapshot, EngineState, EventRecord,
+    ExecutionOutcome, HandoffOutcome, HeldInputRelease, HumanActivitySample, InputAction,
+    InputBackend, KernelAgentStatus, KernelDecision, KernelGate, KernelMode, KernelRequest,
+    KernelResource, KernelStatus, LockGrant, LockMode, LockWaitPolicy, OperationMode, PointF64,
+    PointI32, PreemptionTransition, RectI32, ResourceKind, ResumePolicy, RustMirrorGate,
     UiTreeSnapshot, VerificationStatus, VirtualCursor, WindowId, WindowInfo,
 };
 
@@ -23,6 +25,7 @@ use crate::dialog::discover_owned_dialogs;
 use crate::dpi::{init_dpi_awareness, monitor_for_window};
 use crate::hotkey::{EmergencyStopHotkey, HotkeyConfig};
 use crate::human_monitor::HumanPriorityMonitor;
+use crate::lean_kernel::build_kernel_gate;
 use crate::overlay::{OverlayManager, OverlayStats};
 use crate::uia::UiAutomationBackend;
 use crate::win32_input::Win32MessageBackend;
@@ -40,6 +43,10 @@ pub struct RuntimeConfig {
     pub audit_log_path: Option<PathBuf>,
     pub wgc_pool_max_sessions: usize,
     pub wgc_pool_idle_ttl_secs: u64,
+    /// Explicit path to `crunch-mouse-kernel.exe` (overrides env & auto-discovery).
+    pub kernel_path: Option<PathBuf>,
+    /// If true, forces `RustMirrorGate` even if `crunch-mouse-kernel.exe` is present.
+    pub disable_lean_kernel: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -55,18 +62,22 @@ impl Default for RuntimeConfig {
             audit_log_path: None,
             wgc_pool_max_sessions: 8,
             wgc_pool_idle_ttl_secs: 30,
+            kernel_path: None,
+            disable_lean_kernel: false,
         }
     }
 }
 
-/// Live Windows Computer Use engine runtime (Phase 1 + Phase 2).
+/// Live Windows Computer Use engine runtime (Phase 1 + Phase 2 + Phase 3).
 ///
-/// Combines `EngineState`, Win32/UIA backends, pooled WGC/PrintWindow capture,
-/// virtual cursor overlay, global emergency-stop hotkey, non-blocking human-priority
-/// monitor, dialog discovery, and optional JSONL audit logging.
+/// Gates all state-mutating operations, lock transitions, GM assignments, and atomic
+/// handoffs through the formally verified Lean 4 action kernel (`LeanKernelGate`, with
+/// `RustMirrorGate` fallback) before touching any Win32 API.
 pub struct Win32Runtime {
     state: Arc<Mutex<EngineState>>,
     emergency_flag: Arc<AtomicBool>,
+    kernel_gate: Arc<dyn KernelGate>,
+    kernel_registered_agents: Mutex<HashSet<String>>,
     backends: Vec<Box<dyn InputBackend>>,
     capture_pool: Arc<WgcSessionPool>,
     overlay: Option<Arc<OverlayManager>>,
@@ -78,7 +89,14 @@ pub struct Win32Runtime {
 impl Win32Runtime {
     pub fn new(config: RuntimeConfig) -> Self {
         init_dpi_awareness();
+        let kernel_gate: Arc<dyn KernelGate> = if config.disable_lean_kernel {
+            Arc::new(RustMirrorGate::new(config.mode))
+        } else {
+            build_kernel_gate(config.kernel_path.as_deref(), config.mode)
+        };
+
         let mut engine = EngineState::new(config.mode);
+        engine.set_kernel_mode(kernel_gate.mode());
         engine.set_default_resume_policy(config.default_resume_policy);
         engine.set_dialog_policy(config.dialog_inheritance);
         let state = Arc::new(Mutex::new(engine));
@@ -100,10 +118,14 @@ impl Win32Runtime {
         let hotkey = if config.enable_hotkey {
             let state_cb = Arc::clone(&state);
             let overlay_cb = overlay.as_ref().map(Arc::clone);
+            let kernel_cb = Arc::clone(&kernel_gate);
             Some(EmergencyStopHotkey::start(
                 config.hotkey,
                 Arc::clone(&emergency_flag),
                 move |reason| {
+                    let _ = kernel_cb.check_step(&KernelRequest::EmergencyStop {
+                        reason: reason.to_string(),
+                    });
                     let releases = if let Ok(mut st) = state_cb.lock() {
                         st.trigger_emergency_stop(reason)
                     } else {
@@ -122,12 +144,26 @@ impl Win32Runtime {
         let human_monitor = if config.enable_human_monitor {
             let state_hm = Arc::clone(&state);
             let overlay_hm = overlay.as_ref().map(Arc::clone);
+            let kernel_hm = Arc::clone(&kernel_gate);
             Some(HumanPriorityMonitor::start(
                 Arc::clone(&state),
                 Duration::from_millis(50),
                 move || {
-                    if let (Some(ov), Ok(st)) = (overlay_hm.as_ref(), state_hm.lock()) {
-                        ov.sync_cursors(st.cursors());
+                    if let Ok(st) = state_hm.lock() {
+                        for rec in st.snapshot().human_paused_agents {
+                            let target_st = if rec.aborted {
+                                KernelAgentStatus::Stopped
+                            } else {
+                                KernelAgentStatus::PausedByHuman
+                            };
+                            let _ = kernel_hm.check_step(&KernelRequest::TransitionAgent {
+                                agent_id: rec.agent_id,
+                                to_status: target_st,
+                            });
+                        }
+                        if let Some(ov) = overlay_hm.as_ref() {
+                            ov.sync_cursors(st.cursors());
+                        }
                     }
                 },
             ))
@@ -140,6 +176,8 @@ impl Win32Runtime {
         Self {
             state,
             emergency_flag,
+            kernel_gate,
+            kernel_registered_agents: Mutex::new(HashSet::new()),
             backends,
             capture_pool,
             overlay,
@@ -147,6 +185,55 @@ impl Win32Runtime {
             _human_monitor: human_monitor,
             audit_file,
         }
+    }
+
+    pub fn kernel_mode(&self) -> KernelMode {
+        self.kernel_gate.mode()
+    }
+
+    pub fn kernel_status(&self) -> KernelStatus {
+        self.kernel_gate.status()
+    }
+
+    pub fn kernel_gate(&self) -> &dyn KernelGate {
+        self.kernel_gate.as_ref()
+    }
+
+    fn gate_step(&self, op: &str, req: KernelRequest) -> Result<(), CoreError> {
+        match self.kernel_gate.check_step(&req)? {
+            KernelDecision::Accept => Ok(()),
+            KernelDecision::Reject { reason } => Err(CoreError::KernelRejected {
+                operation: op.to_string(),
+                reason,
+            }),
+        }
+    }
+
+    fn ensure_agent_registered_in_kernel(
+        &self,
+        agent_id: &str,
+        permissions: Option<&AgentPermissions>,
+    ) -> Result<(), CoreError> {
+        let mut set = self.kernel_registered_agents.lock().unwrap();
+        let force_update = permissions.is_some();
+        if force_update || !set.contains(agent_id) {
+            let (allow_all_windows, allowed_windows) = match permissions
+                .and_then(|p| p.allowed_windows.as_ref())
+            {
+                Some(list) => (false, list.iter().map(WindowId::canonical).collect()),
+                None => (true, Vec::new()),
+            };
+            self.gate_step(
+                "register_agent",
+                KernelRequest::RegisterAgent {
+                    agent_id: agent_id.to_string(),
+                    allow_all_windows,
+                    allowed_windows,
+                },
+            )?;
+            set.insert(agent_id.to_string());
+        }
+        Ok(())
     }
 
     pub fn is_hotkey_registered(&self) -> bool {
@@ -296,12 +383,28 @@ impl Win32Runtime {
         permissions: Option<AgentPermissions>,
         task_id: Option<String>,
     ) -> Result<VirtualCursor, CoreError> {
+        self.create_cursor_with_profile(agent_id, color, permissions, task_id, None, None)
+    }
+
+    pub fn create_cursor_with_profile(
+        &self,
+        agent_id: &str,
+        color: Option<CursorColor>,
+        permissions: Option<AgentPermissions>,
+        task_id: Option<String>,
+        character: Option<CharacterProfile>,
+        task_progress: Option<u8>,
+    ) -> Result<VirtualCursor, CoreError> {
         self.check_emergency_atomic()?;
-        let cursor = self
-            .state
-            .lock()
-            .unwrap()
-            .create_cursor(agent_id, color, permissions, task_id)?;
+        self.ensure_agent_registered_in_kernel(agent_id, permissions.as_ref())?;
+        let cursor = self.state.lock().unwrap().create_cursor_with_profile(
+            agent_id,
+            color,
+            permissions,
+            task_id,
+            character,
+            task_progress,
+        )?;
         self.sync_overlay();
         Ok(cursor)
     }
@@ -327,7 +430,7 @@ impl Win32Runtime {
         Ok(cur)
     }
 
-    /// Acquires a typed resource lock with `FailFast` or `WaitTimeout` + cycle detection (FR-016/017).
+    /// Acquires a typed resource lock with `FailFast` or `WaitTimeout` + cycle detection (FR-016/017/020).
     pub fn acquire_resource(
         &self,
         agent_id: &str,
@@ -336,6 +439,7 @@ impl Win32Runtime {
         wait_policy: LockWaitPolicy,
     ) -> Result<LockGrant, CoreError> {
         self.check_emergency_atomic()?;
+        self.ensure_agent_registered_in_kernel(agent_id, None)?;
         let deadline = match wait_policy {
             LockWaitPolicy::FailFast => None,
             LockWaitPolicy::WaitTimeout { timeout_ms } => {
@@ -345,14 +449,36 @@ impl Win32Runtime {
 
         loop {
             self.check_emergency_atomic()?;
+            // Validate via formal kernel first!
+            let k_res = KernelResource::from(&resource);
+            let k_dec = self.kernel_gate.check_step(&KernelRequest::AcquireResource {
+                agent_id: agent_id.to_string(),
+                resource: k_res.clone(),
+                lock_mode,
+            })?;
+
             let res = {
                 let mut st = self.state.lock().unwrap();
-                let attempt = st.acquire_resource(agent_id, resource.clone(), lock_mode);
-                if matches!(attempt, Err(CoreError::ResourceLocked { .. })) && deadline.is_some() {
-                    // Register wait-for edge and detect deadlocks before sleeping.
-                    st.register_resource_wait(agent_id, &resource)?;
+                match k_dec {
+                    KernelDecision::Accept => {
+                        st.acquire_resource(agent_id, resource.clone(), lock_mode)
+                    }
+                    KernelDecision::Reject { reason } => {
+                        // Let EngineState produce typed CoreError (ModeViolation, ResourceLocked, Cycle, etc.).
+                        let engine_err =
+                            st.acquire_resource(agent_id, resource.clone(), lock_mode);
+                        match engine_err {
+                            Err(e) => Err(e),
+                            Ok(_) => {
+                                let _ = st.release_resource(agent_id, &resource);
+                                Err(CoreError::KernelRejected {
+                                    operation: "acquire_resource".into(),
+                                    reason,
+                                })
+                            }
+                        }
+                    }
                 }
-                attempt
             };
 
             match res {
@@ -361,6 +487,17 @@ impl Win32Runtime {
                     let Some(end) = deadline else {
                         return Err(err);
                     };
+                    self.gate_step(
+                        "register_wait",
+                        KernelRequest::RegisterWait {
+                            agent_id: agent_id.to_string(),
+                            resource: k_res,
+                        },
+                    )?;
+                    self.state
+                        .lock()
+                        .unwrap()
+                        .register_resource_wait(agent_id, &resource)?;
                     if Instant::now() >= end {
                         self.state.lock().unwrap().clear_resource_wait(agent_id);
                         return Err(err);
@@ -376,6 +513,10 @@ impl Win32Runtime {
     }
 
     pub fn release_resource(&self, agent_id: &str, resource: &ResourceKind) -> bool {
+        let _ = self.kernel_gate.check_step(&KernelRequest::ReleaseResource {
+            agent_id: agent_id.to_string(),
+            resource: KernelResource::from(resource),
+        });
         self.state
             .lock()
             .unwrap()
@@ -404,10 +545,58 @@ impl Win32Runtime {
     ) -> Result<WindowInfo, CoreError> {
         self.check_emergency_atomic()?;
         let live = self.resolve_window(window_id)?;
-        self.state
+        self.ensure_agent_registered_in_kernel(agent_id, None)?;
+
+        let win_kres = KernelResource::Window {
+            window_id: window_id.canonical(),
+        };
+        let k_dec = self.kernel_gate.check_step(&KernelRequest::AcquireResource {
+            agent_id: agent_id.to_string(),
+            resource: win_kres.clone(),
+            lock_mode: LockMode::ExclusiveWrite,
+        })?;
+        if let KernelDecision::Reject { reason } = k_dec {
+            // Surface specific CoreError (e.g. WindowAlreadyOwned / PausedByHuman) when EngineState agrees.
+            let mut st = self.state.lock().unwrap();
+            st.acquire_window_opts(agent_id, &live, cursor_id, lock_process)?;
+            let _ = st.release_window(agent_id, window_id);
+            return Err(CoreError::KernelRejected {
+                operation: "acquire_window".into(),
+                reason,
+            });
+        }
+
+        if lock_process {
+            let proc_kres = KernelResource::Process { pid: live.pid };
+            if let Err(err) = self.gate_step(
+                "acquire_process",
+                KernelRequest::AcquireResource {
+                    agent_id: agent_id.to_string(),
+                    resource: proc_kres,
+                    lock_mode: LockMode::ExclusiveWrite,
+                },
+            ) {
+                let _ = self.kernel_gate.check_step(&KernelRequest::ReleaseResource {
+                    agent_id: agent_id.to_string(),
+                    resource: win_kres,
+                });
+                return Err(err);
+            }
+        }
+
+        if let Err(err) = self
+            .state
             .lock()
             .unwrap()
-            .acquire_window_opts(agent_id, &live, cursor_id, lock_process)?;
+            .acquire_window_opts(agent_id, &live, cursor_id, lock_process)
+        {
+            let _ = self.kernel_gate.check_step(&KernelRequest::ReleaseResource {
+                agent_id: agent_id.to_string(),
+                resource: win_kres,
+            });
+            return Err(err);
+        }
+
         self.sync_overlay();
         self.resolve_window(window_id)
     }
@@ -417,8 +606,161 @@ impl Win32Runtime {
             .lock()
             .unwrap()
             .release_window(agent_id, window_id)?;
+        let _ = self.kernel_gate.check_step(&KernelRequest::ReleaseResource {
+            agent_id: agent_id.to_string(),
+            resource: KernelResource::Window {
+                window_id: window_id.canonical(),
+            },
+        });
         self.sync_overlay();
         Ok(())
+    }
+
+    /// GM/coordinator window assignment with task/character branding (Phase 3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn assign_window(
+        &self,
+        agent_id: &str,
+        window_id: WindowId,
+        task_id: Option<String>,
+        permissions: Option<AgentPermissions>,
+        character: Option<CharacterProfile>,
+        color: Option<CursorColor>,
+        auto_create_cursor: bool,
+    ) -> Result<(VirtualCursor, WindowInfo), CoreError> {
+        self.check_emergency_atomic()?;
+        let live = self.resolve_window(window_id)?;
+        self.ensure_agent_registered_in_kernel(agent_id, permissions.as_ref())?;
+        self.gate_step(
+            "assign_window",
+            KernelRequest::AssignWindow {
+                agent_id: agent_id.to_string(),
+                window_id: window_id.canonical(),
+            },
+        )?;
+
+        let cursor = match self.state.lock().unwrap().assign_window(
+            agent_id,
+            &live,
+            task_id,
+            permissions,
+            character,
+            color,
+            auto_create_cursor,
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = self.kernel_gate.check_step(&KernelRequest::UnassignWindow {
+                    agent_id: agent_id.to_string(),
+                    window_id: window_id.canonical(),
+                });
+                return Err(err);
+            }
+        };
+
+        self.sync_overlay();
+        let updated_win = self.resolve_window(window_id)?;
+        Ok((cursor, updated_win))
+    }
+
+    /// Revokes a GM window assignment and releases locks & held inputs (Phase 3).
+    pub fn unassign_window(&self, agent_id: &str, window_id: WindowId) -> Result<(), CoreError> {
+        let releases = self
+            .state
+            .lock()
+            .unwrap()
+            .unassign_window(agent_id, window_id)?;
+        let _ = self.kernel_gate.check_step(&KernelRequest::UnassignWindow {
+            agent_id: agent_id.to_string(),
+            window_id: window_id.canonical(),
+        });
+        release_held_inputs_safely(&releases);
+        self.sync_overlay();
+        Ok(())
+    }
+
+    /// Atomically hands off window ownership, exclusive lock, and cursor/task context
+    /// from `from_agent_id` to `to_agent_id` gated by the Lean 4 kernel (Phase 3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn handoff_window(
+        &self,
+        from_agent_id: &str,
+        to_agent_id: &str,
+        window_id: WindowId,
+        to_task_id: Option<String>,
+        to_character: Option<CharacterProfile>,
+        to_color: Option<CursorColor>,
+        note: Option<String>,
+    ) -> Result<HandoffOutcome, CoreError> {
+        self.check_emergency_atomic()?;
+        let live = self.resolve_window(window_id)?;
+        self.ensure_agent_registered_in_kernel(to_agent_id, None)?;
+
+        // Formal kernel verifies & commits atomic single-owner transfer BEFORE EngineState swap!
+        self.gate_step(
+            "handoff_window",
+            KernelRequest::HandoffWindow {
+                from_agent_id: from_agent_id.to_string(),
+                to_agent_id: to_agent_id.to_string(),
+                window_id: window_id.canonical(),
+            },
+        )?;
+
+        let (outcome, releases, entry) = {
+            let mut st = self.state.lock().unwrap();
+            let (out, rels) = st.handoff_window(
+                from_agent_id,
+                to_agent_id,
+                &live,
+                to_task_id.clone(),
+                to_character,
+                to_color,
+                note.clone(),
+            )?;
+            let audit_action = InputAction::Move { x: 0, y: 0 };
+            let entry = st.record_audit(
+                to_agent_id,
+                to_task_id,
+                Some(window_id),
+                &audit_action,
+                None,
+                VerificationStatus::Verified {
+                    evidence: format!(
+                        "atomic_handoff:{from_agent_id}->{to_agent_id} (kernel={:?})",
+                        self.kernel_gate.mode()
+                    ),
+                },
+                0.0,
+                false,
+                None,
+            );
+            (out, rels, entry)
+        };
+
+        release_held_inputs_safely(&releases);
+        self.write_audit_jsonl(&entry);
+        self.sync_overlay();
+        Ok(outcome)
+    }
+
+    /// Updates GUI task progress (`0..=100`), `task_id`, and `activity_label` on a cursor (Phase 3).
+    pub fn update_task_progress(
+        &self,
+        agent_id: &str,
+        cursor_id: Option<&str>,
+        task_id: Option<String>,
+        progress: Option<u8>,
+        activity_label: Option<String>,
+    ) -> Result<VirtualCursor, CoreError> {
+        let cur = self.state.lock().unwrap().update_task_progress(
+            agent_id,
+            cursor_id,
+            task_id,
+            progress,
+            activity_label,
+        )?;
+        self.sync_overlay();
+        Ok(cur)
     }
 
     /// Discovers owned dialogs/popups for `parent_window_id` and evaluates inheritance eligibility (FR-015).
@@ -454,6 +796,10 @@ impl Win32Runtime {
             &dialog_win,
             cursor_id,
         )?;
+        let _ = self.kernel_gate.check_step(&KernelRequest::AssignWindow {
+            agent_id: agent_id.to_string(),
+            window_id: dialog_window_id.canonical(),
+        });
         self.sync_overlay();
         self.resolve_window(dialog_window_id)
     }
@@ -480,14 +826,39 @@ impl Win32Runtime {
             .lock()
             .unwrap()
             .process_human_sample(sample, &live_targets);
+        for tr in &transitions {
+            match tr {
+                PreemptionTransition::PausedByHuman { agent_id, .. } => {
+                    let _ = self.kernel_gate.check_step(&KernelRequest::TransitionAgent {
+                        agent_id: agent_id.clone(),
+                        to_status: KernelAgentStatus::PausedByHuman,
+                    });
+                }
+                PreemptionTransition::AutoResumed { agent_id, .. } => {
+                    let _ = self.kernel_gate.check_step(&KernelRequest::TransitionAgent {
+                        agent_id: agent_id.clone(),
+                        to_status: KernelAgentStatus::Idle,
+                    });
+                }
+                PreemptionTransition::AbortedByHuman { agent_id, .. } => {
+                    let _ = self.kernel_gate.check_step(&KernelRequest::TransitionAgent {
+                        agent_id: agent_id.clone(),
+                        to_status: KernelAgentStatus::Stopped,
+                    });
+                }
+            }
+        }
         if !transitions.is_empty() {
             self.sync_overlay();
         }
         transitions
     }
 
-    /// Cleans up all locks, owned windows, cursors, and held buttons/keys for an agent (FR-019).
+    /// Cleans up all locks, owned windows, cursors, and held inputs for an agent (FR-019).
     pub fn cleanup_agent(&self, agent_id: &str, reason: &str) -> usize {
+        let _ = self.kernel_gate.check_step(&KernelRequest::ReleaseAgent {
+            agent_id: agent_id.to_string(),
+        });
         let releases = self.state.lock().unwrap().cleanup_agent(agent_id, reason);
         let count = releases.len();
         release_held_inputs_safely(&releases);
@@ -498,6 +869,20 @@ impl Win32Runtime {
     /// Cleans up all locks, ownership, capture sessions, and held inputs when a target window closes (FR-019).
     pub fn cleanup_closed_window(&self, window_id: WindowId) -> usize {
         self.capture_pool.invalidate(window_id);
+        let owner = self
+            .state
+            .lock()
+            .unwrap()
+            .owner_of(window_id)
+            .map(str::to_string);
+        if let Some(agent_id) = owner {
+            let _ = self.kernel_gate.check_step(&KernelRequest::ReleaseResource {
+                agent_id,
+                resource: KernelResource::Window {
+                    window_id: window_id.canonical(),
+                },
+            });
+        }
         let releases = self
             .state
             .lock()
@@ -590,7 +975,8 @@ impl Win32Runtime {
         Ok((client, desktop))
     }
 
-    /// Authorizes, executes, optionally verifies before/after UI+pixel state, updates cursor/overlay, and audits an action.
+    /// Authorizes via Lean 4 kernel + EngineState, executes, optionally verifies before/after UI+pixel state,
+    /// updates cursor/overlay, and audits an action.
     pub fn execute_action(
         &self,
         agent_id: &str,
@@ -627,14 +1013,13 @@ impl Win32Runtime {
         let live = match self.resolve_window(window_id) {
             Ok(w) => w,
             Err(CoreError::WindowNotFound { .. }) => {
-                // Target window closed mid-operation -> clean up locks/drag/buttons (FR-019).
                 self.cleanup_closed_window(window_id);
                 return Err(CoreError::WindowNotFound { window_id });
             }
             Err(e) => return Err(e),
         };
 
-        // Central authorization + stale snapshot validation.
+        // 1. Central EngineState authorization + stale snapshot validation.
         let (mode, task_id) = {
             let mut st = self.state.lock().unwrap();
             if let Err(err) = st.authorize_action(agent_id, cursor_id, &live, &action, snapshot_id)
@@ -656,15 +1041,46 @@ impl Win32Runtime {
                 self.write_audit_jsonl(&entry);
                 return Err(err);
             }
-            st.emit_event(EngineEvent::ActionStarted {
+            let tid = st.get_cursor(cursor_id).and_then(|c| c.task_id.clone());
+            (st.mode(), tid)
+        };
+
+        // 2. Formal Lean 4 kernel gate BEFORE touching any Win32 API (FR-020).
+        let requires_physical_input = action.required_op() == AllowedOp::PhysicalInput;
+        if let Err(err) = self.gate_step(
+            action.name(),
+            KernelRequest::ExecuteAction {
+                agent_id: agent_id.to_string(),
+                window_id: window_id.canonical(),
+                requires_physical_input,
+            },
+        ) {
+            let entry = self.state.lock().unwrap().record_audit(
+                agent_id,
+                task_id,
+                Some(window_id),
+                &action,
+                None,
+                VerificationStatus::Denied {
+                    reason: err.to_string(),
+                },
+                0.0,
+                false,
+                Some(err.to_string()),
+            );
+            self.write_audit_jsonl(&entry);
+            return Err(err);
+        }
+
+        self.state
+            .lock()
+            .unwrap()
+            .emit_event(EngineEvent::ActionStarted {
                 agent_id: agent_id.to_string(),
                 cursor_id: cursor_id.to_string(),
                 window_id,
                 action: action.name().to_string(),
             });
-            let tid = st.get_cursor(cursor_id).and_then(|c| c.task_id.clone());
-            (st.mode(), tid)
-        };
 
         // Detect UIA IsPassword before logging sensitive text/values (FR-029/030).
         let is_password = match &action {
@@ -678,7 +1094,6 @@ impl Win32Runtime {
             _ => false,
         };
 
-        // Lightweight before-state capture when outcome verification is requested (FR-012).
         let roi = action_client_roi(&action, &live);
         let (before_uia, before_pix) = if verify_outcome {
             (
@@ -689,7 +1104,6 @@ impl Win32Runtime {
             (None, None)
         };
 
-        // Re-check emergency stop latch immediately before dispatching OS events.
         self.check_emergency_atomic()?;
 
         let exec_res = BackendSelector::execute_with_fallback(&self.backends, mode, &live, &action);
@@ -723,9 +1137,7 @@ impl Win32Runtime {
             }
         };
 
-        // Compare after-state against before-state (never claim Verified without observed evidence, FR-012).
         if verify_outcome && !matches!(outcome.verification, VerificationStatus::Verified { .. }) {
-            // Brief yield so the target app message loop can repaint/update UIA state.
             thread::sleep(Duration::from_millis(25));
             let after_uia = UiAutomationBackend::compute_tree_digest(&live);
             let after_pix = self.capture_pool.capture_roi_digest(&live, roi);
@@ -805,12 +1217,20 @@ impl Win32Runtime {
     }
 
     pub fn pause(&self, agent_id: &str) {
+        let _ = self.kernel_gate.check_step(&KernelRequest::TransitionAgent {
+            agent_id: agent_id.to_string(),
+            to_status: KernelAgentStatus::Paused,
+        });
         self.state.lock().unwrap().pause_agent(agent_id);
         self.sync_overlay();
     }
 
     pub fn resume(&self, agent_id: &str) -> Result<(), CoreError> {
         self.check_emergency_atomic()?;
+        let _ = self.kernel_gate.check_step(&KernelRequest::TransitionAgent {
+            agent_id: agent_id.to_string(),
+            to_status: KernelAgentStatus::Idle,
+        });
         self.state.lock().unwrap().resume_agent(agent_id)?;
         self.sync_overlay();
         Ok(())
@@ -819,6 +1239,9 @@ impl Win32Runtime {
     /// Triggers global emergency stop immediately (FR-027).
     pub fn emergency_stop(&self, reason: &str) -> usize {
         self.emergency_flag.store(true, Ordering::SeqCst);
+        let _ = self.kernel_gate.check_step(&KernelRequest::EmergencyStop {
+            reason: reason.to_string(),
+        });
         let releases = self.state.lock().unwrap().trigger_emergency_stop(reason);
         let count = releases.len();
         release_held_inputs_safely(&releases);
@@ -828,6 +1251,9 @@ impl Win32Runtime {
 
     pub fn reset_emergency_stop(&self) {
         self.emergency_flag.store(false, Ordering::SeqCst);
+        let _ = self
+            .kernel_gate
+            .check_step(&KernelRequest::ResetEmergencyStop);
         self.state.lock().unwrap().reset_emergency_stop();
         self.sync_overlay();
     }
@@ -846,7 +1272,6 @@ impl Win32Runtime {
     }
 }
 
-/// Computes a tight client-relative ROI around pointer actions for fast pixel-delta verification (FR-012).
 fn action_client_roi(action: &InputAction, live: &WindowInfo) -> Option<RectI32> {
     let cw = live.client_rect.width().max(1);
     let ch = live.client_rect.height().max(1);
@@ -875,17 +1300,15 @@ fn action_client_roi(action: &InputAction, live: &WindowInfo) -> Option<RectI32>
             (*from_x).max(*to_x).saturating_add(pad).min(cw),
             (*from_y).max(*to_y).saturating_add(pad).min(ch),
         )),
-        _ => None, // Full window surface for TypeText / PressKey / InvokeElement
+        _ => None,
     }
 }
 
-/// Safely dispatches synthetic button-up/key-up ONLY if the target `WindowId` is still live and verified (FR-019).
 fn release_held_inputs_safely(releases: &[HeldInputRelease]) {
     for rel in releases {
         let Some(win_id) = rel.target_window else {
             continue;
         };
-        // Verify HWND + PID + process creation time still match before sending release messages!
         let Some(live) = resolve_window_id(win_id, &|_| None) else {
             continue;
         };

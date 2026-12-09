@@ -5,13 +5,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::{BackendKind, InputAction, VerificationStatus};
 use crate::coords::{PointI32, SnapshotMeta, SnapshotValidator};
-use crate::cursor::{CursorColor, CursorStatus, DragState, MouseButton, VirtualCursor};
+use crate::cursor::{
+    CharacterProfile, CursorColor, CursorStatus, DragState, MouseButton, VirtualCursor,
+};
 use crate::dialog::{validate_dialog_inheritance, DialogInfo, DialogInheritancePolicy};
 use crate::error::CoreError;
 use crate::human::{
     AcquiredWindowTarget, HumanActivitySample, HumanPauseRecord, HumanPreemptionTracker,
     PreemptionTransition, ResumePolicy,
 };
+use crate::kernel::KernelMode;
 use crate::mode::OperationMode;
 use crate::permissions::{AgentPermissions, AllowedOp};
 use crate::resources::{LockGrant, LockMode, ResourceKind, ResourceManager};
@@ -31,6 +34,20 @@ pub struct HeldInputRelease {
     pub held_keys: Vec<String>,
 }
 
+/// Outcome returned after an atomic inter-agent GUI handoff (Phase 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffOutcome {
+    pub window_id: WindowId,
+    pub canonical_window_id: String,
+    pub from_agent_id: String,
+    pub to_agent_id: String,
+    pub to_task_id: Option<String>,
+    pub to_cursor_id: String,
+    pub released_held_inputs: usize,
+    pub note: Option<String>,
+    pub kernel_mode: KernelMode,
+}
+
 /// Structured audit log record (FR-029 / FR-030).
 ///
 /// Never stores plaintext when `sensitive == true` or UIA `IsPassword` is detected (`[REDACTED]`).
@@ -44,6 +61,7 @@ pub struct AuditEntry {
     pub action: String,
     pub detail: String,
     pub backend: Option<BackendKind>,
+    pub kernel_mode: KernelMode,
     pub verification: VerificationStatus,
     pub resource_locks: Vec<String>,
     pub latency_ms: f64,
@@ -96,6 +114,29 @@ pub enum EngineEvent {
     WindowReleased {
         window_id: WindowId,
         agent_id: String,
+    },
+    WindowAssigned {
+        window_id: WindowId,
+        agent_id: String,
+        task_id: Option<String>,
+    },
+    WindowUnassigned {
+        window_id: WindowId,
+        agent_id: String,
+    },
+    WindowHandoff {
+        window_id: WindowId,
+        from_agent_id: String,
+        to_agent_id: String,
+        to_task_id: Option<String>,
+        note: Option<String>,
+    },
+    TaskProgressUpdated {
+        agent_id: String,
+        cursor_id: String,
+        task_id: Option<String>,
+        progress: Option<u8>,
+        activity_label: String,
     },
     ResourceAcquired {
         agent_id: String,
@@ -154,6 +195,7 @@ pub enum EngineEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineSnapshot {
     pub mode: OperationMode,
+    pub kernel_mode: KernelMode,
     pub emergency_stopped: bool,
     pub emergency_stop_reason: Option<String>,
     pub cursors: Vec<VirtualCursor>,
@@ -166,14 +208,11 @@ pub struct EngineSnapshot {
     pub event_count: usize,
 }
 
-/// Pure, Win32-independent state machine for crunch-mouse (Phase 1 + Phase 2).
-///
-/// Enforces ownership, typed multi-agent resource locking with cycle detection,
-/// human priority auto-pause, opt-in dialog inheritance, abnormal-exit cleanup,
-/// snapshot freshness, emergency-stop latching, and redacted structured auditing.
+/// Pure, Win32-independent state machine for crunch-mouse (Phase 1 + Phase 2 + Phase 3).
 #[derive(Debug)]
 pub struct EngineState {
     mode: OperationMode,
+    kernel_mode: KernelMode,
     emergency_stopped: bool,
     emergency_stop_reason: Option<String>,
     cursors: HashMap<String, VirtualCursor>,
@@ -202,6 +241,7 @@ impl EngineState {
     pub fn new(mode: OperationMode) -> Self {
         Self {
             mode,
+            kernel_mode: KernelMode::RustMirror,
             emergency_stopped: false,
             emergency_stop_reason: None,
             cursors: HashMap::new(),
@@ -227,6 +267,14 @@ impl EngineState {
 
     pub fn set_mode(&mut self, mode: OperationMode) {
         self.mode = mode;
+    }
+
+    pub fn kernel_mode(&self) -> KernelMode {
+        self.kernel_mode
+    }
+
+    pub fn set_kernel_mode(&mut self, mode: KernelMode) {
+        self.kernel_mode = mode;
     }
 
     pub fn is_emergency_stopped(&self) -> bool {
@@ -290,6 +338,19 @@ impl EngineState {
         permissions: Option<AgentPermissions>,
         task_id: Option<String>,
     ) -> Result<VirtualCursor, CoreError> {
+        self.create_cursor_with_profile(agent_id, color, permissions, task_id, None, None)
+    }
+
+    /// Creates a character-branded virtual cursor with optional portrait icon and progress (Phase 3).
+    pub fn create_cursor_with_profile(
+        &mut self,
+        agent_id: impl Into<String>,
+        color: Option<CursorColor>,
+        permissions: Option<AgentPermissions>,
+        task_id: Option<String>,
+        character: Option<CharacterProfile>,
+        task_progress: Option<u8>,
+    ) -> Result<VirtualCursor, CoreError> {
         self.ensure_not_stopped()?;
         let agent_id = agent_id.into();
         self.touch_agent(&agent_id);
@@ -302,6 +363,10 @@ impl EngineState {
             cursor.permissions = perms;
         }
         cursor.task_id = task_id;
+        cursor.task_progress = task_progress.map(|p| p.min(100));
+        if let Some(prof) = character {
+            cursor.apply_character_profile(&prof);
+        }
         if self.human_preemption.pause_record(&agent_id).is_some() {
             cursor.status = CursorStatus::PausedByHuman;
         } else if self.paused_agents.contains(&agent_id) {
@@ -644,6 +709,319 @@ impl EngineState {
                 agent_id: agent_id.to_string(),
             }),
         }
+    }
+
+    /// GM/coordinator window assignment (Phase 3): binds a window exclusively to `agent_id`,
+    /// sets task & optional character branding, and auto-creates a cursor if requested.
+    #[allow(clippy::too_many_arguments)]
+    pub fn assign_window(
+        &mut self,
+        agent_id: &str,
+        window: &WindowInfo,
+        task_id: Option<String>,
+        permissions: Option<AgentPermissions>,
+        character: Option<CharacterProfile>,
+        color: Option<CursorColor>,
+        auto_create_cursor: bool,
+    ) -> Result<VirtualCursor, CoreError> {
+        self.ensure_not_stopped()?;
+        self.touch_agent(agent_id);
+
+        let existing_cid = self
+            .cursors
+            .values()
+            .find(|c| c.agent_id == agent_id)
+            .map(|c| c.cursor_id.clone());
+
+        let cursor_id = match existing_cid {
+            Some(cid) => {
+                if let Some(cur) = self.cursors.get_mut(&cid) {
+                    if let Some(perms) = permissions {
+                        cur.permissions = perms;
+                    }
+                    if task_id.is_some() {
+                        cur.task_id = task_id.clone();
+                    }
+                    if let Some(ref prof) = character {
+                        cur.apply_character_profile(prof);
+                    }
+                    if let Some(c) = color {
+                        cur.color = c;
+                    }
+                }
+                cid
+            }
+            None if auto_create_cursor => {
+                let c = self.create_cursor_with_profile(
+                    agent_id,
+                    color,
+                    permissions,
+                    task_id.clone(),
+                    character,
+                    Some(0),
+                )?;
+                c.cursor_id
+            }
+            None => {
+                return Err(CoreError::CursorNotFound {
+                    cursor_id: format!("no cursor registered for agent '{agent_id}'"),
+                });
+            }
+        };
+
+        self.acquire_window(agent_id, window, Some(&cursor_id))?;
+        self.push_event(EngineEvent::WindowAssigned {
+            window_id: window.window_id,
+            agent_id: agent_id.to_string(),
+            task_id,
+        });
+        Ok(self.cursors.get(&cursor_id).unwrap().clone())
+    }
+
+    /// Revokes GM window assignment and releases locks/ownership (Phase 3).
+    pub fn unassign_window(
+        &mut self,
+        agent_id: &str,
+        window_id: WindowId,
+    ) -> Result<Vec<HeldInputRelease>, CoreError> {
+        let mut releases = Vec::new();
+        for cursor in self.cursors.values_mut() {
+            if cursor.agent_id == agent_id && cursor.target_window == Some(window_id) {
+                let pressed = cursor.buttons.pressed_buttons();
+                let keys = std::mem::take(&mut cursor.held_keys);
+                let had_drag = cursor.dragging.take().is_some();
+                cursor.buttons.clear();
+                if !pressed.is_empty() || !keys.is_empty() || had_drag {
+                    releases.push(HeldInputRelease {
+                        cursor_id: cursor.cursor_id.clone(),
+                        agent_id: cursor.agent_id.clone(),
+                        target_window: Some(window_id),
+                        position: cursor.position,
+                        pressed_buttons: pressed,
+                        held_keys: keys,
+                    });
+                }
+            }
+        }
+        self.release_window(agent_id, window_id)?;
+        self.push_event(EngineEvent::WindowUnassigned {
+            window_id,
+            agent_id: agent_id.to_string(),
+        });
+        Ok(releases)
+    }
+
+    /// Atomically transfers window ownership, exclusive lock, and cursor/task context
+    /// from `from_agent_id` to `to_agent_id` with zero window-steal gap (Phase 3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn handoff_window(
+        &mut self,
+        from_agent_id: &str,
+        to_agent_id: &str,
+        window: &WindowInfo,
+        to_task_id: Option<String>,
+        to_character: Option<CharacterProfile>,
+        to_color: Option<CursorColor>,
+        note: Option<String>,
+    ) -> Result<(HandoffOutcome, Vec<HeldInputRelease>), CoreError> {
+        self.ensure_not_stopped()?;
+        if from_agent_id == to_agent_id {
+            return Err(CoreError::PermissionDenied {
+                agent_id: from_agent_id.to_string(),
+                operation: "handoff_window".into(),
+                reason: "cannot handoff window to the same agent".into(),
+            });
+        }
+        if self.owner_of(window.window_id) != Some(from_agent_id) {
+            return Err(CoreError::WindowNotAcquired {
+                window_id: window.window_id,
+                agent_id: from_agent_id.to_string(),
+            });
+        }
+        if self.paused_agents.contains(to_agent_id) {
+            return Err(CoreError::AgentNotActive {
+                agent_id: to_agent_id.to_string(),
+                state: "paused".into(),
+            });
+        }
+        if let Some(rec) = self.human_preemption.pause_record(to_agent_id) {
+            return Err(CoreError::PausedByHuman {
+                agent_id: to_agent_id.to_string(),
+                window_id: rec.window_id,
+                policy: rec.policy.to_string(),
+            });
+        }
+
+        // 1. Collect & clear any held buttons/keys/drags on from_agent's cursors targeting this window.
+        let mut releases = Vec::new();
+        let mut last_pos = PointI32::new(
+            window.client_rect.left + window.client_rect.width() / 2,
+            window.client_rect.top + window.client_rect.height() / 2,
+        );
+        for cursor in self.cursors.values_mut() {
+            if cursor.agent_id == from_agent_id && cursor.target_window == Some(window.window_id) {
+                last_pos = cursor.position;
+                let pressed = cursor.buttons.pressed_buttons();
+                let keys = std::mem::take(&mut cursor.held_keys);
+                let had_drag = cursor.dragging.take().is_some();
+                cursor.buttons.clear();
+                cursor.target_window = None;
+                cursor.status = CursorStatus::Idle;
+                cursor.activity_label = format!("Handed off -> {to_agent_id}");
+                if !pressed.is_empty() || !keys.is_empty() || had_drag {
+                    releases.push(HeldInputRelease {
+                        cursor_id: cursor.cursor_id.clone(),
+                        agent_id: cursor.agent_id.clone(),
+                        target_window: Some(window.window_id),
+                        position: cursor.position,
+                        pressed_buttons: pressed,
+                        held_keys: keys,
+                    });
+                }
+            }
+        }
+
+        // 2. Ensure target agent has a cursor (reuse existing or auto-create).
+        let to_cursor_id = match self
+            .cursors
+            .values()
+            .find(|c| c.agent_id == to_agent_id)
+            .map(|c| c.cursor_id.clone())
+        {
+            Some(cid) => {
+                if let Some(cur) = self.cursors.get_mut(&cid) {
+                    if to_task_id.is_some() {
+                        cur.task_id = to_task_id.clone();
+                    }
+                    if let Some(ref prof) = to_character {
+                        cur.apply_character_profile(prof);
+                    }
+                    if let Some(c) = to_color {
+                        cur.color = c;
+                    }
+                    cur.target_window = Some(window.window_id);
+                    cur.position = last_pos;
+                    cur.activity_label = note
+                        .clone()
+                        .unwrap_or_else(|| format!("Received from {from_agent_id}"));
+                }
+                cid
+            }
+            None => {
+                let c = self.create_cursor_with_profile(
+                    to_agent_id,
+                    to_color,
+                    None,
+                    to_task_id.clone(),
+                    to_character,
+                    Some(0),
+                )?;
+                if let Some(cur) = self.cursors.get_mut(&c.cursor_id) {
+                    cur.target_window = Some(window.window_id);
+                    cur.position = last_pos;
+                    cur.activity_label = note
+                        .clone()
+                        .unwrap_or_else(|| format!("Received from {from_agent_id}"));
+                }
+                c.cursor_id
+            }
+        };
+
+        // 3. Atomically swap exclusive window lock + ownership in-place (zero gap!).
+        let win_res = ResourceKind::Window {
+            window_id: window.window_id,
+        };
+        let _ = self.resources.release(from_agent_id, &win_res);
+        self.resources.acquire(
+            to_agent_id,
+            win_res.clone(),
+            LockMode::ExclusiveWrite,
+            self.mode,
+            Self::now_ms(),
+        )?;
+        self.window_owners
+            .insert(window.window_id, to_agent_id.to_string());
+        self.touch_agent(to_agent_id);
+
+        self.push_event(EngineEvent::ResourceReleased {
+            agent_id: from_agent_id.to_string(),
+            resource: win_res.clone(),
+            reason: format!("handoff_to:{to_agent_id}"),
+        });
+        self.push_event(EngineEvent::ResourceAcquired {
+            agent_id: to_agent_id.to_string(),
+            resource: win_res,
+            lock_mode: LockMode::ExclusiveWrite,
+        });
+        self.push_event(EngineEvent::WindowHandoff {
+            window_id: window.window_id,
+            from_agent_id: from_agent_id.to_string(),
+            to_agent_id: to_agent_id.to_string(),
+            to_task_id: to_task_id.clone(),
+            note: note.clone(),
+        });
+
+        let outcome = HandoffOutcome {
+            canonical_window_id: window.window_id.canonical(),
+            window_id: window.window_id,
+            from_agent_id: from_agent_id.to_string(),
+            to_agent_id: to_agent_id.to_string(),
+            to_task_id,
+            to_cursor_id,
+            released_held_inputs: releases.len(),
+            note,
+            kernel_mode: self.kernel_mode,
+        };
+        Ok((outcome, releases))
+    }
+
+    /// Updates GUI task progress (`0..=100`), `task_id`, and `activity_label` on an agent's cursor (Phase 3).
+    pub fn update_task_progress(
+        &mut self,
+        agent_id: &str,
+        cursor_id: Option<&str>,
+        task_id: Option<String>,
+        progress: Option<u8>,
+        activity_label: Option<String>,
+    ) -> Result<VirtualCursor, CoreError> {
+        let cid = match cursor_id {
+            Some(c) => {
+                let _ = self.get_cursor_checked(c, agent_id)?;
+                c.to_string()
+            }
+            None => self
+                .cursors
+                .values()
+                .find(|c| c.agent_id == agent_id)
+                .map(|c| c.cursor_id.clone())
+                .ok_or_else(|| CoreError::CursorNotFound {
+                    cursor_id: format!("no cursor for agent '{agent_id}'"),
+                })?,
+        };
+
+        let clamped = progress.map(|p| p.min(100));
+        let updated = {
+            let cur = self.cursors.get_mut(&cid).unwrap();
+            if task_id.is_some() {
+                cur.task_id = task_id;
+            }
+            if clamped.is_some() {
+                cur.task_progress = clamped;
+            }
+            if let Some(lbl) = activity_label {
+                cur.activity_label = lbl;
+            }
+            cur.clone()
+        };
+
+        self.push_event(EngineEvent::TaskProgressUpdated {
+            agent_id: agent_id.to_string(),
+            cursor_id: cid,
+            task_id: updated.task_id.clone(),
+            progress: updated.task_progress,
+            activity_label: updated.activity_label.clone(),
+        });
+        Ok(updated)
     }
 
     pub fn owner_of(&self, window_id: WindowId) -> Option<&str> {
@@ -1289,6 +1667,7 @@ impl EngineState {
             action: action.name().to_string(),
             detail,
             backend,
+            kernel_mode: self.kernel_mode,
             verification,
             latency_ms,
             error,
@@ -1349,6 +1728,7 @@ impl EngineState {
         paused.sort();
         EngineSnapshot {
             mode: self.mode,
+            kernel_mode: self.kernel_mode,
             emergency_stopped: self.emergency_stopped,
             emergency_stop_reason: self.emergency_stop_reason.clone(),
             cursors: self.cursors(),

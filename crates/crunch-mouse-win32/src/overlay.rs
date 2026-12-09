@@ -24,11 +24,106 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::dpi::init_dpi_awareness;
 use crate::window_discovery::{hwnd_to_u64, is_point_occluded_for_window, u64_to_hwnd};
 
-const SURFACE_W: i32 = 300;
-const SURFACE_H: i32 = 110;
+const SURFACE_W: i32 = 340;
+const SURFACE_H: i32 = 124;
 const HOTSPOT_X: i32 = 32;
 const HOTSPOT_Y: i32 = 32;
 const RIPPLE_DURATION_MS: u64 = 350;
+const BADGE_SIZE: usize = 24;
+
+/// Cached circular-clipped 24x24 RGBA portrait icon loaded from PNG (FR-003 / Phase 3).
+struct CachedBadge {
+    size: usize,
+    /// Straight RGBA8 pixels (`size * size * 4`, circular mask baked into alpha).
+    rgba: Vec<u8>,
+}
+
+struct IconCache {
+    entries: HashMap<String, Option<CachedBadge>>,
+}
+
+impl IconCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get_or_load(&mut self, path: &str) -> Option<&CachedBadge> {
+        if !self.entries.contains_key(path) {
+            let loaded = load_circular_png_badge(path, BADGE_SIZE);
+            // Bound cache memory cleanly.
+            if self.entries.len() >= 64 {
+                self.entries.clear();
+            }
+            self.entries.insert(path.to_string(), loaded);
+        }
+        self.entries.get(path).and_then(Option::as_ref)
+    }
+}
+
+fn load_circular_png_badge(path: &str, target: usize) -> Option<CachedBadge> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let raw = &buf[..info.buffer_size()];
+    let src_w = info.width as usize;
+    let src_h = info.height as usize;
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+
+    let bpp = match info.color_type {
+        png::ColorType::Rgba => 4,
+        png::ColorType::Rgb => 3,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Grayscale => 1,
+        _ => return None,
+    };
+
+    let mut out = vec![0u8; target * target * 4];
+    let center = (target as f64 - 1.0) * 0.5;
+    let radius = (target as f64) * 0.5;
+
+    for dy in 0..target {
+        let sy = (dy * src_h) / target;
+        for dx in 0..target {
+            let dist = ((dx as f64 - center).powi(2) + (dy as f64 - center).powi(2)).sqrt();
+            if dist > radius {
+                continue;
+            }
+            let sx = (dx * src_w) / target;
+            let si = (sy * src_w + sx) * bpp;
+            if si + bpp > raw.len() {
+                continue;
+            }
+            let (r, g, b, mut a) = match bpp {
+                4 => (raw[si], raw[si + 1], raw[si + 2], raw[si + 3]),
+                3 => (raw[si], raw[si + 1], raw[si + 2], 255),
+                2 => (raw[si], raw[si], raw[si], raw[si + 1]),
+                _ => (raw[si], raw[si], raw[si], 255),
+            };
+            // Soft anti-aliased edge on the circular portrait mask.
+            if dist > radius - 1.0 {
+                let edge = (radius - dist).clamp(0.0, 1.0);
+                a = ((f64::from(a)) * edge).round() as u8;
+            }
+            let di = (dy * target + dx) * 4;
+            out[di] = r;
+            out[di + 1] = g;
+            out[di + 2] = b;
+            out[di + 3] = a;
+        }
+    }
+
+    Some(CachedBadge {
+        size: target,
+        rgba: out,
+    })
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OverlayStats {
@@ -175,6 +270,7 @@ fn run_overlay_loop(
     }
 
     let mut windows_map: HashMap<String, CursorWindow> = HashMap::new();
+    let mut icon_cache = IconCache::new();
     let mut latest_cursors: Vec<VirtualCursor> = Vec::new();
     let mut dirty = false;
 
@@ -309,7 +405,7 @@ fn run_overlay_loop(
             }
 
             visible_count += 1;
-            render_cursor_window(cw.hwnd, cursor, now_ms);
+            render_cursor_window(cw.hwnd, cursor, now_ms, &mut icon_cache);
             let flags = if cw.shown {
                 SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE
             } else {
@@ -381,7 +477,12 @@ unsafe extern "system" fn overlay_wnd_proc(
     }
 }
 
-fn render_cursor_window(hwnd: HWND, cursor: &VirtualCursor, now_ms: u64) {
+fn render_cursor_window(
+    hwnd: HWND,
+    cursor: &VirtualCursor,
+    now_ms: u64,
+    icon_cache: &mut IconCache,
+) {
     let mut canvas = PixelCanvas::new(SURFACE_W as usize, SURFACE_H as usize);
 
     // 1. Click ripple animation if clicked recently.
@@ -402,8 +503,10 @@ fn render_cursor_window(hwnd: HWND, cursor: &VirtualCursor, now_ms: u64) {
 
     // 2. Drag path indicator if dragging.
     if let Some(ref drag) = cursor.dragging {
-        let dx = (drag.origin.x - cursor.position.x).clamp(-HOTSPOT_X + 4, SURFACE_W - HOTSPOT_X - 4);
-        let dy = (drag.origin.y - cursor.position.y).clamp(-HOTSPOT_Y + 4, SURFACE_H - HOTSPOT_Y - 4);
+        let dx = (drag.origin.x - cursor.position.x)
+            .clamp(-HOTSPOT_X + 4, SURFACE_W - HOTSPOT_X - 4);
+        let dy = (drag.origin.y - cursor.position.y)
+            .clamp(-HOTSPOT_Y + 4, SURFACE_H - HOTSPOT_Y - 4);
         canvas.draw_line(
             HOTSPOT_X + dx,
             HOTSPOT_Y + dy,
@@ -413,10 +516,10 @@ fn render_cursor_window(hwnd: HWND, cursor: &VirtualCursor, now_ms: u64) {
         );
     }
 
-    // 3. Pointer arrow polygon with white border + colored fill.
+    // 3. Pointer arrow polygon with dark border + colored fill.
     canvas.draw_pointer(HOTSPOT_X, HOTSPOT_Y, cursor.color);
 
-    // 4. Status + agent name pill beside the cursor.
+    // 4. Character badge + status + name/activity pill + optional task progress bar (Phase 3).
     let status_color = match cursor.status {
         CursorStatus::Idle => CursorColor::rgba(140, 220, 140, 240),
         CursorStatus::Working => CursorColor::rgba(80, 190, 255, 240),
@@ -424,24 +527,41 @@ fn render_cursor_window(hwnd: HWND, cursor: &VirtualCursor, now_ms: u64) {
         CursorStatus::PausedByHuman => CursorColor::rgba(255, 145, 50, 245),
         CursorStatus::Stopped => CursorColor::rgba(255, 80, 80, 240),
     };
-    let label = if cursor.activity_label.is_empty() {
-        cursor.agent_id.clone()
-    } else {
-        format!("{}: {}", cursor.agent_id, cursor.activity_label)
-    };
-    let truncated: String = label.chars().take(28).collect();
-    let pill_x = HOTSPOT_X + 18;
-    let pill_y = HOTSPOT_Y + 14;
-    let text_w = (truncated.len() as i32) * 6;
-    let pill_w = (text_w + 22).clamp(48, SURFACE_W - pill_x - 4);
-    let pill_h = 18;
 
+    let display_name = cursor
+        .character_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&cursor.agent_id);
+    let label = if let Some(pct) = cursor.task_progress {
+        if cursor.activity_label.is_empty() {
+            format!("{display_name} {pct}%")
+        } else {
+            format!("{display_name}: {} ({pct}%)", cursor.activity_label)
+        }
+    } else if cursor.activity_label.is_empty() {
+        display_name.to_string()
+    } else {
+        format!("{display_name}: {}", cursor.activity_label)
+    };
+    let truncated: String = label.chars().take(32).collect();
+
+    let badge_x = HOTSPOT_X + 16;
+    let badge_y = HOTSPOT_Y + 10;
+    let pill_x = badge_x + BADGE_SIZE as i32 + 4;
+    let pill_y = badge_y + 2;
+    let text_w = (truncated.len() as i32) * 6;
+    let pill_w = (text_w + 22).clamp(56, SURFACE_W - pill_x - 4);
+    let has_progress = cursor.task_progress.is_some();
+    let pill_h = if has_progress { 24 } else { 19 };
+
+    // Draw pill background & border.
     canvas.fill_rect(
         pill_x,
         pill_y,
         pill_w,
         pill_h,
-        CursorColor::rgba(20, 24, 34, 215),
+        CursorColor::rgba(20, 24, 34, 220),
     );
     canvas.stroke_rect(pill_x, pill_y, pill_w, pill_h, cursor.color);
     canvas.fill_circle(pill_x + 8, pill_y + 9, 4, status_color);
@@ -451,6 +571,60 @@ fn render_cursor_window(hwnd: HWND, cursor: &VirtualCursor, now_ms: u64) {
         &truncated,
         CursorColor::rgba(245, 248, 255, 255),
     );
+
+    // Optional progress bar inside the bottom of the pill.
+    if let Some(pct) = cursor.task_progress {
+        let bar_x = pill_x + 4;
+        let bar_y = pill_y + pill_h - 6;
+        let bar_w = (pill_w - 8).max(8);
+        let fill_w = ((bar_w * i32::from(pct.min(100))) / 100).max(0);
+        canvas.fill_rect(bar_x, bar_y, bar_w, 3, CursorColor::rgba(50, 58, 76, 220));
+        if fill_w > 0 {
+            canvas.fill_rect(bar_x, bar_y, fill_w, 3, cursor.color);
+        }
+    }
+
+    // Draw 24x24 circular character PNG badge, or graceful colored monogram fallback.
+    let badge_cx = badge_x + (BADGE_SIZE as i32) / 2;
+    let badge_cy = badge_y + (BADGE_SIZE as i32) / 2;
+    let badge_loaded = cursor
+        .icon_path
+        .as_deref()
+        .and_then(|p| icon_cache.get_or_load(p));
+    if let Some(badge) = badge_loaded {
+        canvas.fill_circle(
+            badge_cx,
+            badge_cy,
+            (BADGE_SIZE as i32) / 2 + 1,
+            cursor.color,
+        );
+        canvas.blit_badge(badge_x, badge_y, badge);
+    } else {
+        canvas.fill_circle(
+            badge_cx,
+            badge_cy,
+            (BADGE_SIZE as i32) / 2,
+            CursorColor::rgba(28, 34, 48, 235),
+        );
+        canvas.draw_circle_outline(
+            badge_cx,
+            badge_cy,
+            (BADGE_SIZE as f64) * 0.5,
+            cursor.color,
+        );
+        let initial = display_name
+            .chars()
+            .next()
+            .unwrap_or('A')
+            .to_ascii_uppercase()
+            .to_string();
+        canvas.draw_ascii_text(
+            badge_cx - 2,
+            badge_cy - 3,
+            &initial,
+            CursorColor::rgba(255, 255, 255, 255),
+        );
+    }
 
     present_layered_dib(
         hwnd,
@@ -669,6 +843,23 @@ impl PixelCanvas {
             x += 6;
         }
     }
+
+    fn blit_badge(&mut self, ox: i32, oy: i32, badge: &CachedBadge) {
+        for y in 0..badge.size {
+            for x in 0..badge.size {
+                let i = (y * badge.size + x) * 4;
+                let a = badge.rgba[i + 3];
+                if a == 0 {
+                    continue;
+                }
+                self.blend_pixel(
+                    ox + x as i32,
+                    oy + y as i32,
+                    CursorColor::rgba(badge.rgba[i], badge.rgba[i + 1], badge.rgba[i + 2], a),
+                );
+            }
+        }
+    }
 }
 
 fn glyph_5x7(ch: char) -> [u8; 7] {
@@ -714,6 +905,9 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
         '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
         '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '%' => [0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13],
         ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
         _ => [0x0E, 0x11, 0x02, 0x04, 0x04, 0x00, 0x04],
     }

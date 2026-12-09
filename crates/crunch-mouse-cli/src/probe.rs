@@ -5,8 +5,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crunch_mouse_core::{
-    CaptureStatus, CaptureTarget, CoordinateSpace, CoreError, ElementAction, InputAction,
-    MonitorInfo, MouseButton, OperationMode, PointF64, VerificationStatus,
+    CaptureStatus, CaptureTarget, CharacterProfile, CoordinateSpace, CoreError, CursorColor,
+    ElementAction, InputAction, KernelRequest, KernelResource, LockMode, MonitorInfo, MouseButton,
+    OperationMode, PointF64, VerificationStatus,
 };
 use crunch_mouse_win32::{
     get_foreground_hwnd, get_physical_cursor_pos, list_monitors, measure_process_cpu_percent,
@@ -24,8 +25,25 @@ pub struct ProbeReport {
     pub ui_automation: UiaProbeResult,
     pub capture: CaptureProbeResult,
     pub phase2: Phase2ProbeResult,
+    pub phase3: Phase3ProbeResult,
     pub non_interference: NonInterferenceSummary,
     pub live_app_readonly_probes: Vec<LiveAppProbe>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Phase3ProbeResult {
+    pub kernel_mode: String,
+    pub kernel_binary_path: Option<String>,
+    pub kernel_bench_checks: usize,
+    pub kernel_p50_ms: f64,
+    pub kernel_p95_ms: f64,
+    pub kernel_avg_ms: f64,
+    pub character_badge_rendered: bool,
+    pub character_badge_avg_frame_ms: f64,
+    pub character_badge_focus_steals: u64,
+    pub handoff_verified: bool,
+    pub handoff_old_agent_rejected: bool,
+    pub handoff_new_agent_succeeded: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -191,13 +209,17 @@ impl InterferenceMonitor {
     }
 }
 
-pub fn run_phase0_probe(save_dir: Option<PathBuf>) -> Result<ProbeReport, String> {
+pub fn run_phase0_probe(
+    save_dir: Option<PathBuf>,
+    kernel_path: Option<PathBuf>,
+) -> Result<ProbeReport, String> {
     let monitors = list_monitors();
     let runtime = Arc::new(Win32Runtime::new(RuntimeConfig {
         mode: OperationMode::StrictIsolated,
         enable_overlay: true,
         enable_hotkey: true,
         enable_human_monitor: false,
+        kernel_path,
         ..Default::default()
     }));
     let hotkey_registered = runtime.is_hotkey_registered();
@@ -797,6 +819,164 @@ pub fn run_phase0_probe(save_dir: Option<PathBuf>) -> Result<ProbeReport, String
     };
 
     // ------------------------------------------------------------------
+    // 4c. Phase 3 Benchmarks: Lean 4 Kernel Latency + Character Badge + Atomic Handoff
+    // ------------------------------------------------------------------
+    let k_status = runtime.kernel_status();
+    let kernel_mode_str = format!("{:?}", k_status.kernel_mode);
+    let mut k_lats = Vec::with_capacity(100);
+    let _ = runtime.kernel_gate().check_step(&KernelRequest::RegisterAgent {
+        agent_id: "k-bench".into(),
+        allow_all_windows: true,
+        allowed_windows: vec![],
+    });
+    for i in 0..100usize {
+        let t_k = Instant::now();
+        let req = if i % 2 == 0 {
+            KernelRequest::AcquireResource {
+                agent_id: "k-bench".into(),
+                resource: KernelResource::DisplayConfiguration,
+                lock_mode: LockMode::SharedRead,
+            }
+        } else {
+            KernelRequest::AcquireResource {
+                agent_id: "k-bench".into(),
+                resource: KernelResource::PhysicalInput,
+                lock_mode: LockMode::ExclusiveWrite,
+            }
+        };
+        let _ = runtime.kernel_gate().check_step(&req);
+        k_lats.push(t_k.elapsed().as_secs_f64() * 1000.0);
+    }
+    let _ = runtime.kernel_gate().check_step(&KernelRequest::ReleaseAgent {
+        agent_id: "k-bench".into(),
+    });
+    k_lats.sort_by(|a, b| a.total_cmp(b));
+    let k_p50 = percentile(&k_lats, 0.50);
+    let k_p95 = percentile(&k_lats, 0.95);
+    let k_avg = k_lats.iter().sum::<f64>() / k_lats.len().max(1) as f64;
+
+    // Character PNG badge + GM assign_window + update_task_progress + atomic handoff_window.
+    let badge_png_path = std::env::var("CRUNCH_SCRATCH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join("crunch_mouse_probe_badge.png");
+    let _ = write_probe_badge_png(&badge_png_path);
+
+    let p3_app = TestWin32App::spawn("crunch-mouse P3 Handoff Target", 140, 140, 420, 320)?;
+    let p3_wid = p3_app
+        .window_id()
+        .ok_or_else(|| "missing P3 test window id".to_string())?;
+    let mon_p3 = InterferenceMonitor::start();
+    let (alice_cur, _) = runtime
+        .assign_window(
+            "p3-alice",
+            p3_wid,
+            Some("task-alpha".into()),
+            None,
+            Some(CharacterProfile {
+                character_id: Some("char-alice".into()),
+                character_name: Some("Alice".into()),
+                icon_path: Some(badge_png_path.display().to_string()),
+            }),
+            CursorColor::from_hex("#FF6E40"),
+            true,
+        )
+        .map_err(|e| e.to_string())?;
+    let _ = runtime.update_task_progress(
+        "p3-alice",
+        Some(&alice_cur.cursor_id),
+        Some("task-alpha".into()),
+        Some(55),
+        Some("Drafting".into()),
+    );
+    let frames_before_badge = runtime.overlay_stats().map(|s| s.frames_rendered).unwrap_or(0);
+    for step in 0..15 {
+        let _ = runtime.execute_action_with_label(
+            "p3-alice",
+            &alice_cur.cursor_id,
+            p3_wid,
+            InputAction::Move {
+                x: 60 + step * 12,
+                y: 210,
+            },
+            None,
+            false,
+            Some("Drafting"),
+        );
+        thread::sleep(Duration::from_millis(8));
+    }
+    thread::sleep(Duration::from_millis(40));
+    let stats_badge = runtime.overlay_stats().unwrap_or_default();
+    let character_badge_rendered = stats_badge.frames_rendered > frames_before_badge;
+
+    // Atomic handoff from p3-alice to p3-bob!
+    let handoff = runtime
+        .handoff_window(
+            "p3-alice",
+            "p3-bob",
+            p3_wid,
+            Some("task-beta".into()),
+            Some(CharacterProfile {
+                character_id: Some("char-bob".into()),
+                character_name: Some("Bob".into()),
+                icon_path: Some(badge_png_path.display().to_string()),
+            }),
+            CursorColor::from_hex("#00B4FF"),
+            Some("Reviewing".into()),
+        )
+        .map_err(|e| e.to_string())?;
+
+    let handoff_old_agent_rejected = runtime
+        .execute_action(
+            "p3-alice",
+            &alice_cur.cursor_id,
+            p3_wid,
+            InputAction::Click {
+                x: 100,
+                y: 210,
+                button: MouseButton::Left,
+            },
+            None,
+            false,
+        )
+        .is_err();
+    let handoff_new_agent_succeeded = runtime
+        .execute_action(
+            "p3-bob",
+            &handoff.to_cursor_id,
+            p3_wid,
+            InputAction::Click {
+                x: 100,
+                y: 210,
+                button: MouseButton::Left,
+            },
+            None,
+            false,
+        )
+        .is_ok();
+    let (p3_drifts, p3_focus) = mon_p3.finish();
+
+    let _ = runtime.cleanup_agent("p3-alice", "probe_done");
+    let _ = runtime.cleanup_agent("p3-bob", "probe_done");
+    drop(p3_app);
+    let _ = std::fs::remove_file(&badge_png_path);
+
+    let phase3_res = Phase3ProbeResult {
+        kernel_mode: kernel_mode_str,
+        kernel_binary_path: k_status.binary_path,
+        kernel_bench_checks: k_lats.len(),
+        kernel_p50_ms: round3(k_p50),
+        kernel_p95_ms: round3(k_p95),
+        kernel_avg_ms: round3(k_avg),
+        character_badge_rendered,
+        character_badge_avg_frame_ms: round3(stats_badge.avg_frame_ms),
+        character_badge_focus_steals: p3_focus,
+        handoff_verified: handoff_old_agent_rejected && handoff_new_agent_succeeded,
+        handoff_old_agent_rejected,
+        handoff_new_agent_succeeded,
+    };
+
+    // ------------------------------------------------------------------
     // 5. Read-Only Live App Compatibility Probe (ZERO writes/focus changes!)
     // ------------------------------------------------------------------
     let mut live_probes = Vec::new();
@@ -842,8 +1022,8 @@ pub fn run_phase0_probe(save_dir: Option<PathBuf>) -> Result<ProbeReport, String
         let _ = runtime.destroy_cursor(cid);
     }
 
-    let total_drifts = ov_drifts + pm_drifts + uia_drifts + cap_drifts + par_drifts;
-    let total_focus = ov_focus + pm_focus + uia_focus + cap_focus + par_focus;
+    let total_drifts = ov_drifts + pm_drifts + uia_drifts + cap_drifts + par_drifts + p3_drifts;
+    let total_focus = ov_focus + pm_focus + uia_focus + cap_focus + par_focus + p3_focus;
 
     Ok(ProbeReport {
         monitors,
@@ -853,6 +1033,7 @@ pub fn run_phase0_probe(save_dir: Option<PathBuf>) -> Result<ProbeReport, String
         ui_automation: ui_automation_res,
         capture: capture_res,
         phase2: phase2_res,
+        phase3: phase3_res,
         non_interference: NonInterferenceSummary {
             total_physical_cursor_drifts: total_drifts,
             total_focus_steals: total_focus,
@@ -918,4 +1099,28 @@ fn round3(v: f64) -> f64 {
 
 fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
+}
+
+fn write_probe_badge_png(path: &std::path::Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let w = 32u32;
+    let h = 32u32;
+    let mut data = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            data[i] = (x * 8) as u8;
+            data[i + 1] = 160;
+            data[i + 2] = (255 - y * 8) as u8;
+            data[i + 3] = 255;
+        }
+    }
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(&data).map_err(|e| e.to_string())
 }

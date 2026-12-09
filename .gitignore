@@ -1,4 +1,5 @@
 /target
+/kernel/.lake
 **/*.rs.bk
 *.pdb
 *.log

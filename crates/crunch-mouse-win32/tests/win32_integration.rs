@@ -3,13 +3,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crunch_mouse_core::{
-    CaptureStatus, CaptureTarget, CoordinateSpace, CoreError, DialogInheritancePolicy,
-    ElementAction, HumanActivitySample, InputAction, LockMode, LockWaitPolicy, MouseButton,
-    OperationMode, PointF64, PointI32, ResourceKind, ResumePolicy, VerificationStatus, WindowId,
+    CaptureStatus, CaptureTarget, CharacterProfile, CoordinateSpace, CoreError, CursorColor,
+    DialogInheritancePolicy, ElementAction, EngineEvent, HumanActivitySample, InputAction,
+    KernelAgentStatus, KernelDecision, KernelGate, KernelMode, KernelRequest, KernelResource,
+    LockMode, LockWaitPolicy, MouseButton, OperationMode, PointF64, PointI32, ResourceKind,
+    ResumePolicy, VerificationStatus, WindowId,
 };
 use crunch_mouse_win32::{
-    get_foreground_hwnd, CaptureOptions, RuntimeConfig, TestOccluderWindow, TestWin32App,
-    Win32Runtime,
+    discover_kernel_binary, get_foreground_hwnd, CaptureOptions, LeanKernelGate, RuntimeConfig,
+    TestOccluderWindow, TestWin32App, Win32Runtime,
 };
 
 #[test]
@@ -569,4 +571,385 @@ fn phase2_human_preemption_dialog_inheritance_target_close_and_wgc_pool() {
         .find(|cur| cur.cursor_id == c.cursor_id)
         .unwrap();
     assert!(!cur_after.buttons.any_pressed(), "held mouse button must be cleared");
+}
+
+#[test]
+fn phase3_lean4_kernel_rejects_all_seven_forbidden_cases() {
+    let bin = discover_kernel_binary(None)
+        .expect("compiled Lean 4 kernel binary kernel/.lake/build/bin/crunch-mouse-kernel.exe must exist");
+    let gate = LeanKernelGate::spawn(bin, OperationMode::StrictIsolated).expect("spawn Lean 4 kernel");
+    assert_eq!(gate.mode(), KernelMode::Lean4);
+
+    // Register agent-a (restricted to win:1) and agent-b (allow all).
+    assert_eq!(
+        gate.check_step(&KernelRequest::RegisterAgent {
+            agent_id: "agent-a".into(),
+            allow_all_windows: false,
+            allowed_windows: vec!["win:1:1:1".into()],
+        })
+        .unwrap(),
+        KernelDecision::Accept
+    );
+    assert_eq!(
+        gate.check_step(&KernelRequest::RegisterAgent {
+            agent_id: "agent-b".into(),
+            allow_all_windows: true,
+            allowed_windows: vec![],
+        })
+        .unwrap(),
+        KernelDecision::Accept
+    );
+
+    // 1. No double exclusive acquire.
+    assert_eq!(
+        gate.check_step(&KernelRequest::AcquireResource {
+            agent_id: "agent-a".into(),
+            resource: KernelResource::Window {
+                window_id: "win:1:1:1".into(),
+            },
+            lock_mode: LockMode::ExclusiveWrite,
+        })
+        .unwrap(),
+        KernelDecision::Accept
+    );
+    assert!(matches!(
+        gate.check_step(&KernelRequest::AcquireResource {
+            agent_id: "agent-b".into(),
+            resource: KernelResource::Window {
+                window_id: "win:1:1:1".into(),
+            },
+            lock_mode: LockMode::ExclusiveWrite,
+        })
+        .unwrap(),
+        KernelDecision::Reject { .. }
+    ));
+
+    // 2. Unauthorized agent rejected (agent-a is not allowed win:2).
+    assert!(matches!(
+        gate.check_step(&KernelRequest::AcquireResource {
+            agent_id: "agent-a".into(),
+            resource: KernelResource::Window {
+                window_id: "win:2:2:2".into(),
+            },
+            lock_mode: LockMode::ExclusiveWrite,
+        })
+        .unwrap(),
+        KernelDecision::Reject { .. }
+    ));
+    assert!(matches!(
+        gate.check_step(&KernelRequest::ExecuteAction {
+            agent_id: "agent-a".into(),
+            window_id: "win:2:2:2".into(),
+            requires_physical_input: false,
+        })
+        .unwrap(),
+        KernelDecision::Reject { .. }
+    ));
+
+    // 3. Acyclic wait graph: agent-b acquires win:2, waits for win:1 -> agent-a requesting win:2 is rejected!
+    assert_eq!(
+        gate.check_step(&KernelRequest::AcquireResource {
+            agent_id: "agent-b".into(),
+            resource: KernelResource::Window {
+                window_id: "win:2:2:2".into(),
+            },
+            lock_mode: LockMode::ExclusiveWrite,
+        })
+        .unwrap(),
+        KernelDecision::Accept
+    );
+    assert_eq!(
+        gate.check_step(&KernelRequest::RegisterWait {
+            agent_id: "agent-b".into(),
+            resource: KernelResource::Window {
+                window_id: "win:1:1:1".into(),
+            },
+        })
+        .unwrap(),
+        KernelDecision::Accept
+    );
+    assert!(matches!(
+        gate.check_step(&KernelRequest::RegisterWait {
+            agent_id: "agent-a".into(),
+            resource: KernelResource::Window {
+                window_id: "win:2:2:2".into(),
+            },
+        })
+        .unwrap(),
+        KernelDecision::Reject { .. }
+    ));
+
+    // 4. Stopped / paused agent rejected.
+    assert_eq!(
+        gate.check_step(&KernelRequest::TransitionAgent {
+            agent_id: "agent-a".into(),
+            to_status: KernelAgentStatus::PausedByHuman,
+        })
+        .unwrap(),
+        KernelDecision::Accept
+    );
+    assert!(matches!(
+        gate.check_step(&KernelRequest::ExecuteAction {
+            agent_id: "agent-a".into(),
+            window_id: "win:1:1:1".into(),
+            requires_physical_input: false,
+        })
+        .unwrap(),
+        KernelDecision::Reject { .. }
+    ));
+    // Resume back to Idle.
+    assert_eq!(
+        gate.check_step(&KernelRequest::TransitionAgent {
+            agent_id: "agent-a".into(),
+            to_status: KernelAgentStatus::Idle,
+        })
+        .unwrap(),
+        KernelDecision::Accept
+    );
+
+    // 5. Released resource rejected.
+    assert_eq!(
+        gate.check_step(&KernelRequest::ReleaseResource {
+            agent_id: "agent-a".into(),
+            resource: KernelResource::Window {
+                window_id: "win:1:1:1".into(),
+            },
+        })
+        .unwrap(),
+        KernelDecision::Accept
+    );
+    assert!(matches!(
+        gate.check_step(&KernelRequest::ExecuteAction {
+            agent_id: "agent-a".into(),
+            window_id: "win:1:1:1".into(),
+            requires_physical_input: false,
+        })
+        .unwrap(),
+        KernelDecision::Reject { .. }
+    ));
+
+    // 6. STRICT_ISOLATED forbids PhysicalInput / ForegroundFocus / Clipboard.
+    for forbidden in [
+        KernelResource::PhysicalInput,
+        KernelResource::ForegroundFocus,
+        KernelResource::Clipboard,
+    ] {
+        assert!(matches!(
+            gate.check_step(&KernelRequest::AcquireResource {
+                agent_id: "agent-b".into(),
+                resource: forbidden,
+                lock_mode: LockMode::ExclusiveWrite,
+            })
+            .unwrap(),
+            KernelDecision::Reject { .. }
+        ));
+    }
+
+    // 7. Invalid agent transition rejected (Stopped -> Working is forbidden) + valid atomic HandoffWindow.
+    assert_eq!(
+        gate.check_step(&KernelRequest::TransitionAgent {
+            agent_id: "agent-a".into(),
+            to_status: KernelAgentStatus::Stopped,
+        })
+        .unwrap(),
+        KernelDecision::Accept
+    );
+    assert!(matches!(
+        gate.check_step(&KernelRequest::TransitionAgent {
+            agent_id: "agent-a".into(),
+            to_status: KernelAgentStatus::Working,
+        })
+        .unwrap(),
+        KernelDecision::Reject { .. }
+    ));
+
+    // Register active agent-c and test atomic handoff from agent-b -> agent-c on win:2.
+    assert_eq!(
+        gate.check_step(&KernelRequest::RegisterAgent {
+            agent_id: "agent-c".into(),
+            allow_all_windows: true,
+            allowed_windows: vec![],
+        })
+        .unwrap(),
+        KernelDecision::Accept
+    );
+    assert_eq!(
+        gate.check_step(&KernelRequest::HandoffWindow {
+            from_agent_id: "agent-b".into(),
+            to_agent_id: "agent-c".into(),
+            window_id: "win:2:2:2".into(),
+        })
+        .unwrap(),
+        KernelDecision::Accept
+    );
+    // agent-b immediately rejected; agent-c immediately accepted!
+    assert!(matches!(
+        gate.check_step(&KernelRequest::ExecuteAction {
+            agent_id: "agent-b".into(),
+            window_id: "win:2:2:2".into(),
+            requires_physical_input: false,
+        })
+        .unwrap(),
+        KernelDecision::Reject { .. }
+    ));
+    assert_eq!(
+        gate.check_step(&KernelRequest::ExecuteAction {
+            agent_id: "agent-c".into(),
+            window_id: "win:2:2:2".into(),
+            requires_physical_input: false,
+        })
+        .unwrap(),
+        KernelDecision::Accept
+    );
+}
+
+#[test]
+fn phase3_character_png_badge_gm_assign_progress_and_atomic_handoff() {
+    let badge_path = std::env::var("CRUNCH_SCRATCH")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join("phase3_test_character_badge.png");
+    write_test_badge_png(&badge_path);
+
+    let runtime = Win32Runtime::new(RuntimeConfig {
+        mode: OperationMode::StrictIsolated,
+        enable_overlay: true,
+        enable_hotkey: false,
+        enable_human_monitor: false,
+        ..Default::default()
+    });
+    assert_eq!(runtime.kernel_mode(), KernelMode::Lean4);
+
+    let app = TestWin32App::spawn("crunch-mouse P3 Handoff", 160, 150, 440, 340)
+        .expect("spawn test app");
+    let wid = app.window_id().unwrap();
+
+    // GM assigns window to Agent A with character PNG icon badge & task_id.
+    let (cur_a, _) = runtime
+        .assign_window(
+            "agent-a",
+            wid,
+            Some("task-101".into()),
+            None,
+            Some(CharacterProfile {
+                character_id: Some("char-sakura".into()),
+                character_name: Some("Sakura".into()),
+                icon_path: Some(badge_path.display().to_string()),
+            }),
+            CursorColor::from_hex("#FF66AA"),
+            true,
+        )
+        .unwrap();
+    assert_eq!(cur_a.character_name.as_deref(), Some("Sakura"));
+    assert_eq!(cur_a.task_id.as_deref(), Some("task-101"));
+
+    // Update task progress & render on overlay without stealing focus.
+    let updated = runtime
+        .update_task_progress(
+            "agent-a",
+            Some(&cur_a.cursor_id),
+            None,
+            Some(70),
+            Some("Typing".into()),
+        )
+        .unwrap();
+    assert_eq!(updated.task_progress, Some(70));
+
+    runtime
+        .execute_action(
+            "agent-a",
+            &cur_a.cursor_id,
+            wid,
+            InputAction::MouseDown {
+                x: 110,
+                y: 210,
+                button: MouseButton::Left,
+            },
+            None,
+            false,
+        )
+        .unwrap();
+    thread::sleep(Duration::from_millis(50));
+    assert_ne!(get_foreground_hwnd(), app.hwnd());
+
+    // Atomic handoff from Agent A -> Agent B (must release A's held button cleanly!).
+    let handoff = runtime
+        .handoff_window(
+            "agent-a",
+            "agent-b",
+            wid,
+            Some("task-102".into()),
+            Some(CharacterProfile {
+                character_id: Some("char-kujira".into()),
+                character_name: Some("Kujira".into()),
+                icon_path: Some(badge_path.display().to_string()),
+            }),
+            CursorColor::from_hex("#40C4FF"),
+            Some("Finish edit".into()),
+        )
+        .unwrap();
+    assert_eq!(handoff.kernel_mode, KernelMode::Lean4);
+    assert_eq!(handoff.released_held_inputs, 1);
+
+    // Agent A immediately loses access.
+    assert!(runtime
+        .execute_action(
+            "agent-a",
+            &cur_a.cursor_id,
+            wid,
+            InputAction::Click {
+                x: 100,
+                y: 210,
+                button: MouseButton::Left,
+            },
+            None,
+            false,
+        )
+        .is_err());
+
+    // Agent B can immediately operate the window!
+    runtime
+        .execute_action(
+            "agent-b",
+            &handoff.to_cursor_id,
+            wid,
+            InputAction::TypeText {
+                text: "HandoffOK".into(),
+                sensitive: false,
+            },
+            None,
+            false,
+        )
+        .unwrap();
+    thread::sleep(Duration::from_millis(50));
+    assert!(app.edit_text().contains("HandoffOK"));
+
+    // Verify WindowHandoff event and Lean4 kernel_mode in audit log.
+    let evs = runtime.get_events(None, 100);
+    assert!(evs
+        .iter()
+        .any(|e| matches!(e.event, EngineEvent::WindowHandoff { .. })));
+    let audits = runtime.get_audit_log(None, 50);
+    assert!(audits.iter().all(|a| a.kernel_mode == KernelMode::Lean4));
+
+    let _ = std::fs::remove_file(&badge_path);
+}
+
+fn write_test_badge_png(path: &std::path::Path) {
+    if let Some(p) = path.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    let mut data = vec![0u8; 32 * 32 * 4];
+    for chunk in data.as_chunks_mut::<4>().0 {
+        chunk[0] = 90;
+        chunk[1] = 200;
+        chunk[2] = 255;
+        chunk[3] = 255;
+    }
+    let file = std::fs::File::create(path).unwrap();
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), 32, 32);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().unwrap();
+    writer.write_image_data(&data).unwrap();
 }

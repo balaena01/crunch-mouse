@@ -134,6 +134,14 @@ impl Default for CursorColor {
     }
 }
 
+/// Optional Crunch Code character branding & task metadata attached to a virtual cursor (Phase 3).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CharacterProfile {
+    pub character_id: Option<String>,
+    pub character_name: Option<String>,
+    pub icon_path: Option<String>,
+}
+
 /// Complete state for a single independent virtual cursor (FR-001 / FR-002 / FR-003).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VirtualCursor {
@@ -149,6 +157,10 @@ pub struct VirtualCursor {
     pub color: CursorColor,
     pub permissions: AgentPermissions,
     pub task_id: Option<String>,
+    pub task_progress: Option<u8>,
+    pub character_id: Option<String>,
+    pub character_name: Option<String>,
+    pub icon_path: Option<String>,
     pub status: CursorStatus,
     pub activity_label: String,
     pub last_click_ms: Option<u64>,
@@ -175,11 +187,27 @@ impl VirtualCursor {
             color,
             permissions: AgentPermissions::default(),
             task_id: None,
+            task_progress: None,
+            character_id: None,
+            character_name: None,
+            icon_path: None,
             status: CursorStatus::Idle,
             activity_label: String::new(),
             last_click_ms: None,
             last_click_pos: None,
             held_keys: Vec::new(),
+        }
+    }
+
+    pub fn apply_character_profile(&mut self, profile: &CharacterProfile) {
+        if profile.character_id.is_some() {
+            self.character_id = profile.character_id.clone();
+        }
+        if profile.character_name.is_some() {
+            self.character_name = profile.character_name.clone();
+        }
+        if profile.icon_path.is_some() {
+            self.icon_path = profile.icon_path.clone();
         }
     }
 }

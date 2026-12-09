@@ -96,4 +96,7 @@ pub enum CoreError {
 
     #[error("window not found or closed: {window_id}")]
     WindowNotFound { window_id: WindowId },
+
+    #[error("formal kernel rejected '{operation}': {reason}")]
+    KernelRejected { operation: String, reason: String },
 }

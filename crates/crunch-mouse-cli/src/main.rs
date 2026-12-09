@@ -38,6 +38,9 @@ enum Commands {
         /// Optional JSONL audit log file path (FR-029)
         #[arg(long)]
         audit_log: Option<PathBuf>,
+        /// Optional path to Lean 4 formal kernel binary (or CRUNCH_MOUSE_KERNEL env)
+        #[arg(long)]
+        kernel: Option<PathBuf>,
         /// Optional loopback-only (127.0.0.1) HTTP JSON-RPC port (disabled by default)
         #[arg(long)]
         http_port: Option<u16>,
@@ -45,7 +48,7 @@ enum Commands {
         #[arg(long)]
         auth_token: Option<String>,
     },
-    /// Run Phase 0 empirical technical verification and non-interference probe
+    /// Run Phase 0 + Phase 2 + Phase 3 empirical technical verification and non-interference probe
     Probe {
         /// Emit machine-readable JSON report
         #[arg(long)]
@@ -53,6 +56,9 @@ enum Commands {
         /// Optional directory to save diagnostic PNG captures (e.g. $CRUNCH_SCRATCH)
         #[arg(long)]
         save_artifacts_dir: Option<PathBuf>,
+        /// Optional path to Lean 4 formal kernel binary (or CRUNCH_MOUSE_KERNEL env)
+        #[arg(long)]
+        kernel: Option<PathBuf>,
     },
     /// Run a live visual multi-agent demo with up to 4 concurrent virtual cursors and MCP check
     Demo {
@@ -93,6 +99,7 @@ fn main() {
             no_hotkey,
             no_human_monitor,
             audit_log,
+            kernel,
             http_port,
             auth_token,
         } => {
@@ -102,6 +109,7 @@ fn main() {
                 enable_hotkey: !no_hotkey,
                 enable_human_monitor: !no_human_monitor,
                 audit_log_path: audit_log,
+                kernel_path: kernel,
                 ..Default::default()
             }));
 
@@ -136,7 +144,8 @@ fn main() {
         Commands::Probe {
             json,
             save_artifacts_dir,
-        } => match probe::run_phase0_probe(save_artifacts_dir) {
+            kernel,
+        } => match probe::run_phase0_probe(save_artifacts_dir, kernel) {
             Ok(report) => {
                 if json {
                     println!(
@@ -326,6 +335,26 @@ fn print_human_probe_report(r: &probe::ProbeReport) {
         "  outcome_verification: real_change_verified={} noop_unverified={}",
         r.phase2.verification_real_change_verified,
         r.phase2.verification_noop_unverified
+    );
+    println!(
+        "\n[4c] Phase 3: Lean 4 Kernel, Character Cursors & Atomic Handoff"
+    );
+    println!(
+        "  kernel_mode={} ({} checks): p50={:.3}ms p95={:.3}ms avg={:.3}ms",
+        r.phase3.kernel_mode,
+        r.phase3.kernel_bench_checks,
+        r.phase3.kernel_p50_ms,
+        r.phase3.kernel_p95_ms,
+        r.phase3.kernel_avg_ms
+    );
+    println!(
+        "  handoff_verified={} old_agent_rejected={} new_agent_ok={} | char_badge_ok={} ({:.3}ms/frame, focus_steals={})",
+        r.phase3.handoff_verified,
+        r.phase3.handoff_old_agent_rejected,
+        r.phase3.handoff_new_agent_succeeded,
+        r.phase3.character_badge_rendered,
+        r.phase3.character_badge_avg_frame_ms,
+        r.phase3.character_badge_focus_steals
     );
     println!(
         "\n[5] Non-Interference Summary: drifts={} focus_steals={} out_of_target={}",

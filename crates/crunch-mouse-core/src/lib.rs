@@ -5,6 +5,7 @@ pub mod dialog;
 pub mod engine;
 pub mod error;
 pub mod human;
+pub mod kernel;
 pub mod mode;
 pub mod permissions;
 pub mod resources;
@@ -20,16 +21,23 @@ pub use coords::{
     SnapshotMeta, SnapshotValidator, StaleSnapshotReason,
 };
 pub use cursor::{
-    CursorColor, CursorStatus, DragState, MouseButton, MouseButtonState, ScrollState, VirtualCursor,
+    CharacterProfile, CursorColor, CursorStatus, DragState, MouseButton, MouseButtonState,
+    ScrollState, VirtualCursor,
 };
 pub use dialog::{validate_dialog_inheritance, DialogInfo, DialogInheritancePolicy, DialogKind};
 pub use engine::{
-    AuditEntry, EngineEvent, EngineSnapshot, EngineState, EventRecord, HeldInputRelease,
+    AuditEntry, EngineEvent, EngineSnapshot, EngineState, EventRecord, HandoffOutcome,
+    HeldInputRelease,
 };
 pub use error::CoreError;
 pub use human::{
     AcquiredWindowTarget, HumanActivitySample, HumanPauseRecord, HumanPreemptionTracker,
     PreemptionTransition, ResumePolicy,
+};
+pub use kernel::{
+    compute_avg_p95, default_formal_guarantee_boundary, default_os_runtime_boundary,
+    default_proven_theorems, KernelAgentStatus, KernelDecision, KernelGate, KernelMode,
+    KernelRequest, KernelResource, KernelStatus, RustMirrorGate,
 };
 pub use mode::OperationMode;
 pub use permissions::{AgentPermissions, AllowedOp, SensitiveActionCategory, UntrustedData};
