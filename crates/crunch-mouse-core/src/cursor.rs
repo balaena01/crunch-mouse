@@ -11,6 +11,7 @@ pub enum CursorStatus {
     Idle,
     Working,
     Paused,
+    PausedByHuman,
     Stopped,
 }
 

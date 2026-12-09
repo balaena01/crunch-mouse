@@ -1,10 +1,13 @@
 pub mod backend;
 pub mod coords;
 pub mod cursor;
+pub mod dialog;
 pub mod engine;
 pub mod error;
+pub mod human;
 pub mod mode;
 pub mod permissions;
+pub mod resources;
 pub mod ui;
 pub mod window;
 
@@ -19,9 +22,19 @@ pub use coords::{
 pub use cursor::{
     CursorColor, CursorStatus, DragState, MouseButton, MouseButtonState, ScrollState, VirtualCursor,
 };
-pub use engine::{AuditEntry, EngineEvent, EngineSnapshot, EngineState, HeldInputRelease, ResourceKind};
+pub use dialog::{validate_dialog_inheritance, DialogInfo, DialogInheritancePolicy, DialogKind};
+pub use engine::{
+    AuditEntry, EngineEvent, EngineSnapshot, EngineState, EventRecord, HeldInputRelease,
+};
 pub use error::CoreError;
+pub use human::{
+    AcquiredWindowTarget, HumanActivitySample, HumanPauseRecord, HumanPreemptionTracker,
+    PreemptionTransition, ResumePolicy,
+};
 pub use mode::OperationMode;
 pub use permissions::{AgentPermissions, AllowedOp, SensitiveActionCategory, UntrustedData};
-pub use ui::{CaptureResult, CaptureStatus, CaptureTarget, UiElementNode, UiSnapshotDigest, UiTreeSnapshot};
+pub use resources::{LockGrant, LockMode, LockWaitPolicy, ResourceKind, ResourceManager};
+pub use ui::{
+    CaptureResult, CaptureStatus, CaptureTarget, UiElementNode, UiSnapshotDigest, UiTreeSnapshot,
+};
 pub use window::{WindowId, WindowInfo};

@@ -421,6 +421,7 @@ fn render_cursor_window(hwnd: HWND, cursor: &VirtualCursor, now_ms: u64) {
         CursorStatus::Idle => CursorColor::rgba(140, 220, 140, 240),
         CursorStatus::Working => CursorColor::rgba(80, 190, 255, 240),
         CursorStatus::Paused => CursorColor::rgba(255, 205, 70, 240),
+        CursorStatus::PausedByHuman => CursorColor::rgba(255, 145, 50, 245),
         CursorStatus::Stopped => CursorColor::rgba(255, 80, 80, 240),
     };
     let label = if cursor.activity_label.is_empty() {

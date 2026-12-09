@@ -22,6 +22,13 @@ pub enum CoreError {
     #[error("agent '{agent_id}' is currently {state}")]
     AgentNotActive { agent_id: String, state: String },
 
+    #[error("agent '{agent_id}' was paused due to human intervention on window {window_id} (policy: {policy})")]
+    PausedByHuman {
+        agent_id: String,
+        window_id: WindowId,
+        policy: String,
+    },
+
     #[error("window {window_id} is not acquired by agent '{agent_id}'")]
     WindowNotAcquired {
         window_id: WindowId,
@@ -30,6 +37,27 @@ pub enum CoreError {
 
     #[error("window {window_id} is already owned by agent '{owner}'")]
     WindowAlreadyOwned { window_id: WindowId, owner: String },
+
+    #[error("resource '{resource}' is locked by {holders} (cannot grant {requested_mode})")]
+    ResourceLocked {
+        resource: String,
+        holders: String,
+        requested_mode: String,
+    },
+
+    #[error("circular resource dependency detected for agent '{agent_id}' requesting '{resource}': {cycle}")]
+    CircularResourceDependency {
+        agent_id: String,
+        resource: String,
+        cycle: String,
+    },
+
+    #[error("dialog inheritance denied for dialog {dialog_window} (parent {parent_window}): {reason}")]
+    DialogInheritanceDenied {
+        parent_window: WindowId,
+        dialog_window: WindowId,
+        reason: String,
+    },
 
     #[error("operation '{operation}' denied for agent '{agent_id}': {reason}")]
     PermissionDenied {

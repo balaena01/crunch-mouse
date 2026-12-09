@@ -42,12 +42,12 @@ use crate::dpi::{init_dpi_awareness, list_monitors};
 use crate::uia::UiAutomationBackend;
 use crate::window_discovery::u64_to_hwnd;
 
-struct WinRtGuard {
+pub(crate) struct WinRtGuard {
     should_uninit: bool,
 }
 
 impl WinRtGuard {
-    fn init() -> Result<Self, String> {
+    pub(crate) fn init() -> Result<Self, String> {
         match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
             Ok(()) => Ok(Self {
                 should_uninit: true,
@@ -76,11 +76,11 @@ pub struct CaptureOptions {
     pub force_print_window: bool,
 }
 
-struct RgbaImage {
-    width: u32,
-    height: u32,
+pub(crate) struct RgbaImage {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
     /// Tightly packed RGBA8 pixels (`width * height * 4`).
-    data: Vec<u8>,
+    pub(crate) data: Vec<u8>,
 }
 
 /// Captures a window, client area, sub-rect, UI element, monitor, or full desktop (FR-009).
@@ -330,7 +330,7 @@ fn capture_monitor(monitor_id: Option<&str>, options: &CaptureOptions) -> Captur
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finalize_capture(
+pub(crate) fn finalize_capture(
     mut img: RgbaImage,
     method: String,
     window_id: WindowId,
@@ -459,7 +459,7 @@ fn capture_hwnd_wgc(hwnd: HWND) -> Result<(RgbaImage, &'static str), String> {
     frame_res.map(|img| (img, driver_name))
 }
 
-fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext, &'static str), String> {
+pub(crate) fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext, &'static str), String> {
     let feature_levels = [D3D_FEATURE_LEVEL_11_0];
     for (driver, name) in [
         (D3D_DRIVER_TYPE_HARDWARE, "hw"),
@@ -489,7 +489,7 @@ fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext, &'static 
     Err("D3D11CreateDevice failed for both HARDWARE and WARP".into())
 }
 
-fn readback_d3d11_texture(
+pub(crate) fn readback_d3d11_texture(
     device: &ID3D11Device,
     ctx: &ID3D11DeviceContext,
     src: &ID3D11Texture2D,
@@ -556,7 +556,7 @@ fn readback_d3d11_texture(
 }
 
 /// Captures `hwnd` via `PrintWindow(PW_RENDERFULLCONTENT)` (also works when occluded!).
-fn capture_hwnd_print_window(hwnd: HWND, rect: RectI32) -> Result<RgbaImage, String> {
+pub(crate) fn capture_hwnd_print_window(hwnd: HWND, rect: RectI32) -> Result<RgbaImage, String> {
     let width = rect.width().max(1) as u32;
     let height = rect.height().max(1) as u32;
     capture_with_dib(width, height, |mem_dc| {
@@ -655,7 +655,7 @@ where
     })
 }
 
-fn crop_rgba(img: &RgbaImage, x: u32, y: u32, w: u32, h: u32) -> Option<RgbaImage> {
+pub(crate) fn crop_rgba(img: &RgbaImage, x: u32, y: u32, w: u32, h: u32) -> Option<RgbaImage> {
     if x >= img.width || y >= img.height {
         return None;
     }
@@ -728,7 +728,7 @@ fn encode_png(img: &RgbaImage) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     // Sample every 4th byte for large frames to keep hashing sub-millisecond.
     let step = if bytes.len() > 262_144 { 4 } else { 1 };

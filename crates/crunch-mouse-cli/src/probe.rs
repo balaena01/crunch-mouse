@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crunch_mouse_core::{
     CaptureStatus, CaptureTarget, CoordinateSpace, CoreError, ElementAction, InputAction,
-    MonitorInfo, MouseButton, OperationMode, PointF64,
+    MonitorInfo, MouseButton, OperationMode, PointF64, VerificationStatus,
 };
 use crunch_mouse_win32::{
     get_foreground_hwnd, get_physical_cursor_pos, list_monitors, measure_process_cpu_percent,
@@ -23,8 +23,28 @@ pub struct ProbeReport {
     pub post_message: PostMessageProbeResult,
     pub ui_automation: UiaProbeResult,
     pub capture: CaptureProbeResult,
+    pub phase2: Phase2ProbeResult,
     pub non_interference: NonInterferenceSummary,
     pub live_app_readonly_probes: Vec<LiveAppProbe>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Phase2ProbeResult {
+    pub wgc_cold_ms: f64,
+    pub wgc_warm_samples: usize,
+    pub wgc_warm_avg_ms: f64,
+    pub wgc_warm_p95_ms: f64,
+    pub wgc_warm_effective_fps: f64,
+    pub wgc_speedup_factor: f64,
+    pub parallel_agents: usize,
+    pub parallel_total_ops: usize,
+    pub parallel_wall_ms: f64,
+    pub parallel_ops_per_sec: f64,
+    pub parallel_lock_conflict_rejected: bool,
+    pub parallel_cursor_drifts: u64,
+    pub parallel_focus_steals: u64,
+    pub verification_real_change_verified: bool,
+    pub verification_noop_unverified: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -173,12 +193,13 @@ impl InterferenceMonitor {
 
 pub fn run_phase0_probe(save_dir: Option<PathBuf>) -> Result<ProbeReport, String> {
     let monitors = list_monitors();
-    let runtime = Win32Runtime::new(RuntimeConfig {
+    let runtime = Arc::new(Win32Runtime::new(RuntimeConfig {
         mode: OperationMode::StrictIsolated,
         enable_overlay: true,
         enable_hotkey: true,
+        enable_human_monitor: false,
         ..Default::default()
-    });
+    }));
     let hotkey_registered = runtime.is_hotkey_registered();
 
     // Spawn our own isolated Win32 test window (non-activating, positioned cleanly on primary monitor).
@@ -601,6 +622,181 @@ pub fn run_phase0_probe(save_dir: Option<PathBuf>) -> Result<ProbeReport, String
     };
 
     // ------------------------------------------------------------------
+    // 4b. Phase 2 Benchmarks: Pooled WGC + 4-Agent Parallel + Outcome Verification
+    // ------------------------------------------------------------------
+    runtime.invalidate_capture_session(window_id);
+    let t_cold = Instant::now();
+    let _ = runtime
+        .screenshot(
+            "agent-0",
+            Some(&cursor_ids[0]),
+            Some(window_id),
+            CaptureTarget::Window,
+            CaptureOptions::default(),
+        )
+        .map_err(|e| e.to_string())?;
+    let wgc_cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+
+    let mut warm_latencies = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let t_w = Instant::now();
+        let cap_w = runtime
+            .screenshot(
+                "agent-0",
+                Some(&cursor_ids[0]),
+                Some(window_id),
+                CaptureTarget::Window,
+                CaptureOptions::default(),
+            )
+            .map_err(|e| e.to_string())?;
+        if matches!(cap_w.status, CaptureStatus::Captured { .. }) {
+            warm_latencies.push(t_w.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    warm_latencies.sort_by(|a, b| a.total_cmp(b));
+    let warm_avg = if warm_latencies.is_empty() {
+        0.0
+    } else {
+        warm_latencies.iter().sum::<f64>() / warm_latencies.len() as f64
+    };
+    let warm_p95 = percentile(&warm_latencies, 0.95);
+    let warm_fps = if warm_avg > 0.0 { 1000.0 / warm_avg } else { 0.0 };
+    let speedup = if warm_avg > 0.0 {
+        wgc_cold_ms / warm_avg
+    } else {
+        0.0
+    };
+
+    // Outcome verification (FR-012): real change -> Verified, no-op move -> Unverified.
+    let v_real = runtime
+        .execute_action(
+            "agent-0",
+            &cursor_ids[0],
+            window_id,
+            InputAction::TypeText {
+                text: "VerifyPhase2".into(),
+                sensitive: false,
+            },
+            None,
+            true,
+        )
+        .map_err(|e| e.to_string())?;
+    let verification_real_change_verified =
+        matches!(v_real.verification, VerificationStatus::Verified { .. });
+
+    let v_noop = runtime
+        .execute_action(
+            "agent-0",
+            &cursor_ids[0],
+            window_id,
+            InputAction::Move { x: 100, y: 200 },
+            None,
+            true,
+        )
+        .map_err(|e| e.to_string())?;
+    let verification_noop_unverified =
+        matches!(v_noop.verification, VerificationStatus::Unverified { .. });
+
+    // 4-agent parallel execution across 4 independent Win32 test windows + lock contention test.
+    let mut p_apps = Vec::with_capacity(4);
+    let mut p_wids = Vec::with_capacity(4);
+    let mut p_cids = Vec::with_capacity(4);
+    for i in 0..4 {
+        let app_i = TestWin32App::spawn(
+            &format!("crunch-mouse P2 Parallel {i}"),
+            100 + (i % 2) * 380,
+            100 + (i / 2) * 300,
+            340,
+            260,
+        )?;
+        let wid_i = app_i
+            .window_id()
+            .ok_or_else(|| "missing parallel test window id".to_string())?;
+        let aid = format!("p2-agent-{i}");
+        let cur = runtime
+            .create_cursor(&aid, None, None, None)
+            .map_err(|e| e.to_string())?;
+        runtime
+            .acquire_window(&aid, wid_i, Some(&cur.cursor_id))
+            .map_err(|e| e.to_string())?;
+        p_apps.push(app_i);
+        p_wids.push(wid_i);
+        p_cids.push(cur.cursor_id);
+    }
+
+    // Contention check: p2-agent-1 MUST be rejected when trying to acquire p2-agent-0's window.
+    let parallel_lock_conflict_rejected = matches!(
+        runtime.acquire_window("p2-agent-1", p_wids[0], Some(&p_cids[1])),
+        Err(CoreError::WindowAlreadyOwned { .. })
+    );
+
+    let mon_par = InterferenceMonitor::start();
+    let t_par = Instant::now();
+    let ops_per_agent = 20usize;
+    let mut handles = Vec::with_capacity(4);
+    for i in 0..4 {
+        let rt_c = Arc::clone(&runtime);
+        let aid = format!("p2-agent-{i}");
+        let cid = p_cids[i].clone();
+        let wid = p_wids[i];
+        handles.push(thread::spawn(move || -> usize {
+            let mut ok = 0usize;
+            for step in 0..ops_per_agent {
+                let act = if step % 4 == 0 {
+                    InputAction::TypeText {
+                        text: format!("P{i}"),
+                        sensitive: false,
+                    }
+                } else {
+                    InputAction::Click {
+                        x: 80 + (step as i32 * 5) % 140,
+                        y: 195,
+                        button: MouseButton::Left,
+                    }
+                };
+                if rt_c.execute_action(&aid, &cid, wid, act, None, false).is_ok() {
+                    ok += 1;
+                }
+            }
+            ok
+        }));
+    }
+    let mut parallel_total_ops = 0usize;
+    for h in handles {
+        parallel_total_ops += h.join().unwrap_or(0);
+    }
+    let parallel_wall_ms = t_par.elapsed().as_secs_f64() * 1000.0;
+    let (par_drifts, par_focus) = mon_par.finish();
+    let parallel_ops_per_sec = if parallel_wall_ms > 0.0 {
+        (parallel_total_ops as f64) / (parallel_wall_ms / 1000.0)
+    } else {
+        0.0
+    };
+
+    for i in 0..4 {
+        let _ = runtime.cleanup_agent(&format!("p2-agent-{i}"), "probe_complete");
+    }
+    drop(p_apps);
+
+    let phase2_res = Phase2ProbeResult {
+        wgc_cold_ms: round3(wgc_cold_ms),
+        wgc_warm_samples: warm_latencies.len(),
+        wgc_warm_avg_ms: round3(warm_avg),
+        wgc_warm_p95_ms: round3(warm_p95),
+        wgc_warm_effective_fps: round1(warm_fps),
+        wgc_speedup_factor: round1(speedup),
+        parallel_agents: 4,
+        parallel_total_ops,
+        parallel_wall_ms: round3(parallel_wall_ms),
+        parallel_ops_per_sec: round1(parallel_ops_per_sec),
+        parallel_lock_conflict_rejected,
+        parallel_cursor_drifts: par_drifts,
+        parallel_focus_steals: par_focus,
+        verification_real_change_verified,
+        verification_noop_unverified,
+    };
+
+    // ------------------------------------------------------------------
     // 5. Read-Only Live App Compatibility Probe (ZERO writes/focus changes!)
     // ------------------------------------------------------------------
     let mut live_probes = Vec::new();
@@ -646,8 +842,8 @@ pub fn run_phase0_probe(save_dir: Option<PathBuf>) -> Result<ProbeReport, String
         let _ = runtime.destroy_cursor(cid);
     }
 
-    let total_drifts = ov_drifts + pm_drifts + uia_drifts + cap_drifts;
-    let total_focus = ov_focus + pm_focus + uia_focus + cap_focus;
+    let total_drifts = ov_drifts + pm_drifts + uia_drifts + cap_drifts + par_drifts;
+    let total_focus = ov_focus + pm_focus + uia_focus + cap_focus + par_focus;
 
     Ok(ProbeReport {
         monitors,
@@ -656,6 +852,7 @@ pub fn run_phase0_probe(save_dir: Option<PathBuf>) -> Result<ProbeReport, String
         post_message: post_message_res,
         ui_automation: ui_automation_res,
         capture: capture_res,
+        phase2: phase2_res,
         non_interference: NonInterferenceSummary {
             total_physical_cursor_drifts: total_drifts,
             total_focus_steals: total_focus,

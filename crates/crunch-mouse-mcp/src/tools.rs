@@ -2,7 +2,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use crunch_mouse_core::{
     AgentPermissions, CaptureStatus, CaptureTarget, CoordinateSpace, CursorColor, ElementAction,
-    InputAction, MouseButton, PointF64, RectI32, WindowId,
+    InputAction, LockMode, LockWaitPolicy, MouseButton, PointF64, RectI32, ResourceKind,
+    ResumePolicy, WindowId,
 };
 use crunch_mouse_win32::{CaptureOptions, Win32Runtime};
 use serde_json::{json, Value};
@@ -65,7 +66,8 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "agent_id": { "type": "string" },
                     "window_id": { "type": "string" },
-                    "cursor_id": { "type": "string" }
+                    "cursor_id": { "type": "string" },
+                    "lock_process": { "type": "boolean", "default": false }
                 }
             }
         },
@@ -315,6 +317,100 @@ pub fn tool_definitions() -> Value {
                     "reset": { "type": "boolean", "default": false, "description": "Explicitly reset emergency stop latch" }
                 }
             }
+        },
+        {
+            "name": "get_events",
+            "description": "Read structured engine events (cursor lifecycle, action start/end, resource locks, human intervention, window changes, security events).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "since_seq": { "type": "integer" },
+                    "limit": { "type": "integer", "default": 100 }
+                }
+            }
+        },
+        {
+            "name": "get_audit_log",
+            "description": "Read structured operation audit log entries (sensitive/password fields are strictly [REDACTED]).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "since_seq": { "type": "integer" },
+                    "limit": { "type": "integer", "default": 100 }
+                }
+            }
+        },
+        {
+            "name": "get_locks",
+            "description": "List all active typed operation resource locks (SharedRead / ExclusiveWrite).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "acquire_resource",
+            "description": "Acquire a typed operation resource lock (window, ui_element, process, app_session, clipboard, foreground_focus, physical_input, display_configuration).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["agent_id", "resource_kind"],
+                "properties": {
+                    "agent_id": { "type": "string" },
+                    "resource_kind": {
+                        "type": "string",
+                        "enum": ["window", "ui_element", "process", "app_session", "clipboard", "foreground_focus", "physical_input", "display_configuration"]
+                    },
+                    "lock_mode": { "type": "string", "enum": ["shared_read", "exclusive_write"], "default": "exclusive_write" },
+                    "wait_timeout_ms": { "type": "integer" },
+                    "window_id": { "type": "string" },
+                    "element_id": { "type": "string" },
+                    "pid": { "type": "integer" },
+                    "app_name": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "release_resource",
+            "description": "Release a previously acquired typed operation resource lock.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["agent_id", "resource_kind"],
+                "properties": {
+                    "agent_id": { "type": "string" },
+                    "resource_kind": {
+                        "type": "string",
+                        "enum": ["window", "ui_element", "process", "app_session", "clipboard", "foreground_focus", "physical_input", "display_configuration"]
+                    },
+                    "window_id": { "type": "string" },
+                    "element_id": { "type": "string" },
+                    "pid": { "type": "integer" },
+                    "app_name": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "list_dialogs",
+            "description": "Discover owned dialogs/popups spawned by an acquired parent window and check inheritance eligibility (elevated/system dialogs are never auto-inherited).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["parent_window_id"],
+                "properties": {
+                    "parent_window_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "set_resume_policy",
+            "description": "Configure how an agent resumes after human intervention on an acquired window.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["policy"],
+                "properties": {
+                    "agent_id": { "type": "string" },
+                    "policy": { "type": "string", "enum": ["auto_after_idle_ms", "explicit_resume", "replan", "abort"] },
+                    "idle_ms": { "type": "integer", "default": 5000 }
+                }
+            }
         }
     ])
 }
@@ -397,8 +493,12 @@ fn dispatch_inner(runtime: &Win32Runtime, name: &str, args: &Value) -> Result<Va
             let agent_id = req_str(args, "agent_id")?;
             let window_id = req_window_id(args, "window_id")?;
             let cursor_id = args.get("cursor_id").and_then(Value::as_str);
+            let lock_process = args
+                .get("lock_process")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let info = runtime
-                .acquire_window(agent_id, window_id, cursor_id)
+                .acquire_window_opts(agent_id, window_id, cursor_id, lock_process)
                 .map_err(|e| e.to_string())?;
             Ok(text_result(&json!({ "acquired": true, "window": info })))
         }
@@ -769,6 +869,88 @@ fn dispatch_inner(runtime: &Win32Runtime, name: &str, args: &Value) -> Result<Va
                 })))
             }
         }
+        "get_events" => {
+            let since_seq = args.get("since_seq").and_then(Value::as_u64);
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+            let events = runtime.get_events(since_seq, limit.min(2048));
+            Ok(text_result(&json!({
+                "count": events.len(),
+                "events": events,
+            })))
+        }
+        "get_audit_log" => {
+            let since_seq = args.get("since_seq").and_then(Value::as_u64);
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+            let entries = runtime.get_audit_log(since_seq, limit.min(2048));
+            Ok(text_result(&json!({
+                "count": entries.len(),
+                "entries": entries,
+            })))
+        }
+        "get_locks" => {
+            let locks = runtime.list_locks();
+            Ok(text_result(&json!({
+                "count": locks.len(),
+                "locks": locks,
+            })))
+        }
+        "acquire_resource" => {
+            let agent_id = req_str(args, "agent_id")?;
+            let resource = parse_resource_kind(args)?;
+            let lock_mode = match args
+                .get("lock_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("exclusive_write")
+            {
+                "shared_read" => LockMode::SharedRead,
+                "exclusive_write" => LockMode::ExclusiveWrite,
+                other => return Err(format!("unknown lock_mode '{other}'")),
+            };
+            let wait_policy = match args.get("wait_timeout_ms").and_then(Value::as_u64) {
+                Some(ms) if ms > 0 => LockWaitPolicy::WaitTimeout { timeout_ms: ms },
+                _ => LockWaitPolicy::FailFast,
+            };
+            let grant = runtime
+                .acquire_resource(agent_id, resource, lock_mode, wait_policy)
+                .map_err(|e| e.to_string())?;
+            Ok(text_result(&json!({ "granted": true, "lock": grant })))
+        }
+        "release_resource" => {
+            let agent_id = req_str(args, "agent_id")?;
+            let resource = parse_resource_kind(args)?;
+            let released = runtime.release_resource(agent_id, &resource);
+            Ok(text_result(&json!({
+                "released": released,
+                "resource": resource.canonical(),
+            })))
+        }
+        "list_dialogs" => {
+            let parent_id = req_window_id(args, "parent_window_id")?;
+            let dialogs = runtime.list_dialogs(parent_id).map_err(|e| e.to_string())?;
+            Ok(text_result(&json!({
+                "untrusted_external_data": true,
+                "parent_window_id": parent_id.canonical(),
+                "count": dialogs.len(),
+                "dialogs": dialogs,
+            })))
+        }
+        "set_resume_policy" => {
+            let agent_id = args.get("agent_id").and_then(Value::as_str);
+            let policy = match req_str(args, "policy")? {
+                "auto_after_idle_ms" => ResumePolicy::AutoAfterIdleMs {
+                    idle_ms: args.get("idle_ms").and_then(Value::as_u64).unwrap_or(5_000),
+                },
+                "explicit_resume" => ResumePolicy::ExplicitResume,
+                "replan" => ResumePolicy::Replan,
+                "abort" => ResumePolicy::Abort,
+                other => return Err(format!("unknown resume policy '{other}'")),
+            };
+            runtime.set_resume_policy(agent_id, policy);
+            Ok(text_result(&json!({
+                "agent_id": agent_id,
+                "policy": policy,
+            })))
+        }
         other => Err(format!("unknown tool '{other}'")),
     }
 }
@@ -829,5 +1011,33 @@ fn parse_button(args: &Value) -> Result<MouseButton, String> {
         "right" => Ok(MouseButton::Right),
         "middle" => Ok(MouseButton::Middle),
         other => Err(format!("unknown mouse button '{other}'")),
+    }
+}
+
+fn parse_resource_kind(args: &Value) -> Result<ResourceKind, String> {
+    match req_str(args, "resource_kind")? {
+        "window" => Ok(ResourceKind::Window {
+            window_id: req_window_id(args, "window_id")?,
+        }),
+        "ui_element" => Ok(ResourceKind::UiElement {
+            window_id: req_window_id(args, "window_id")?,
+            element_id: req_str(args, "element_id")?.to_string(),
+        }),
+        "process" => {
+            let pid = args
+                .get("pid")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "missing numeric 'pid' for process resource".to_string())?
+                as u32;
+            Ok(ResourceKind::Process { pid })
+        }
+        "app_session" => Ok(ResourceKind::AppSession {
+            app_name: req_str(args, "app_name")?.to_string(),
+        }),
+        "clipboard" => Ok(ResourceKind::Clipboard),
+        "foreground_focus" => Ok(ResourceKind::ForegroundFocus),
+        "physical_input" => Ok(ResourceKind::PhysicalInput),
+        "display_configuration" => Ok(ResourceKind::DisplayConfiguration),
+        other => Err(format!("unknown resource_kind '{other}'")),
     }
 }

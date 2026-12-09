@@ -32,6 +32,12 @@ enum Commands {
         /// Disable global emergency-stop hotkey registration
         #[arg(long)]
         no_hotkey: bool,
+        /// Disable background human-priority preemption monitor
+        #[arg(long)]
+        no_human_monitor: bool,
+        /// Optional JSONL audit log file path (FR-029)
+        #[arg(long)]
+        audit_log: Option<PathBuf>,
         /// Optional loopback-only (127.0.0.1) HTTP JSON-RPC port (disabled by default)
         #[arg(long)]
         http_port: Option<u16>,
@@ -85,6 +91,8 @@ fn main() {
         Commands::Mcp {
             no_overlay,
             no_hotkey,
+            no_human_monitor,
+            audit_log,
             http_port,
             auth_token,
         } => {
@@ -92,6 +100,8 @@ fn main() {
                 mode: OperationMode::StrictIsolated,
                 enable_overlay: !no_overlay,
                 enable_hotkey: !no_hotkey,
+                enable_human_monitor: !no_human_monitor,
+                audit_log_path: audit_log,
                 ..Default::default()
             }));
 
@@ -289,6 +299,33 @@ fn print_human_probe_report(r: &probe::ProbeReport) {
         r.capture.minimized_status,
         r.capture.stale_snapshot_rejected,
         r.capture.stale_snapshot_error
+    );
+    println!(
+        "\n[4b] Phase 2: WGC Pool, 4-Agent Concurrency & Verification"
+    );
+    println!(
+        "  wgc_cold={:.3}ms | wgc_warm({}x): avg={:.3}ms p95={:.3}ms (~{:.1} FPS, {:.1}x speedup)",
+        r.phase2.wgc_cold_ms,
+        r.phase2.wgc_warm_samples,
+        r.phase2.wgc_warm_avg_ms,
+        r.phase2.wgc_warm_p95_ms,
+        r.phase2.wgc_warm_effective_fps,
+        r.phase2.wgc_speedup_factor
+    );
+    println!(
+        "  parallel({} agents, {} ops): wall={:.3}ms ({:.1} ops/s) conflict_rejected={} drifts={} focus_steals={}",
+        r.phase2.parallel_agents,
+        r.phase2.parallel_total_ops,
+        r.phase2.parallel_wall_ms,
+        r.phase2.parallel_ops_per_sec,
+        r.phase2.parallel_lock_conflict_rejected,
+        r.phase2.parallel_cursor_drifts,
+        r.phase2.parallel_focus_steals
+    );
+    println!(
+        "  outcome_verification: real_change_verified={} noop_unverified={}",
+        r.phase2.verification_real_change_verified,
+        r.phase2.verification_noop_unverified
     );
     println!(
         "\n[5] Non-Interference Summary: drifts={} focus_steals={} out_of_target={}",

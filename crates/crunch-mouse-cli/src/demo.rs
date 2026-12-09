@@ -129,6 +129,7 @@ pub fn run_live_demo(seconds: u64, agents: usize, mcp_check: bool) -> Result<(),
         mode: OperationMode::StrictIsolated,
         enable_overlay: true,
         enable_hotkey: true,
+        enable_human_monitor: false,
         ..Default::default()
     }));
 
@@ -495,7 +496,7 @@ fn run_live_mcp_stdio_check(target_window_id: &str) -> McpCheckSummary {
     };
 
     let Ok(mut child) = Command::new(&exe)
-        .args(["mcp", "--no-overlay", "--no-hotkey"])
+        .args(["mcp", "--no-overlay", "--no-hotkey", "--no-human-monitor"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

@@ -2,11 +2,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crunch_mouse_core::{
-    AgentPermissions, AllowedOp, BackendCapabilities, BackendKind, BackendSelector,
-    CoordinateContext, CoordinateSpace, CoreError, CursorStatus, EngineState, ExecutionOutcome,
-    InputAction, InputBackend, MouseButton, OperationMode, PointF64, RectI32, SideEffectReport,
-    SizeU32, SnapshotMeta, SnapshotValidator, StaleSnapshotReason, VerificationStatus, WindowId,
-    WindowInfo,
+    AcquiredWindowTarget, AgentPermissions, AllowedOp, BackendCapabilities, BackendKind,
+    BackendSelector, CoordinateContext, CoordinateSpace, CoreError, CursorStatus, DialogInfo,
+    DialogInheritancePolicy, DialogKind, EngineEvent, EngineState, ExecutionOutcome,
+    HumanActivitySample, InputAction, InputBackend, LockMode, MouseButton, OperationMode,
+    PointF64, PointI32, PreemptionTransition, RectI32, ResourceKind, ResourceManager,
+    ResumePolicy, SideEffectReport, SizeU32, SnapshotMeta, SnapshotValidator, StaleSnapshotReason,
+    VerificationStatus, WindowId, WindowInfo,
 };
 
 fn sample_window(hwnd: u64, pid: u32, start: u64, app: &str) -> WindowInfo {
@@ -39,7 +41,6 @@ fn window_id_canonical_roundtrip_and_hwnd_reuse_protection() {
     let parsed: WindowId = s.parse().expect("valid window id");
     assert_eq!(parsed, id1);
 
-    // Same HWND reused by another process (different start time) MUST NOT match.
     let id_reused = WindowId::new(0x001a_2b3c, 4242, 133_700_000_000_999);
     assert_ne!(id1, id_reused);
     assert!("invalid:123".parse::<WindowId>().is_err());
@@ -47,12 +48,10 @@ fn window_id_canonical_roundtrip_and_hwnd_reuse_protection() {
 
 #[test]
 fn coordinate_transforms_all_six_spaces_with_dpi_and_scaling() {
-    // Monitor located at negative X (left secondary monitor in multi-monitor setup).
     let monitor_rect = RectI32::new(-1920, 0, 0, 1080);
-    let window_rect = RectI32::new(-1800, 100, -1000, 700); // 800x600
-    let client_rect = RectI32::new(-1792, 132, -1008, 692); // 784x560
+    let window_rect = RectI32::new(-1800, 100, -1000, 700);
+    let client_rect = RectI32::new(-1792, 132, -1008, 692);
     let capture_rect = client_rect;
-    // Downscaled capture image (half size: 392x280).
     let image_size = SizeU32::new(392, 280);
 
     let ctx = CoordinateContext {
@@ -68,11 +67,13 @@ fn coordinate_transforms_all_six_spaces_with_dpi_and_scaling() {
     assert!((ctx.logical_to_physical(100.0) - 150.0).abs() < 1e-6);
     assert!((ctx.physical_to_logical(150.0) - 100.0).abs() < 1e-6);
 
-    // Center of capture image (196, 140) -> normalized (0.5, 0.5) -> client (392, 280)
-    // -> window (400, 312) -> desktop (-1400, 412) -> monitor (520, 412).
     let cap_pt = PointF64::new(196.0, 140.0);
     let norm = ctx
-        .transform(cap_pt, CoordinateSpace::CaptureImage, CoordinateSpace::Normalized)
+        .transform(
+            cap_pt,
+            CoordinateSpace::CaptureImage,
+            CoordinateSpace::Normalized,
+        )
         .unwrap();
     assert!((norm.x - 0.5).abs() < 1e-6 && (norm.y - 0.5).abs() < 1e-6);
 
@@ -87,22 +88,28 @@ fn coordinate_transforms_all_six_spaces_with_dpi_and_scaling() {
     assert!((win.x - 400.0).abs() < 1e-6 && (win.y - 312.0).abs() < 1e-6);
 
     let desk = ctx
-        .transform(win, CoordinateSpace::Window, CoordinateSpace::DesktopAbsolute)
+        .transform(
+            win,
+            CoordinateSpace::Window,
+            CoordinateSpace::DesktopAbsolute,
+        )
         .unwrap();
     assert!((desk.x - (-1400.0)).abs() < 1e-6 && (desk.y - 412.0).abs() < 1e-6);
 
     let mon = ctx
-        .transform(desk, CoordinateSpace::DesktopAbsolute, CoordinateSpace::Monitor)
+        .transform(
+            desk,
+            CoordinateSpace::DesktopAbsolute,
+            CoordinateSpace::Monitor,
+        )
         .unwrap();
     assert!((mon.x - 520.0).abs() < 1e-6 && (mon.y - 412.0).abs() < 1e-6);
 
-    // Roundtrip back to CaptureImage.
     let roundtrip = ctx
         .transform(mon, CoordinateSpace::Monitor, CoordinateSpace::CaptureImage)
         .unwrap();
     assert!((roundtrip.x - 196.0).abs() < 1e-6 && (roundtrip.y - 140.0).abs() < 1e-6);
 
-    // Normalized out-of-range rejected.
     assert!(ctx
         .transform(
             PointF64::new(1.2, 0.5),
@@ -129,7 +136,6 @@ fn snapshot_validator_rejects_moved_resized_minimized_dpi_and_reused_hwnd() {
 
     assert!(SnapshotValidator::validate(&snap, &win, Some(1500), Some(5000)).is_ok());
 
-    // Moved window
     let mut moved = win.clone();
     moved.window_rect = RectI32::new(120, 200, 920, 800);
     assert!(matches!(
@@ -140,7 +146,6 @@ fn snapshot_validator_rejects_moved_resized_minimized_dpi_and_reused_hwnd() {
         })
     ));
 
-    // Resized window
     let mut resized = win.clone();
     resized.window_rect = RectI32::new(100, 200, 950, 800);
     assert!(matches!(
@@ -151,7 +156,6 @@ fn snapshot_validator_rejects_moved_resized_minimized_dpi_and_reused_hwnd() {
         })
     ));
 
-    // DPI changed
     let mut dpi_changed = win.clone();
     dpi_changed.dpi = 96;
     assert!(matches!(
@@ -162,7 +166,6 @@ fn snapshot_validator_rejects_moved_resized_minimized_dpi_and_reused_hwnd() {
         })
     ));
 
-    // Minimized
     let mut minimized = win.clone();
     minimized.minimized = true;
     assert!(matches!(
@@ -173,7 +176,6 @@ fn snapshot_validator_rejects_moved_resized_minimized_dpi_and_reused_hwnd() {
         })
     ));
 
-    // Reused HWND (different start time)
     let reused = sample_window(0x100, 10, 999, "other.exe");
     assert!(matches!(
         SnapshotValidator::validate(&snap, &reused, None, None),
@@ -247,7 +249,6 @@ fn backend_selector_forbids_sendinput_in_strict_isolated_and_prevents_double_exe
         button: MouseButton::Left,
     };
 
-    // 1. Only SendInput available -> MUST be rejected in StrictIsolated!
     let send_calls = Arc::new(AtomicUsize::new(0));
     let only_send: Vec<Box<dyn InputBackend>> = vec![Box::new(MockBackend {
         kind: BackendKind::SendInput,
@@ -265,7 +266,6 @@ fn backend_selector_forbids_sendinput_in_strict_isolated_and_prevents_double_exe
     assert!(matches!(res, Err(CoreError::NoCompatibleBackend { .. })));
     assert_eq!(send_calls.load(Ordering::SeqCst), 0);
 
-    // 2. Primary fails with may_have_executed=true -> MUST NOT retry on secondary (FR-006).
     let primary_calls = Arc::new(AtomicUsize::new(0));
     let secondary_calls = Arc::new(AtomicUsize::new(0));
     let pair: Vec<Box<dyn InputBackend>> = vec![
@@ -295,7 +295,6 @@ fn backend_selector_forbids_sendinput_in_strict_isolated_and_prevents_double_exe
     assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
     assert_eq!(secondary_calls.load(Ordering::SeqCst), 0);
 
-    // 3. Primary fails with may_have_executed=false -> safely falls back to non-interfering secondary.
     let p2 = Arc::new(AtomicUsize::new(0));
     let s2 = Arc::new(AtomicUsize::new(0));
     let safe_pair: Vec<Box<dyn InputBackend>> = vec![
@@ -345,19 +344,16 @@ fn engine_state_enforces_ownership_permissions_pause_emergency_stop_and_redactio
         button: MouseButton::Left,
     };
 
-    // Unacquired window denied (FR-014).
     assert!(matches!(
         engine.authorize_action("agent-a", &c1.cursor_id, &win, &click, None),
         Err(CoreError::WindowNotAcquired { .. })
     ));
 
-    // Sensitive denied app rejected at acquire_window (FR-024).
     assert!(matches!(
         engine.acquire_window("agent-a", &denied_win, Some(&c1.cursor_id)),
         Err(CoreError::PermissionDenied { .. })
     ));
 
-    // Exclusive acquisition: agent-a acquires, agent-b is rejected.
     engine
         .acquire_window("agent-a", &win, Some(&c1.cursor_id))
         .unwrap();
@@ -366,12 +362,10 @@ fn engine_state_enforces_ownership_permissions_pause_emergency_stop_and_redactio
         Err(CoreError::WindowAlreadyOwned { .. })
     ));
 
-    // Authorized action succeeds for owner.
     assert!(engine
         .authorize_action("agent-a", &c1.cursor_id, &win, &click, None)
         .is_ok());
 
-    // Pause blocks operations until resumed.
     engine.pause_agent("agent-a");
     assert!(matches!(
         engine.authorize_action("agent-a", &c1.cursor_id, &win, &click, None),
@@ -382,7 +376,6 @@ fn engine_state_enforces_ownership_permissions_pause_emergency_stop_and_redactio
         .authorize_action("agent-a", &c1.cursor_id, &win, &click, None)
         .is_ok());
 
-    // Hold a mouse button and key, then trigger emergency stop (FR-027).
     engine.apply_cursor_update(
         &c1.cursor_id,
         None,
@@ -411,7 +404,6 @@ fn engine_state_enforces_ownership_permissions_pause_emergency_stop_and_redactio
         CursorStatus::Stopped
     );
 
-    // All new ops & cursor creation immediately rejected while stopped.
     assert!(matches!(
         engine.authorize_action("agent-a", &c1.cursor_id, &win, &click, None),
         Err(CoreError::EmergencyStopActive { .. })
@@ -421,9 +413,9 @@ fn engine_state_enforces_ownership_permissions_pause_emergency_stop_and_redactio
         Err(CoreError::EmergencyStopActive { .. })
     ));
 
-    // Sensitive text is never logged in plaintext (FR-030).
+    // Sensitive text AND UIA password field are strictly [REDACTED] (FR-029 / FR-030).
     let secret = "SuperSecretPassword123!";
-    engine.record_audit(
+    let e1 = engine.record_audit(
         "agent-a",
         None,
         Some(win.window_id),
@@ -435,9 +427,406 @@ fn engine_state_enforces_ownership_permissions_pause_emergency_stop_and_redactio
         VerificationStatus::Unverified {
             reason: "test".into(),
         },
+        1.2,
+        false,
         None,
     );
-    let last = engine.audit_log().last().unwrap();
-    assert!(!last.detail.contains(secret));
-    assert!(last.detail.contains("redacted"));
+    assert_eq!(e1.detail, "[REDACTED]");
+    assert!(!e1.detail.contains(secret));
+
+    let e2 = engine.record_audit(
+        "agent-a",
+        None,
+        Some(win.window_id),
+        &InputAction::TypeText {
+            text: secret.into(),
+            sensitive: false,
+        },
+        Some(BackendKind::Win32Message),
+        VerificationStatus::Unverified {
+            reason: "test".into(),
+        },
+        1.0,
+        true, // UIA IsPassword detected!
+        None,
+    );
+    assert_eq!(e2.detail, "[REDACTED]");
+}
+
+#[test]
+fn resource_manager_shared_read_exclusive_conflict_cycles_and_strict_isolated() {
+    let mut mgr = ResourceManager::new();
+    let r1 = ResourceKind::Window {
+        window_id: WindowId::new(1, 100, 1000),
+    };
+    let r2 = ResourceKind::Window {
+        window_id: WindowId::new(2, 100, 1000),
+    };
+
+    // STRICT_ISOLATED forbids PhysicalInput, ForegroundFocus, Clipboard (FR-016/020).
+    for forbidden in [
+        ResourceKind::PhysicalInput,
+        ResourceKind::ForegroundFocus,
+        ResourceKind::Clipboard,
+    ] {
+        assert!(matches!(
+            mgr.acquire(
+                "agent-a",
+                forbidden,
+                LockMode::ExclusiveWrite,
+                OperationMode::StrictIsolated,
+                100
+            ),
+            Err(CoreError::ModeViolation { .. })
+        ));
+    }
+
+    // Concurrent SharedRead locks are allowed for multiple agents (FR-017).
+    mgr.acquire(
+        "agent-a",
+        r1.clone(),
+        LockMode::SharedRead,
+        OperationMode::StrictIsolated,
+        100,
+    )
+    .unwrap();
+    mgr.acquire(
+        "agent-b",
+        r1.clone(),
+        LockMode::SharedRead,
+        OperationMode::StrictIsolated,
+        101,
+    )
+    .unwrap();
+
+    // ExclusiveWrite denied while another agent holds SharedRead.
+    assert!(matches!(
+        mgr.acquire(
+            "agent-a",
+            r1.clone(),
+            LockMode::ExclusiveWrite,
+            OperationMode::StrictIsolated,
+            102
+        ),
+        Err(CoreError::ResourceLocked { .. })
+    ));
+
+    // After agent-b releases SharedRead, agent-a can upgrade to ExclusiveWrite.
+    assert!(mgr.release("agent-b", &r1));
+    mgr.acquire(
+        "agent-a",
+        r1.clone(),
+        LockMode::ExclusiveWrite,
+        OperationMode::StrictIsolated,
+        103,
+    )
+    .unwrap();
+
+    // Agent-b acquires r2 exclusively, then waits for r1 -> valid wait edge.
+    mgr.acquire(
+        "agent-b",
+        r2.clone(),
+        LockMode::ExclusiveWrite,
+        OperationMode::StrictIsolated,
+        104,
+    )
+    .unwrap();
+    mgr.register_wait("agent-b", &r1).unwrap();
+
+    // Now agent-a requests r2 -> wait-for graph cycle (agent-a -> agent-b -> agent-a) MUST be rejected!
+    assert!(matches!(
+        mgr.acquire(
+            "agent-a",
+            r2.clone(),
+            LockMode::ExclusiveWrite,
+            OperationMode::StrictIsolated,
+            105
+        ),
+        Err(CoreError::CircularResourceDependency { .. })
+    ));
+
+    // Process-level conflict across sibling windows of the same PID (FR-016).
+    let mut engine = EngineState::new(OperationMode::StrictIsolated);
+    let w_a = sample_window(0x10, 555, 9000, "multiwin.exe");
+    let w_b = sample_window(0x20, 555, 9000, "multiwin.exe");
+    engine
+        .acquire_window_opts("agent-a", &w_a, None, true)
+        .unwrap();
+    assert!(matches!(
+        engine.acquire_window("agent-b", &w_b, None),
+        Err(CoreError::ResourceLocked { .. })
+    ));
+}
+
+#[test]
+fn human_preemption_auto_pause_idle_resume_explicit_and_abort() {
+    let mut engine = EngineState::new(OperationMode::StrictIsolated);
+    engine.set_default_resume_policy(ResumePolicy::AutoAfterIdleMs { idle_ms: 500 });
+    let win = sample_window(0x500, 77, 1234, "editor.exe");
+    let c = engine.create_cursor("agent-h", None, None, None).unwrap();
+    engine
+        .acquire_window("agent-h", &win, Some(&c.cursor_id))
+        .unwrap();
+
+    let target = vec![(
+        "agent-h".to_string(),
+        AcquiredWindowTarget {
+            window_id: win.window_id,
+            window_rect: win.window_rect,
+            visible: true,
+            minimized: false,
+        },
+    )];
+
+    // Baseline sample (outside target window).
+    let t0 = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 1000,
+            foreground_hwnd: 0x9999,
+            cursor_pos: PointI32::new(10, 10),
+            sampled_at_ms: 10_000,
+        },
+        &target,
+    );
+    assert!(t0.is_empty());
+
+    // Human clicks/focuses the AI-acquired window -> immediately PausedByHuman!
+    let t1 = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 1200,
+            foreground_hwnd: win.hwnd,
+            cursor_pos: PointI32::new(300, 300),
+            sampled_at_ms: 10_200,
+        },
+        &target,
+    );
+    assert!(matches!(
+        t1.as_slice(),
+        [PreemptionTransition::PausedByHuman { .. }]
+    ));
+    assert_eq!(
+        engine.get_cursor(&c.cursor_id).unwrap().status,
+        CursorStatus::PausedByHuman
+    );
+
+    // Actions are rejected while paused by human.
+    let click = InputAction::Click {
+        x: 50,
+        y: 50,
+        button: MouseButton::Left,
+    };
+    assert!(matches!(
+        engine.authorize_action("agent-h", &c.cursor_id, &win, &click, None),
+        Err(CoreError::PausedByHuman { .. })
+    ));
+
+    // Human switches focus away and stays idle for >= 500ms -> AutoResumed!
+    let t2 = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 1200,
+            foreground_hwnd: 0x9999,
+            cursor_pos: PointI32::new(300, 300),
+            sampled_at_ms: 10_800,
+        },
+        &target,
+    );
+    assert!(matches!(
+        t2.as_slice(),
+        [PreemptionTransition::AutoResumed { .. }]
+    ));
+    assert!(engine
+        .authorize_action("agent-h", &c.cursor_id, &win, &click, None)
+        .is_ok());
+
+    // Switch to ExplicitResume -> does NOT auto-resume after idle; requires resume_agent.
+    engine.set_agent_resume_policy("agent-h", ResumePolicy::ExplicitResume);
+    let _ = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 2000,
+            foreground_hwnd: win.hwnd,
+            cursor_pos: PointI32::new(320, 320),
+            sampled_at_ms: 12_000,
+        },
+        &target,
+    );
+    let still_paused = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 2000,
+            foreground_hwnd: 0x9999,
+            cursor_pos: PointI32::new(320, 320),
+            sampled_at_ms: 20_000,
+        },
+        &target,
+    );
+    assert!(still_paused.is_empty());
+    assert!(matches!(
+        engine.authorize_action("agent-h", &c.cursor_id, &win, &click, None),
+        Err(CoreError::PausedByHuman { .. })
+    ));
+    engine.resume_agent("agent-h").unwrap();
+    assert!(engine
+        .authorize_action("agent-h", &c.cursor_id, &win, &click, None)
+        .is_ok());
+
+    // Abort policy transitions cursor to Stopped immediately.
+    engine.set_agent_resume_policy("agent-h", ResumePolicy::Abort);
+    let t_abort = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 3000,
+            foreground_hwnd: win.hwnd,
+            cursor_pos: PointI32::new(340, 340),
+            sampled_at_ms: 21_000,
+        },
+        &target,
+    );
+    assert!(matches!(
+        t_abort.as_slice(),
+        [PreemptionTransition::AbortedByHuman { .. }]
+    ));
+    assert_eq!(
+        engine.get_cursor(&c.cursor_id).unwrap().status,
+        CursorStatus::Stopped
+    );
+}
+
+#[test]
+fn dialog_inheritance_opt_in_and_denies_elevated_and_system_dialogs() {
+    let mut engine = EngineState::new(OperationMode::StrictIsolated);
+    let parent = sample_window(0x1000, 88, 5000, "myapp.exe");
+    let child_win = sample_window(0x1001, 88, 5000, "myapp.exe");
+    let elev_win = sample_window(0x1002, 88, 5000, "myapp.exe");
+    let uac_win = sample_window(0x1003, 99, 5001, "consent.exe");
+
+    let c = engine.create_cursor("agent-d", None, None, None).unwrap();
+    engine
+        .acquire_window("agent-d", &parent, Some(&c.cursor_id))
+        .unwrap();
+
+    let owned_dialog = DialogInfo {
+        window_id: child_win.window_id,
+        canonical_id: child_win.canonical_id.clone(),
+        owner_window_id: Some(parent.window_id),
+        pid: parent.pid,
+        app_name: "myapp.exe".into(),
+        title: "Confirm Save".into(),
+        class_name: "#32770".into(),
+        kind: DialogKind::ConfirmDialog,
+        is_elevated: Some(false),
+        is_system_dialog: false,
+        eligible_for_inheritance: true,
+        denial_reason: None,
+    };
+
+    // Disabled by default -> denied.
+    assert!(matches!(
+        engine.inherit_dialog("agent-d", parent.window_id, &owned_dialog, &child_win, None),
+        Err(CoreError::DialogInheritanceDenied { .. })
+    ));
+
+    // Opt-in enabled -> non-elevated owned dialog succeeds.
+    engine.set_dialog_policy(DialogInheritancePolicy {
+        enabled: true,
+        allow_owned_dialogs: true,
+        allow_popup_menus: true,
+    });
+    engine
+        .inherit_dialog("agent-d", parent.window_id, &owned_dialog, &child_win, None)
+        .unwrap();
+    assert_eq!(engine.owner_of(child_win.window_id), Some("agent-d"));
+
+    // Elevated dialog MUST NEVER auto-inherit even when policy is enabled (FR-015).
+    let elevated_dialog = DialogInfo {
+        window_id: elev_win.window_id,
+        canonical_id: elev_win.canonical_id.clone(),
+        owner_window_id: Some(parent.window_id),
+        pid: parent.pid,
+        app_name: "myapp.exe".into(),
+        title: "Admin Settings".into(),
+        class_name: "#32770".into(),
+        kind: DialogKind::ElevatedOrSystem,
+        is_elevated: Some(true),
+        is_system_dialog: true,
+        eligible_for_inheritance: false,
+        denial_reason: None,
+    };
+    assert!(matches!(
+        engine.inherit_dialog("agent-d", parent.window_id, &elevated_dialog, &elev_win, None),
+        Err(CoreError::DialogInheritanceDenied { .. })
+    ));
+
+    // UAC / system consent.exe dialog MUST NEVER auto-inherit.
+    let uac_dialog = DialogInfo {
+        window_id: uac_win.window_id,
+        canonical_id: uac_win.canonical_id.clone(),
+        owner_window_id: Some(parent.window_id),
+        pid: uac_win.pid,
+        app_name: "consent.exe".into(),
+        title: "User Account Control".into(),
+        class_name: "#32770".into(),
+        kind: DialogKind::ConfirmDialog,
+        is_elevated: Some(false),
+        is_system_dialog: false,
+        eligible_for_inheritance: false,
+        denial_reason: None,
+    };
+    assert!(matches!(
+        engine.inherit_dialog("agent-d", parent.window_id, &uac_dialog, &uac_win, None),
+        Err(CoreError::DialogInheritanceDenied { .. })
+    ));
+}
+
+#[test]
+fn abnormal_exit_closed_window_cleanup_and_lease_expiry() {
+    let mut engine = EngineState::new(OperationMode::StrictIsolated);
+    let win = sample_window(0x700, 33, 9999, "app.exe");
+    let c = engine.create_cursor("agent-x", None, None, None).unwrap();
+    engine
+        .acquire_window("agent-x", &win, Some(&c.cursor_id))
+        .unwrap();
+    engine
+        .acquire_resource(
+            "agent-x",
+            ResourceKind::AppSession {
+                app_name: "app.exe".into(),
+            },
+            LockMode::ExclusiveWrite,
+        )
+        .unwrap();
+    engine.apply_cursor_update(
+        &c.cursor_id,
+        None,
+        &InputAction::MouseDown {
+            x: 20,
+            y: 20,
+            button: MouseButton::Left,
+        },
+        "drag",
+    );
+
+    // Closed window mid-drag releases window lock & held button/drag state.
+    let win_rels = engine.cleanup_closed_window(win.window_id);
+    assert_eq!(win_rels.len(), 1);
+    assert_eq!(win_rels[0].pressed_buttons, vec![MouseButton::Left]);
+    assert_eq!(engine.owner_of(win.window_id), None);
+
+    // Abnormal agent exit releases remaining locks & destroys cursor.
+    let _ = engine.cleanup_agent("agent-x", "disconnect");
+    assert!(engine.cursors().is_empty());
+    assert!(engine.list_locks().is_empty());
+
+    let evs = engine.events_since(None, 100);
+    assert!(evs
+        .iter()
+        .any(|e| matches!(e.event, EngineEvent::TaskStopped { .. })));
+
+    // Lease expiry cleans up stale agents automatically.
+    let c2 = engine.create_cursor("agent-stale", None, None, None).unwrap();
+    engine
+        .acquire_window("agent-stale", &win, Some(&c2.cursor_id))
+        .unwrap();
+    let future_ms = EngineState::now_ms() + 120_000;
+    let expired = engine.expire_stale_agents(future_ms, 60_000);
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].0, "agent-stale");
+    assert!(engine.list_locks().is_empty());
 }

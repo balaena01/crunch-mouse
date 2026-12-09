@@ -1,9 +1,11 @@
+use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crunch_mouse_core::{
-    CaptureStatus, CaptureTarget, CoordinateSpace, CoreError, ElementAction, InputAction,
-    MouseButton, OperationMode, PointF64, WindowId,
+    CaptureStatus, CaptureTarget, CoordinateSpace, CoreError, DialogInheritancePolicy,
+    ElementAction, HumanActivitySample, InputAction, LockMode, LockWaitPolicy, MouseButton,
+    OperationMode, PointF64, PointI32, ResourceKind, ResumePolicy, VerificationStatus, WindowId,
 };
 use crunch_mouse_win32::{
     get_foreground_hwnd, CaptureOptions, RuntimeConfig, TestOccluderWindow, TestWin32App,
@@ -16,6 +18,7 @@ fn win32_background_input_uia_capture_and_non_interference() {
         mode: OperationMode::StrictIsolated,
         enable_overlay: true,
         enable_hotkey: false,
+        enable_human_monitor: false,
         ..Default::default()
     });
 
@@ -276,4 +279,294 @@ fn win32_background_input_uia_capture_and_non_interference() {
         false,
     );
     assert!(matches!(blocked, Err(CoreError::EmergencyStopActive { .. })));
+}
+
+#[test]
+fn phase2_four_agents_concurrent_windows_and_lock_contention() {
+    let runtime = Arc::new(Win32Runtime::new(RuntimeConfig {
+        mode: OperationMode::StrictIsolated,
+        enable_overlay: false,
+        enable_hotkey: false,
+        enable_human_monitor: false,
+        ..Default::default()
+    }));
+
+    let mut apps = Vec::new();
+    let mut wids = Vec::new();
+    let mut cids = Vec::new();
+    for i in 0..4 {
+        let app = TestWin32App::spawn(
+            &format!("crunch-mouse Parallel {i}"),
+            120 + (i % 2) * 380,
+            120 + (i / 2) * 300,
+            340,
+            260,
+        )
+        .expect("spawn parallel app");
+        let wid = app.window_id().unwrap();
+        let aid = format!("par-{i}");
+        let c = runtime.create_cursor(&aid, None, None, None).unwrap();
+        runtime
+            .acquire_window(&aid, wid, Some(&c.cursor_id))
+            .unwrap();
+        apps.push(app);
+        wids.push(wid);
+        cids.push(c.cursor_id);
+    }
+
+    // Two agents competing for the same exclusive window lock -> rejected.
+    assert!(matches!(
+        runtime.acquire_window("par-1", wids[0], Some(&cids[1])),
+        Err(CoreError::WindowAlreadyOwned { .. })
+    ));
+
+    // Concurrent SharedRead on a shared DisplayConfiguration resource is allowed.
+    let shared_res = ResourceKind::DisplayConfiguration;
+    runtime
+        .acquire_resource("par-0", shared_res.clone(), LockMode::SharedRead, LockWaitPolicy::FailFast)
+        .unwrap();
+    runtime
+        .acquire_resource("par-1", shared_res.clone(), LockMode::SharedRead, LockWaitPolicy::FailFast)
+        .unwrap();
+
+    // 4 agents concurrently operate their 4 independent windows!
+    let mut handles = Vec::new();
+    for i in 0..4 {
+        let rt = Arc::clone(&runtime);
+        let aid = format!("par-{i}");
+        let cid = cids[i].clone();
+        let wid = wids[i];
+        handles.push(thread::spawn(move || {
+            for k in 0..8 {
+                rt.execute_action(
+                    &aid,
+                    &cid,
+                    wid,
+                    InputAction::Click {
+                        x: 80 + k * 5,
+                        y: 195,
+                        button: MouseButton::Left,
+                    },
+                    None,
+                    false,
+                )
+                .unwrap();
+            }
+            rt.execute_action(
+                &aid,
+                &cid,
+                wid,
+                InputAction::TypeText {
+                    text: format!("Agent{i}-日本語"),
+                    sensitive: false,
+                },
+                None,
+                false,
+            )
+            .unwrap();
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    thread::sleep(Duration::from_millis(60));
+
+    let fg = get_foreground_hwnd();
+    for (i, app) in apps.iter().enumerate() {
+        assert_ne!(fg, app.hwnd(), "concurrent agent must never steal focus");
+        let snap = app.snapshot();
+        assert!(snap.left_clicks >= 8, "agent {i} clicks delivered");
+        assert!(snap.edit_text.contains(&format!("Agent{i}-日本語")));
+    }
+}
+
+#[test]
+fn phase2_human_preemption_dialog_inheritance_target_close_and_wgc_pool() {
+    let scratch_log = std::env::var("CRUNCH_SCRATCH")
+        .map(|s| std::path::PathBuf::from(s).join("phase2_test_audit.jsonl"))
+        .unwrap_or_else(|_| std::env::temp_dir().join("crunch_mouse_phase2_audit.jsonl"));
+    let _ = std::fs::remove_file(&scratch_log);
+
+    let runtime = Win32Runtime::new(RuntimeConfig {
+        mode: OperationMode::StrictIsolated,
+        enable_overlay: false,
+        enable_hotkey: false,
+        enable_human_monitor: false,
+        default_resume_policy: ResumePolicy::AutoAfterIdleMs { idle_ms: 400 },
+        audit_log_path: Some(scratch_log.clone()),
+        ..Default::default()
+    });
+
+    let mut app = TestWin32App::spawn("crunch-mouse P2 Lifecycle", 160, 160, 440, 360)
+        .expect("spawn test app");
+    let win = app.window_info().unwrap();
+    let wid = win.window_id;
+    let c = runtime.create_cursor("p2-agent", None, None, None).unwrap();
+    runtime
+        .acquire_window("p2-agent", wid, Some(&c.cursor_id))
+        .unwrap();
+
+    // 1. Pooled WGC capture: cold vs warm.
+    let t_cold = Instant::now();
+    let c1 = runtime
+        .screenshot(
+            "p2-agent",
+            Some(&c.cursor_id),
+            Some(wid),
+            CaptureTarget::Window,
+            CaptureOptions::default(),
+        )
+        .unwrap();
+    let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+    assert!(matches!(c1.status, CaptureStatus::Captured { .. }));
+    assert!(runtime.wgc_pool_active_sessions() >= 1);
+
+    let t_warm = Instant::now();
+    let c2 = runtime
+        .screenshot(
+            "p2-agent",
+            Some(&c.cursor_id),
+            Some(wid),
+            CaptureTarget::Window,
+            CaptureOptions::default(),
+        )
+        .unwrap();
+    let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
+    assert!(matches!(c2.status, CaptureStatus::Captured { ref method } if method.contains("pooled") || method.contains("print_window")));
+    assert!(warm_ms < cold_ms + 50.0, "warm capture ({warm_ms}ms) should be fast vs cold ({cold_ms}ms)");
+
+    // 2. Action outcome verification (FR-012): real change -> Verified, no-op -> Unverified.
+    let real_out = runtime
+        .execute_action(
+            "p2-agent",
+            &c.cursor_id,
+            wid,
+            InputAction::TypeText {
+                text: "VerifiedSecretTest".into(),
+                sensitive: true,
+            },
+            None,
+            true,
+        )
+        .unwrap();
+    assert!(
+        matches!(real_out.verification, VerificationStatus::Verified { .. }),
+        "expected Verified on real text change, got {:?}",
+        real_out.verification
+    );
+
+    let noop_out = runtime
+        .execute_action(
+            "p2-agent",
+            &c.cursor_id,
+            wid,
+            InputAction::Move { x: 80, y: 200 },
+            None,
+            true,
+        )
+        .unwrap();
+    assert!(
+        matches!(noop_out.verification, VerificationStatus::Unverified { .. }),
+        "expected Unverified on no-op move, got {:?}",
+        noop_out.verification
+    );
+
+    // Confirm JSONL audit log wrote [REDACTED] and NEVER the sensitive plaintext.
+    let audit_raw = std::fs::read_to_string(&scratch_log).expect("read jsonl audit log");
+    assert!(audit_raw.contains("[REDACTED]"));
+    assert!(!audit_raw.contains("VerifiedSecretTest"));
+    let _ = std::fs::remove_file(&scratch_log);
+
+    // 3. Owned dialog discovery & opt-in inheritance (FR-015).
+    let dlg = app.spawn_owned_dialog("Confirm Action").unwrap();
+    let dlg_wid = dlg.window_id().unwrap();
+    let dialogs_disabled = runtime.list_dialogs(wid).unwrap();
+    let found = dialogs_disabled
+        .iter()
+        .find(|d| d.window_id == dlg_wid)
+        .expect("owned dialog discovered");
+    assert!(!found.eligible_for_inheritance, "disabled by default");
+    assert!(matches!(
+        runtime.inherit_dialog("p2-agent", wid, dlg_wid, None),
+        Err(CoreError::DialogInheritanceDenied { .. })
+    ));
+
+    runtime.set_dialog_policy(DialogInheritancePolicy {
+        enabled: true,
+        allow_owned_dialogs: true,
+        allow_popup_menus: true,
+    });
+    let inherited = runtime
+        .inherit_dialog("p2-agent", wid, dlg_wid, None)
+        .unwrap();
+    assert_eq!(inherited.owner_agent.as_deref(), Some("p2-agent"));
+    drop(dlg);
+
+    // 4. Deterministic human preemption -> PausedByHuman -> AutoAfterIdleMs resume (FR-018).
+    runtime.inject_human_sample(HumanActivitySample {
+        last_input_tick_ms: 100,
+        foreground_hwnd: 0,
+        cursor_pos: PointI32::new(0, 0),
+        sampled_at_ms: 1000,
+    });
+    runtime.inject_human_sample(HumanActivitySample {
+        last_input_tick_ms: 200,
+        foreground_hwnd: win.hwnd,
+        cursor_pos: PointI32::new(win.window_rect.left + 50, win.window_rect.top + 50),
+        sampled_at_ms: 1100,
+    });
+    assert!(matches!(
+        runtime.execute_action(
+            "p2-agent",
+            &c.cursor_id,
+            wid,
+            InputAction::Move { x: 40, y: 200 },
+            None,
+            false
+        ),
+        Err(CoreError::PausedByHuman { .. })
+    ));
+    runtime.inject_human_sample(HumanActivitySample {
+        last_input_tick_ms: 200,
+        foreground_hwnd: 0,
+        cursor_pos: PointI32::new(win.window_rect.left + 50, win.window_rect.top + 50),
+        sampled_at_ms: 1700,
+    });
+    assert!(runtime
+        .execute_action(
+            "p2-agent",
+            &c.cursor_id,
+            wid,
+            InputAction::MouseDown {
+                x: 100,
+                y: 200,
+                button: MouseButton::Left
+            },
+            None,
+            false
+        )
+        .is_ok());
+
+    // 5. Target window terminates mid-drag -> next call detects closure & cleans up locks/buttons (FR-019).
+    app.close_now();
+    let res_closed = runtime.execute_action(
+        "p2-agent",
+        &c.cursor_id,
+        wid,
+        InputAction::Move { x: 120, y: 210 },
+        None,
+        false,
+    );
+    assert!(matches!(res_closed, Err(CoreError::WindowNotFound { .. })));
+    let st = runtime.get_state();
+    assert!(
+        !st.window_owners.iter().any(|(w, _)| *w == wid),
+        "closed window ownership must be released"
+    );
+    let cur_after = st
+        .cursors
+        .iter()
+        .find(|cur| cur.cursor_id == c.cursor_id)
+        .unwrap();
+    assert!(!cur_after.buttons.any_pressed(), "held mouse button must be cleared");
 }

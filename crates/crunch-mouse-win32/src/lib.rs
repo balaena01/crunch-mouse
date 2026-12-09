@@ -1,6 +1,9 @@
 pub mod capture;
+pub mod capture_pool;
+pub mod dialog;
 pub mod dpi;
 pub mod hotkey;
+pub mod human_monitor;
 pub mod overlay;
 pub mod runtime;
 pub mod test_app;
@@ -9,13 +12,16 @@ pub mod win32_input;
 pub mod window_discovery;
 
 pub use capture::{capture_target, CaptureOptions};
+pub use capture_pool::WgcSessionPool;
+pub use dialog::discover_owned_dialogs;
 pub use dpi::{init_dpi_awareness, list_monitors, monitor_for_window, window_dpi};
 pub use hotkey::{
     clear_ctrl_c_handler, install_ctrl_c_handler, EmergencyStopHotkey, HotkeyConfig,
 };
+pub use human_monitor::{sample_human_activity, HumanPriorityMonitor};
 pub use overlay::{OverlayManager, OverlayStats};
 pub use runtime::{RuntimeConfig, Win32Runtime};
-pub use test_app::{TestAppSnapshot, TestOccluderWindow, TestWin32App};
+pub use test_app::{TestAppSnapshot, TestOccluderWindow, TestOwnedDialog, TestWin32App};
 pub use uia::UiAutomationBackend;
 pub use win32_input::Win32MessageBackend;
 pub use window_discovery::{

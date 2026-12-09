@@ -165,6 +165,58 @@ impl UiAutomationBackend {
         Some(hash)
     }
 
+    /// Checks whether a specific UI element is marked `IsPassword` by UI Automation (FR-029/030).
+    pub fn is_password_element(window: &WindowInfo, element_id: &str) -> bool {
+        let Ok((_guard, uia)) = Self::create_uia() else {
+            return false;
+        };
+        let Ok(el) = Self::locate_element(&uia, window, element_id) else {
+            return false;
+        };
+        unsafe { el.CurrentIsPassword() }
+            .map(|b| b.as_bool())
+            .unwrap_or(false)
+    }
+
+    /// Checks whether any visible Edit control in `window` is a password field (`IsPassword == true`).
+    pub fn window_has_password_edit(window: &WindowInfo) -> bool {
+        let Ok((_guard, uia)) = Self::create_uia() else {
+            return false;
+        };
+        let hwnd = u64_to_hwnd(window.hwnd);
+        let Ok(root) = (unsafe { uia.ElementFromHandle(hwnd) }) else {
+            return false;
+        };
+        let Ok(walker) = (unsafe { uia.ControlViewWalker() }) else {
+            return false;
+        };
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(root);
+        let mut visited = 0usize;
+        while let Some(el) = queue.pop_front() {
+            visited += 1;
+            if visited > 128 {
+                break;
+            }
+            if unsafe { el.CurrentIsPassword() }
+                .map(|b| b.as_bool())
+                .unwrap_or(false)
+            {
+                return true;
+            }
+            if let Ok(mut child) = unsafe { walker.GetFirstChildElement(&el) } {
+                loop {
+                    queue.push_back(child.clone());
+                    match unsafe { walker.GetNextSiblingElement(&child) } {
+                        Ok(next) => child = next,
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_node(
         walker: &IUIAutomationTreeWalker,

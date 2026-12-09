@@ -9,4 +9,5 @@ description = "Windows native Win32/WinRT/COM backends for crunch-mouse"
 crunch-mouse-core.workspace = true
 png.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 windows.workspace = true

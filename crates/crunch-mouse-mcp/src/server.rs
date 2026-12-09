@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -78,24 +79,44 @@ fn jsonrpc_error(id: Value, code: i32, message: &str) -> Value {
 }
 
 /// Runs the MCP JSON-RPC 2.0 server over any `BufRead` / `Write` pair (stdio or in-memory test streams).
+///
+/// Tracks every `agent_id` created/used during this stdio session and automatically invokes
+/// `runtime.cleanup_agent(..., "mcp_stdio_disconnect")` on EOF or disconnect so no locks,
+/// cursors, or held mouse/key states ever leak (FR-019).
 pub fn serve_stdio<R: BufRead, W: Write>(
     runtime: &Win32Runtime,
     mut reader: R,
     mut writer: W,
 ) -> std::io::Result<()> {
+    let mut session_agents: HashSet<String> = HashSet::new();
     let mut line = String::new();
-    loop {
+    let io_res = loop {
         line.clear();
-        let n = reader.read_line(&mut line)?;
+        let n = match reader.read_line(&mut line) {
+            Ok(n) => n,
+            Err(e) => break Err(e),
+        };
         if n == 0 {
-            break; // EOF
+            break Ok(()); // EOF -> client disconnected
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         let response = match serde_json::from_str::<Value>(trimmed) {
-            Ok(msg) => handle_jsonrpc_message(runtime, &msg),
+            Ok(msg) => {
+                if msg.get("method").and_then(Value::as_str) == Some("tools/call") {
+                    if let Some(aid) = msg
+                        .get("params")
+                        .and_then(|p| p.get("arguments"))
+                        .and_then(|a| a.get("agent_id"))
+                        .and_then(Value::as_str)
+                    {
+                        session_agents.insert(aid.to_string());
+                    }
+                }
+                handle_jsonrpc_message(runtime, &msg)
+            }
             Err(err) => Some(jsonrpc_error(
                 Value::Null,
                 -32700,
@@ -103,11 +124,18 @@ pub fn serve_stdio<R: BufRead, W: Write>(
             )),
         };
         if let Some(resp) = response {
-            writeln!(writer, "{resp}")?;
-            writer.flush()?;
+            if let Err(e) = writeln!(writer, "{resp}").and_then(|()| writer.flush()) {
+                break Err(e);
+            }
         }
+    };
+
+    // Abnormal-exit / disconnect resource cleanup (FR-019).
+    for agent_id in session_agents {
+        runtime.cleanup_agent(&agent_id, "mcp_stdio_disconnect");
     }
-    Ok(())
+
+    io_res
 }
 
 /// Loopback-only (`127.0.0.1`) HTTP JSON-RPC 2.0 listener with mandatory Bearer auth (FR-028).

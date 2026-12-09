@@ -5,16 +5,12 @@ use std::thread;
 use std::time::Duration;
 
 use crunch_mouse_core::OperationMode;
-use crunch_mouse_mcp::{serve_stdio, spawn_loopback_http};
+use crunch_mouse_mcp::{handle_jsonrpc_message, serve_stdio, spawn_loopback_http};
 use crunch_mouse_win32::{RuntimeConfig, TestWin32App, Win32Runtime};
 use serde_json::{json, Value};
 
-fn rpc_roundtrip(runtime: &Win32Runtime, req: Value) -> Value {
-    let input = format!("{req}\n");
-    let mut output = Vec::new();
-    serve_stdio(runtime, BufReader::new(Cursor::new(input)), &mut output).unwrap();
-    let out_str = String::from_utf8(output).unwrap();
-    serde_json::from_str(out_str.trim()).expect("valid JSON-RPC response")
+fn rpc_call(runtime: &Win32Runtime, req: Value) -> Value {
+    handle_jsonrpc_message(runtime, &req).expect("JSON-RPC response")
 }
 
 fn parse_tool_json(resp: &Value) -> Value {
@@ -30,42 +26,43 @@ fn mcp_stdio_end_to_end_lifecycle_and_safety_guards() {
         mode: OperationMode::StrictIsolated,
         enable_overlay: false,
         enable_hotkey: false,
+        enable_human_monitor: false,
         ..Default::default()
     });
     let app =
         TestWin32App::spawn("crunch-mouse MCP E2E Target", 180, 160, 440, 360).expect("spawn app");
     let wid_str = app.window_id().unwrap().canonical();
 
-    // 1. initialize & tools/list
-    let init = rpc_roundtrip(
+    // 1. initialize & tools/list (19 Phase 1 + 7 Phase 2 = 26 tools)
+    let init = rpc_call(
         &runtime,
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
     );
     assert_eq!(init["result"]["serverInfo"]["name"], "crunch-mouse");
 
-    let list_tools = rpc_roundtrip(
+    let list_tools = rpc_call(
         &runtime,
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
     );
     let tools = list_tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 19, "must expose all 19 Phase 1 MCP tools");
+    assert_eq!(tools.len(), 26, "must expose all 19 Phase 1 + 7 Phase 2 MCP tools");
 
     // 2. list_windows & get_capabilities
-    let list_w = rpc_roundtrip(
+    let list_w = rpc_call(
         &runtime,
         json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_windows", "arguments": {}}}),
     );
     let list_w_body = parse_tool_json(&list_w);
     assert_eq!(list_w_body["untrusted_external_data"], true);
 
-    let caps = rpc_roundtrip(
+    let caps = rpc_call(
         &runtime,
         json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "get_capabilities", "arguments": {"window_id": wid_str}}}),
     );
     assert_eq!(parse_tool_json(&caps)["mode"], "STRICT_ISOLATED");
 
     // 3. create_cursor
-    let cur_resp = rpc_roundtrip(
+    let cur_resp = rpc_call(
         &runtime,
         json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "create_cursor", "arguments": {"agent_id": "mcp-agent", "color": "#00B4FF"}}}),
     );
@@ -75,7 +72,7 @@ fn mcp_stdio_end_to_end_lifecycle_and_safety_guards() {
         .to_string();
 
     // 4. click BEFORE acquire_window MUST be denied (isError: true).
-    let denied_click = rpc_roundtrip(
+    let denied_click = rpc_call(
         &runtime,
         json!({
             "jsonrpc": "2.0", "id": 6, "method": "tools/call",
@@ -91,7 +88,7 @@ fn mcp_stdio_end_to_end_lifecycle_and_safety_guards() {
     assert_eq!(denied_click["result"]["isError"], true);
 
     // 5. acquire_window -> screenshot -> valid click -> move window -> stale snapshot click denied!
-    let acq = rpc_roundtrip(
+    let acq = rpc_call(
         &runtime,
         json!({
             "jsonrpc": "2.0", "id": 7, "method": "tools/call",
@@ -100,7 +97,7 @@ fn mcp_stdio_end_to_end_lifecycle_and_safety_guards() {
     );
     assert_eq!(parse_tool_json(&acq)["acquired"], true);
 
-    let shot = rpc_roundtrip(
+    let shot = rpc_call(
         &runtime,
         json!({
             "jsonrpc": "2.0", "id": 8, "method": "tools/call",
@@ -116,7 +113,7 @@ fn mcp_stdio_end_to_end_lifecycle_and_safety_guards() {
         .unwrap()
         .to_string();
 
-    let ok_click = rpc_roundtrip(
+    let ok_click = rpc_call(
         &runtime,
         json!({
             "jsonrpc": "2.0", "id": 9, "method": "tools/call",
@@ -133,7 +130,7 @@ fn mcp_stdio_end_to_end_lifecycle_and_safety_guards() {
 
     // Move window -> clicking with old snapshot_id MUST be rejected!
     app.move_and_resize(210, 190, 460, 380);
-    let stale_click = rpc_roundtrip(
+    let stale_click = rpc_call(
         &runtime,
         json!({
             "jsonrpc": "2.0", "id": 10, "method": "tools/call",
@@ -147,15 +144,13 @@ fn mcp_stdio_end_to_end_lifecycle_and_safety_guards() {
         }),
     );
     assert_eq!(stale_click["result"]["isError"], true);
-    assert!(
-        parse_tool_json(&stale_click)["error"]
-            .as_str()
-            .unwrap()
-            .contains("stale")
-    );
+    assert!(parse_tool_json(&stale_click)["error"]
+        .as_str()
+        .unwrap()
+        .contains("stale"));
 
-    // 6. type_text Japanese + get_ui_tree + invoke_element
-    let typed = rpc_roundtrip(
+    // 6. type_text Japanese + sensitive redaction check via get_audit_log
+    let typed = rpc_call(
         &runtime,
         json!({
             "jsonrpc": "2.0", "id": 11, "method": "tools/call",
@@ -163,7 +158,7 @@ fn mcp_stdio_end_to_end_lifecycle_and_safety_guards() {
                 "name": "type_text",
                 "arguments": {
                     "agent_id": "mcp-agent", "cursor_id": cursor_id, "window_id": wid_str,
-                    "text": "MCP日本語OK"
+                    "text": "MCP日本語OK", "sensitive": true, "verify": true
                 }
             }
         }),
@@ -172,7 +167,48 @@ fn mcp_stdio_end_to_end_lifecycle_and_safety_guards() {
     thread::sleep(Duration::from_millis(40));
     assert!(app.edit_text().contains("MCP日本語OK"));
 
-    let ui_tree = rpc_roundtrip(
+    // Phase 2 MCP tools: get_audit_log, get_events, get_locks, acquire_resource, set_resume_policy, list_dialogs
+    let audit = rpc_call(
+        &runtime,
+        json!({"jsonrpc": "2.0", "id": 110, "method": "tools/call", "params": {"name": "get_audit_log", "arguments": {"limit": 20}}}),
+    );
+    let audit_str = audit["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(audit_str.contains("[REDACTED]"));
+    assert!(!audit_str.contains("MCP日本語OK"));
+
+    let events = rpc_call(
+        &runtime,
+        json!({"jsonrpc": "2.0", "id": 111, "method": "tools/call", "params": {"name": "get_events", "arguments": {"limit": 50}}}),
+    );
+    assert!(parse_tool_json(&events)["count"].as_u64().unwrap() > 0);
+
+    // STRICT_ISOLATED rejects physical_input lock via acquire_resource.
+    let phys_denied = rpc_call(
+        &runtime,
+        json!({"jsonrpc": "2.0", "id": 112, "method": "tools/call", "params": {"name": "acquire_resource", "arguments": {"agent_id": "mcp-agent", "resource_kind": "physical_input"}}}),
+    );
+    assert_eq!(phys_denied["result"]["isError"], true);
+
+    let locks = rpc_call(
+        &runtime,
+        json!({"jsonrpc": "2.0", "id": 113, "method": "tools/call", "params": {"name": "get_locks", "arguments": {}}}),
+    );
+    assert!(parse_tool_json(&locks)["count"].as_u64().unwrap() >= 1);
+
+    let pol = rpc_call(
+        &runtime,
+        json!({"jsonrpc": "2.0", "id": 114, "method": "tools/call", "params": {"name": "set_resume_policy", "arguments": {"agent_id": "mcp-agent", "policy": "explicit_resume"}}}),
+    );
+    assert!(pol["result"]["isError"].is_null());
+
+    let dlgs = rpc_call(
+        &runtime,
+        json!({"jsonrpc": "2.0", "id": 115, "method": "tools/call", "params": {"name": "list_dialogs", "arguments": {"parent_window_id": wid_str}}}),
+    );
+    assert_eq!(parse_tool_json(&dlgs)["untrusted_external_data"], true);
+
+    // 7. get_ui_tree + invoke_element
+    let ui_tree = rpc_call(
         &runtime,
         json!({
             "jsonrpc": "2.0", "id": 12, "method": "tools/call",
@@ -181,7 +217,7 @@ fn mcp_stdio_end_to_end_lifecycle_and_safety_guards() {
     );
     assert_eq!(parse_tool_json(&ui_tree)["untrusted_external_data"], true);
 
-    let inv = rpc_roundtrip(
+    let inv = rpc_call(
         &runtime,
         json!({
             "jsonrpc": "2.0", "id": 13, "method": "tools/call",
@@ -190,48 +226,79 @@ fn mcp_stdio_end_to_end_lifecycle_and_safety_guards() {
     );
     assert!(inv["result"]["isError"].is_null());
 
-    // 7. pause -> action blocked -> resume -> emergency_stop -> action blocked
-    rpc_roundtrip(
+    // 8. pause -> action blocked -> resume -> emergency_stop -> action blocked
+    rpc_call(
         &runtime,
         json!({"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "pause", "arguments": {"agent_id": "mcp-agent"}}}),
     );
-    let paused_mv = rpc_roundtrip(
+    let paused_mv = rpc_call(
         &runtime,
         json!({"jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": {"name": "move", "arguments": {"agent_id": "mcp-agent", "cursor_id": cursor_id, "window_id": wid_str, "x": 50, "y": 50}}}),
     );
     assert_eq!(paused_mv["result"]["isError"], true);
 
-    rpc_roundtrip(
+    rpc_call(
         &runtime,
         json!({"jsonrpc": "2.0", "id": 16, "method": "tools/call", "params": {"name": "resume", "arguments": {"agent_id": "mcp-agent"}}}),
     );
-    let stop = rpc_roundtrip(
+    let stop = rpc_call(
         &runtime,
         json!({"jsonrpc": "2.0", "id": 17, "method": "tools/call", "params": {"name": "emergency_stop", "arguments": {"reason": "mcp e2e test"}}}),
     );
     assert_eq!(parse_tool_json(&stop)["emergency_stopped"], true);
 
-    let blocked_after_stop = rpc_roundtrip(
+    let blocked_after_stop = rpc_call(
         &runtime,
         json!({"jsonrpc": "2.0", "id": 18, "method": "tools/call", "params": {"name": "move", "arguments": {"agent_id": "mcp-agent", "cursor_id": cursor_id, "window_id": wid_str, "x": 50, "y": 50}}}),
     );
     assert_eq!(blocked_after_stop["result"]["isError"], true);
 
-    // 8. get_state, release_window, destroy_cursor
-    let state = rpc_roundtrip(
+    // 9. get_state, release_window, destroy_cursor
+    let state = rpc_call(
         &runtime,
         json!({"jsonrpc": "2.0", "id": 19, "method": "tools/call", "params": {"name": "get_state", "arguments": {}}}),
     );
     assert_eq!(parse_tool_json(&state)["state"]["emergency_stopped"], true);
 
-    rpc_roundtrip(
+    rpc_call(
         &runtime,
         json!({"jsonrpc": "2.0", "id": 20, "method": "tools/call", "params": {"name": "release_window", "arguments": {"agent_id": "mcp-agent", "window_id": wid_str}}}),
     );
-    rpc_roundtrip(
+    rpc_call(
         &runtime,
         json!({"jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": {"name": "destroy_cursor", "arguments": {"cursor_id": cursor_id}}}),
     );
+}
+
+#[test]
+fn mcp_stdio_disconnect_cleans_up_locks_and_cursors() {
+    let runtime = Win32Runtime::new(RuntimeConfig {
+        mode: OperationMode::StrictIsolated,
+        enable_overlay: false,
+        enable_hotkey: false,
+        enable_human_monitor: false,
+        ..Default::default()
+    });
+    let app =
+        TestWin32App::spawn("crunch-mouse MCP Disconnect", 200, 180, 400, 300).expect("spawn app");
+    let wid_str = app.window_id().unwrap().canonical();
+
+    // Simulate an MCP client creating a cursor, acquiring window + resource, then crashing (EOF)!
+    let script = format!(
+        "{}\n{}\n{}\n{}\n",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "create_cursor", "arguments": {"agent_id": "crash-agent"}}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "acquire_window", "arguments": {"agent_id": "crash-agent", "window_id": wid_str}}}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "acquire_resource", "arguments": {"agent_id": "crash-agent", "resource_kind": "app_session", "app_name": "test.exe"}}}),
+    );
+    let mut out = Vec::new();
+    serve_stdio(&runtime, BufReader::new(Cursor::new(script)), &mut out).unwrap();
+
+    // After EOF disconnect, ALL locks, owned windows, and cursors for crash-agent MUST be released!
+    let st = runtime.get_state();
+    assert!(st.cursors.is_empty(), "orphaned cursor must be destroyed on disconnect");
+    assert!(st.window_owners.is_empty(), "window ownership must be released on disconnect");
+    assert!(st.locks.is_empty(), "all resource locks must be released on disconnect");
 }
 
 #[test]
@@ -240,9 +307,9 @@ fn loopback_http_requires_bearer_token_and_binds_localhost() {
         mode: OperationMode::StrictIsolated,
         enable_overlay: false,
         enable_hotkey: false,
+        enable_human_monitor: false,
         ..Default::default()
     }));
-    // Empty token rejected.
     assert!(spawn_loopback_http(Arc::clone(&runtime), 0, "".into()).is_err());
 
     let addr = spawn_loopback_http(Arc::clone(&runtime), 0, "secret-token-xyz".into()).unwrap();
@@ -250,7 +317,6 @@ fn loopback_http_requires_bearer_token_and_binds_localhost() {
 
     let body = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}).to_string();
 
-    // Missing auth header -> 401
     let mut s1 = TcpStream::connect(addr).unwrap();
     write!(
         s1,
@@ -263,7 +329,6 @@ fn loopback_http_requires_bearer_token_and_binds_localhost() {
     s1.read_to_string(&mut r1).unwrap();
     assert!(r1.starts_with("HTTP/1.1 401"));
 
-    // Valid Bearer token -> 200 OK
     let mut s2 = TcpStream::connect(addr).unwrap();
     write!(
         s2,

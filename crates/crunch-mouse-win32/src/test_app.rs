@@ -343,6 +343,19 @@ impl TestWin32App {
         let _ = unsafe { ShowWindow(u64_to_hwnd(self.hwnd), SW_SHOWNOACTIVATE) };
         thread::sleep(Duration::from_millis(60));
     }
+
+    /// Closes this test window immediately (simulates target window terminating mid-operation, FR-019).
+    pub fn close_now(&mut self) {
+        let _ = unsafe { PostMessageW(u64_to_hwnd(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+
+    /// Spawns a non-activating popup dialog owned by this window (`GW_OWNER = self.hwnd`, FR-015).
+    pub fn spawn_owned_dialog(&self, title: &str) -> Result<TestOwnedDialog, String> {
+        TestOwnedDialog::spawn(self.hwnd, title)
+    }
 }
 
 impl Drop for TestWin32App {
@@ -656,5 +669,100 @@ unsafe extern "system" fn occluder_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Non-activating popup dialog owned by a parent `TestWin32App` window (tests FR-015 dialog tracking).
+pub struct TestOwnedDialog {
+    hwnd: u64,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl TestOwnedDialog {
+    pub fn spawn(owner_hwnd: u64, title: &str) -> Result<Self, String> {
+        let title_owned = title.to_string();
+        let (tx, rx) = mpsc::channel::<Result<u64, String>>();
+        let handle = thread::Builder::new()
+            .name("crunch-mouse-test-dialog".into())
+            .spawn(move || {
+                init_dpi_awareness();
+                let class_name: Vec<u16> =
+                    "CrunchMouseTestDialogClass\0".encode_utf16().collect();
+                let hinstance = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(occluder_wnd_proc),
+                    hInstance: hinstance.into(),
+                    lpszClassName: PCWSTR(class_name.as_ptr()),
+                    ..Default::default()
+                };
+                unsafe {
+                    let _ = RegisterClassExW(&wc);
+                }
+                let title_w: Vec<u16> = title_owned.encode_utf16().chain(Some(0)).collect();
+                let hwnd = match unsafe {
+                    CreateWindowExW(
+                        WS_EX_NOACTIVATE,
+                        PCWSTR(class_name.as_ptr()),
+                        PCWSTR(title_w.as_ptr()),
+                        WS_OVERLAPPEDWINDOW,
+                        220,
+                        220,
+                        300,
+                        180,
+                        u64_to_hwnd(owner_hwnd),
+                        None,
+                        hinstance,
+                        None,
+                    )
+                } {
+                    Ok(h) => h,
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("CreateWindowExW dialog failed: {e}")));
+                        return;
+                    }
+                };
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+                let _ = tx.send(Ok(hwnd_to_u64(hwnd)));
+
+                let mut msg = MSG::default();
+                while unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) }.as_bool() {
+                    let _ = unsafe { TranslateMessage(&msg) };
+                    unsafe { DispatchMessageW(&msg) };
+                }
+            })
+            .map_err(|e| format!("failed to spawn dialog thread: {e}"))?;
+
+        let hwnd = rx
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|_| "timed out waiting for owned dialog".to_string())??;
+        thread::sleep(Duration::from_millis(50));
+        Ok(Self {
+            hwnd,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn hwnd(&self) -> u64 {
+        self.hwnd
+    }
+
+    pub fn window_info(&self) -> Option<WindowInfo> {
+        window_info_from_hwnd(u64_to_hwnd(self.hwnd), &|_| None)
+    }
+
+    pub fn window_id(&self) -> Option<WindowId> {
+        self.window_info().map(|w| w.window_id)
+    }
+}
+
+impl Drop for TestOwnedDialog {
+    fn drop(&mut self) {
+        let _ = unsafe { PostMessageW(u64_to_hwnd(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
     }
 }
