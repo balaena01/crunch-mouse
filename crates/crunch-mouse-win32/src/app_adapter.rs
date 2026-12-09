@@ -232,6 +232,7 @@ impl AppAdapter for JsonRpcAppAdapter {
                 modified_clipboard: false,
                 dispatched_to_target: true,
                 may_have_executed: true,
+                focus_warning: None,
             },
             latency_ms,
             diff: None,

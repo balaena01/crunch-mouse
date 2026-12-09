@@ -509,12 +509,14 @@ fn phase2_human_preemption_dialog_inheritance_target_close_and_wgc_pool() {
         last_input_tick_ms: 100,
         foreground_hwnd: 0,
         cursor_pos: PointI32::new(0, 0),
+        cursor_root_hwnd: 0,
         sampled_at_ms: 1000,
     });
     runtime.inject_human_sample(HumanActivitySample {
         last_input_tick_ms: 200,
         foreground_hwnd: win.hwnd,
         cursor_pos: PointI32::new(win.window_rect.left + 50, win.window_rect.top + 50),
+        cursor_root_hwnd: win.hwnd,
         sampled_at_ms: 1100,
     });
     assert!(matches!(
@@ -532,6 +534,7 @@ fn phase2_human_preemption_dialog_inheritance_target_close_and_wgc_pool() {
         last_input_tick_ms: 200,
         foreground_hwnd: 0,
         cursor_pos: PointI32::new(win.window_rect.left + 50, win.window_rect.top + 50),
+        cursor_root_hwnd: 0xDEAD,
         sampled_at_ms: 1700,
     });
     assert!(runtime
@@ -1587,4 +1590,360 @@ fn phase4_vlm_jpeg_crop_diff_overlay_and_replay_visual_and_execute() {
         .any(|s| s.status == ReplayStepStatus::RejectedStale));
 
     let _ = std::fs::remove_file(&scratch_log);
+}
+
+#[test]
+fn human_auto_resume_syncs_lean4_kernel_back_to_active_and_ignores_other_window() {
+    // Enable LIVE HumanPriorityMonitor + LIVE Lean 4 kernel with fast 150ms auto-resume!
+    let runtime = Win32Runtime::new(RuntimeConfig {
+        mode: OperationMode::StrictIsolated,
+        enable_overlay: false,
+        enable_hotkey: false,
+        enable_human_monitor: true,
+        default_resume_policy: ResumePolicy::AutoAfterIdleMs { idle_ms: 150 },
+        ..Default::default()
+    });
+    assert_eq!(runtime.kernel_mode(), KernelMode::Lean4);
+
+    let app = TestWin32App::spawn("crunch-mouse Othello AutoResume", 150, 150, 420, 320)
+        .expect("spawn target");
+    let win = app.window_info().unwrap();
+    let wid = win.window_id;
+    let (cur, _) = runtime
+        .assign_window("othello-ai", wid, Some("game-1".into()), None, None, None, true)
+        .unwrap();
+
+    // 1. Human input on an UNRELATED window (even at overlapping screen coordinates) MUST NOT pause!
+    let other_hwnd = 0xBEEF_0001u64;
+    runtime.inject_human_sample(HumanActivitySample {
+        last_input_tick_ms: 1000,
+        foreground_hwnd: other_hwnd,
+        cursor_pos: PointI32::new(win.window_rect.left + 40, win.window_rect.top + 40),
+        cursor_root_hwnd: other_hwnd,
+        sampled_at_ms: crunch_mouse_core::EngineState::now_ms(),
+    });
+    runtime.inject_human_sample(HumanActivitySample {
+        last_input_tick_ms: 1050,
+        foreground_hwnd: other_hwnd,
+        cursor_pos: PointI32::new(win.window_rect.left + 60, win.window_rect.top + 60),
+        cursor_root_hwnd: other_hwnd,
+        sampled_at_ms: crunch_mouse_core::EngineState::now_ms(),
+    });
+    assert!(
+        runtime
+            .execute_action(
+                "othello-ai",
+                &cur.cursor_id,
+                wid,
+                InputAction::Click {
+                    x: 100,
+                    y: 200,
+                    button: MouseButton::Left,
+                },
+                None,
+                false,
+            )
+            .is_ok(),
+        "unrelated window human clicks must NOT pause background AI"
+    );
+
+    // 2. Human directly touches AI's target window -> BOTH Rust & Lean 4 transition to PausedByHuman.
+    let now = crunch_mouse_core::EngineState::now_ms();
+    runtime.inject_human_sample(HumanActivitySample {
+        last_input_tick_ms: 2000,
+        foreground_hwnd: win.hwnd,
+        cursor_pos: PointI32::new(win.window_rect.left + 80, win.window_rect.top + 80),
+        cursor_root_hwnd: win.hwnd,
+        sampled_at_ms: now,
+    });
+    assert!(matches!(
+        runtime.execute_action(
+            "othello-ai",
+            &cur.cursor_id,
+            wid,
+            InputAction::Move { x: 80, y: 120 },
+            None,
+            false,
+        ),
+        Err(CoreError::PausedByHuman { .. })
+    ));
+
+    // 3. Wait for live HumanPriorityMonitor thread (50ms poll) to auto-resume after 150ms idle!
+    //    CRITICAL REGRESSION CHECK: Lean 4 kernel MUST receive TransitionAgent(Idle) and ACCEPT!
+    thread::sleep(Duration::from_millis(320));
+    let after_resume = runtime.execute_action(
+        "othello-ai",
+        &cur.cursor_id,
+        wid,
+        InputAction::Click {
+            x: 110,
+            y: 210,
+            button: MouseButton::Left,
+        },
+        None,
+        false,
+    );
+    assert!(
+        after_resume.is_ok(),
+        "Lean 4 kernel must NOT stay permanently locked in PausedByHuman after auto-resume: {after_resume:?}"
+    );
+
+    // 4. Even if Lean 4 kernel drifted to PausedByHuman while Rust is active, assign_window recovers it!
+    runtime.unassign_window("othello-ai", wid).unwrap();
+    let _ = runtime.kernel_gate().check_step(&KernelRequest::TransitionAgent {
+        agent_id: "othello-ai".into(),
+        to_status: KernelAgentStatus::PausedByHuman,
+    });
+    let (reassigned, _) = runtime
+        .assign_window("othello-ai", wid, Some("game-2".into()), None, None, None, true)
+        .unwrap();
+    assert!(
+        runtime
+            .execute_action(
+                "othello-ai",
+                &reassigned.cursor_id,
+                wid,
+                InputAction::Move { x: 90, y: 120 },
+                None,
+                false,
+            )
+            .is_ok(),
+        "assign_window must ensure Lean 4 kernel is active when Rust agent is active"
+    );
+}
+
+#[test]
+fn smooth_slide_and_interruptible_wait_abort_on_emergency_stop() {
+    let runtime = Arc::new(Win32Runtime::new(RuntimeConfig {
+        mode: OperationMode::StrictIsolated,
+        enable_overlay: false,
+        enable_hotkey: false,
+        enable_human_monitor: false,
+        ..Default::default()
+    }));
+    let app =
+        TestWin32App::spawn("crunch-mouse Slide Test", 160, 160, 420, 320).expect("spawn target");
+    let win = app.window_info().unwrap();
+    let wid = win.window_id;
+    let (cur, _) = runtime
+        .assign_window("slide-agent", wid, None, None, None, None, true)
+        .unwrap();
+
+    // Smooth slide moves cursor smoothly to target client coordinates.
+    let target_pt = PointI32::new(60, 70);
+    runtime
+        .smooth_slide_cursor("slide-agent", &cur.cursor_id, wid, target_pt, 50)
+        .unwrap();
+    let st = runtime.get_state();
+    let pos = st
+        .cursors
+        .iter()
+        .find(|c| c.cursor_id == cur.cursor_id)
+        .unwrap()
+        .position;
+    assert_eq!(
+        pos,
+        PointI32::new(win.client_rect.left + 60, win.client_rect.top + 70)
+    );
+
+    // Triggering emergency_stop mid-slide aborts immediately!
+    let rt_bg = Arc::clone(&runtime);
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(35));
+        rt_bg.emergency_stop("slide abort test");
+    });
+    let t0 = Instant::now();
+    let slide_res = runtime.smooth_slide_cursor(
+        "slide-agent",
+        &cur.cursor_id,
+        wid,
+        PointI32::new(300, 200),
+        1000,
+    );
+    assert!(matches!(slide_res, Err(CoreError::EmergencyStopActive { .. })));
+    assert!(
+        t0.elapsed() < Duration::from_millis(400),
+        "slide must abort promptly on emergency stop"
+    );
+
+    // wait_interruptible also rejects immediately while emergency stop is active.
+    assert!(matches!(
+        runtime.wait_interruptible(Duration::from_millis(500)),
+        Err(CoreError::EmergencyStopActive { .. })
+    ));
+}
+
+#[test]
+fn win32_edit_newlines_tabs_surrogate_emoji_and_ctrl_shortcuts() {
+    let runtime = Win32Runtime::new(RuntimeConfig {
+        mode: OperationMode::StrictIsolated,
+        enable_overlay: false,
+        enable_hotkey: false,
+        enable_human_monitor: false,
+        ..Default::default()
+    });
+    let app = TestWin32App::spawn("crunch-mouse Edit Newline & Ctrl Test", 170, 170, 440, 340)
+        .expect("spawn target");
+    let wid = app.window_id().unwrap();
+    let (cur, _) = runtime
+        .assign_window("notepad-agent", wid, None, None, None, None, true)
+        .unwrap();
+
+    // 1. type_text with \n, \r\n (must produce 1 newline each), Japanese, surrogate-pair emoji, and \t.
+    runtime
+        .execute_action(
+            "notepad-agent",
+            &cur.cursor_id,
+            wid,
+            InputAction::TypeText {
+                text: "Line1\nLine2\r\n日本語🐋\tTab".into(),
+                sensitive: false,
+            },
+            None,
+            false,
+        )
+        .unwrap();
+    thread::sleep(Duration::from_millis(60));
+    let txt = app.edit_text();
+    let lines: Vec<&str> = txt.split("\r\n").collect();
+    assert_eq!(
+        lines,
+        vec!["Line1", "Line2", "日本語🐋\tTab"],
+        "\\n and \\r\\n must each create exactly one line while preserving Japanese, emoji, and \\t; got {txt:?}"
+    );
+    assert_ne!(get_foreground_hwnd(), app.hwnd());
+
+    // 2. Ctrl+A must select all text via EM_SETSEL without typing literal 'a'.
+    let expected_utf16_len = txt.encode_utf16().count() as u32;
+    let sel_before = app.edit_selection();
+    assert_ne!(sel_before, (0, expected_utf16_len));
+
+    let ctrl_a_out = runtime
+        .execute_action(
+            "notepad-agent",
+            &cur.cursor_id,
+            wid,
+            InputAction::PressKey {
+                key: "a".into(),
+                modifiers: vec!["ctrl".into()],
+            },
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(ctrl_a_out.dispatched);
+    assert!(matches!(
+        ctrl_a_out.verification,
+        VerificationStatus::Verified { .. }
+    ));
+    assert_eq!(
+        app.edit_selection(),
+        (0, expected_utf16_len),
+        "Ctrl+A must select entire Edit text"
+    );
+    assert_eq!(
+        app.edit_text(),
+        txt,
+        "Ctrl+A must NOT type literal 'a' into Edit control"
+    );
+
+    // 3. Ctrl+Z must undo the latest Edit change via WM_UNDO without typing literal 'z'.
+    //    First collapse selection to end, append a fresh batch via TypeText, then undo it.
+    runtime
+        .execute_action(
+            "notepad-agent",
+            &cur.cursor_id,
+            wid,
+            InputAction::PressKey {
+                key: "Right".into(),
+                modifiers: vec![],
+            },
+            None,
+            false,
+        )
+        .unwrap();
+    runtime
+        .execute_action(
+            "notepad-agent",
+            &cur.cursor_id,
+            wid,
+            InputAction::TypeText {
+                text: "UNDO_ME".into(),
+                sensitive: false,
+            },
+            None,
+            false,
+        )
+        .unwrap();
+    thread::sleep(Duration::from_millis(50));
+    let before_undo = app.edit_text();
+    assert!(before_undo.ends_with("UNDO_ME"), "got {before_undo:?}");
+
+    let ctrl_z_out = runtime
+        .execute_action(
+            "notepad-agent",
+            &cur.cursor_id,
+            wid,
+            InputAction::PressKey {
+                key: "z".into(),
+                modifiers: vec!["ctrl".into()],
+            },
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(ctrl_z_out.dispatched);
+    thread::sleep(Duration::from_millis(40));
+    let after_undo = app.edit_text();
+    assert_ne!(after_undo, before_undo, "Ctrl+Z must revert text via WM_UNDO");
+    assert!(
+        !after_undo.ends_with('z') && !after_undo.ends_with('Z'),
+        "Ctrl+Z must NOT type literal 'z'; got {after_undo:?}"
+    );
+
+    // 4. Ctrl+C / Ctrl+V / Ctrl+X must be denied (clipboard banned in STRICT_ISOLATED) and NEVER type c/v/x.
+    let snapshot_text = app.edit_text();
+    for key in ["c", "v", "x"] {
+        let res = runtime.execute_action(
+            "notepad-agent",
+            &cur.cursor_id,
+            wid,
+            InputAction::PressKey {
+                key: key.into(),
+                modifiers: vec!["ctrl".into()],
+            },
+            None,
+            false,
+        );
+        assert!(
+            matches!(res, Err(CoreError::PermissionDenied { .. })),
+            "Ctrl+{key} must be rejected with PermissionDenied, got {res:?}"
+        );
+    }
+    assert_eq!(app.edit_text(), snapshot_text);
+
+    // 5. Unsupported Ctrl+S must be suppressed honestly without typing literal 's'.
+    let ctrl_s_out = runtime
+        .execute_action(
+            "notepad-agent",
+            &cur.cursor_id,
+            wid,
+            InputAction::PressKey {
+                key: "s".into(),
+                modifiers: vec!["ctrl".into()],
+            },
+            None,
+            true,
+        )
+        .unwrap();
+    assert!(!ctrl_s_out.dispatched);
+    assert!(matches!(
+        ctrl_s_out.verification,
+        VerificationStatus::Unverified { ref reason } if reason.contains("Ctrl+S")
+    ));
+    assert_eq!(
+        app.edit_text(),
+        snapshot_text,
+        "unsupported Ctrl+S must NOT type literal 's'"
+    );
 }

@@ -1,9 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
 use crate::coords::{PointI32, RectI32};
+use crate::mode::OperationMode;
 use crate::window::WindowId;
 
 /// Resume behavior after a human intervenes in an AI-acquired window (FR-018).
@@ -42,6 +43,10 @@ pub struct HumanActivitySample {
     pub foreground_hwnd: u64,
     /// Current physical cursor position in desktop pixels.
     pub cursor_pos: PointI32,
+    /// Root top-level HWND directly beneath `cursor_pos` (`WindowFromPoint` -> `GetAncestor(GA_ROOT)`).
+    /// `0` when unavailable (e.g. desktop background or legacy synthetic sample).
+    #[serde(default)]
+    pub cursor_root_hwnd: u64,
     /// Monotonic/wall timestamp when this sample was collected.
     pub sampled_at_ms: u64,
 }
@@ -132,13 +137,24 @@ impl HumanPreemptionTracker {
         list
     }
 
-    /// Evaluates a live human input sample against all currently AI-acquired windows.
-    ///
-    /// Detects human intervention when real human input occurred (`last_input_tick_ms` changed
-    /// or physical cursor moved) targeting an AI-acquired window (either foreground focus on
-    /// that window or physical cursor moving inside that visible window).
+    /// Evaluates a live human input sample against all currently AI-acquired windows (defaults to `StrictIsolated`).
     pub fn evaluate_sample(
         &mut self,
+        sample: HumanActivitySample,
+        acquired: &[(String, AcquiredWindowTarget)],
+    ) -> Vec<PreemptionTransition> {
+        self.evaluate_sample_with_mode(OperationMode::StrictIsolated, sample, acquired)
+    }
+
+    /// Evaluates a live human input sample against all currently AI-acquired windows (including inherited dialogs).
+    ///
+    /// In `STRICT_ISOLATED` mode, an agent is paused (`PausedByHuman`) **only** when human input occurs
+    /// while one of that agent's acquired windows (or inherited owned dialogs) is the OS foreground window
+    /// OR the actual top-level root window directly under the physical mouse cursor (`cursor_root_hwnd`).
+    /// Human activity in unrelated windows (even overlapping an occluded background target) never pauses the agent.
+    pub fn evaluate_sample_with_mode(
+        &mut self,
+        mode: OperationMode,
         sample: HumanActivitySample,
         acquired: &[(String, AcquiredWindowTarget)],
     ) -> Vec<PreemptionTransition> {
@@ -156,66 +172,129 @@ impl HumanPreemptionTracker {
         let human_active_now = input_changed || cursor_moved;
         let mut transitions = Vec::new();
 
+        // Group targets per agent so an agent owning a main window + inherited owned dialog
+        // is evaluated atomically across all of its windows.
+        let mut per_agent: HashMap<&str, Vec<AcquiredWindowTarget>> = HashMap::new();
+        let mut agent_order: Vec<&str> = Vec::new();
         for (agent_id, target) in acquired {
-            let fg_match = sample.foreground_hwnd != 0 && sample.foreground_hwnd == target.window_id.hwnd;
-            let cursor_inside = target.visible
-                && !target.minimized
-                && target.window_rect.contains(sample.cursor_pos);
+            if !per_agent.contains_key(agent_id.as_str()) {
+                agent_order.push(agent_id.as_str());
+            }
+            per_agent
+                .entry(agent_id.as_str())
+                .or_default()
+                .push(*target);
+        }
 
-            // Intervention occurs when the human actively interacts with the acquired window.
-            let intervening = if first_sample {
-                false
-            } else {
-                (fg_match && human_active_now) || (cursor_inside && (cursor_moved || input_changed))
-            };
+        for agent_id in &agent_order {
+            let targets = &per_agent[agent_id];
+            let mut any_fg_match = false;
+            let mut hit_target: Option<(WindowId, bool)> = None;
 
-            if intervening {
-                let policy = self.policy_for(agent_id);
-                let reason = if fg_match {
-                    "human focused and interacted with AI-acquired window".to_string()
+            let cursor_on_any_agent_target = sample.cursor_root_hwnd != 0
+                && targets.iter().any(|t| {
+                    t.visible && !t.minimized && sample.cursor_root_hwnd == t.window_id.hwnd
+                });
+            let cursor_on_other_window =
+                sample.cursor_root_hwnd != 0 && !cursor_on_any_agent_target;
+
+            for target in targets {
+                let fg_match =
+                    sample.foreground_hwnd != 0 && sample.foreground_hwnd == target.window_id.hwnd;
+                if fg_match {
+                    any_fg_match = true;
+                }
+
+                let cursor_on_target = if sample.cursor_root_hwnd != 0 {
+                    // Exact Z-order hit test from WindowFromPoint -> GetAncestor(GA_ROOT):
+                    // an occluded target window behind another app NEVER matches.
+                    target.visible
+                        && !target.minimized
+                        && sample.cursor_root_hwnd == target.window_id.hwnd
+                } else if mode == OperationMode::StrictIsolated
+                    && sample.foreground_hwnd != 0
+                    && !fg_match
+                {
+                    // Human is actively working in a different foreground window.
+                    false
                 } else {
-                    "human physical cursor entered and moved inside AI-acquired window".to_string()
+                    target.visible
+                        && !target.minimized
+                        && target.window_rect.contains(sample.cursor_pos)
                 };
 
-                if let Some(existing) = self.paused_records.get_mut(agent_id) {
+                // In STRICT_ISOLATED, moving the mouse over an UNRELATED window (cursor_on_other_window)
+                // must NOT pause the agent even if the target window happens to be foreground (e.g. UWP
+                // self-activation). Genuine foreground keyboard input (!cursor_moved && input_changed)
+                // or any input while the physical cursor is over the target window still pauses immediately.
+                let fg_direct_interaction = if cursor_moved && cursor_on_other_window {
+                    false
+                } else if cursor_on_other_window {
+                    fg_match && input_changed && !cursor_moved
+                } else {
+                    fg_match && human_active_now
+                };
+
+                let target_intervening = if first_sample {
+                    false
+                } else if mode == OperationMode::StrictIsolated {
+                    (cursor_on_target && human_active_now) || fg_direct_interaction
+                } else {
+                    (fg_match && human_active_now) || (cursor_on_target && human_active_now)
+                };
+
+                if target_intervening && hit_target.is_none() {
+                    hit_target = Some((target.window_id, fg_match && !cursor_on_target));
+                }
+            }
+
+            if let Some((hit_wid, via_fg)) = hit_target {
+                let policy = self.policy_for(agent_id);
+                let reason = if via_fg {
+                    "human focused and interacted with AI-acquired window".to_string()
+                } else {
+                    "human physical cursor interacted directly over AI-acquired window".to_string()
+                };
+
+                if let Some(existing) = self.paused_records.get_mut(*agent_id) {
                     existing.last_human_activity_ms = sample.sampled_at_ms;
                 } else {
                     let rec = HumanPauseRecord {
-                        agent_id: agent_id.clone(),
-                        window_id: target.window_id,
+                        agent_id: (*agent_id).to_string(),
+                        window_id: hit_wid,
                         triggered_at_ms: sample.sampled_at_ms,
                         last_human_activity_ms: sample.sampled_at_ms,
                         policy,
                         requires_replan: matches!(policy, ResumePolicy::Replan),
                         aborted: matches!(policy, ResumePolicy::Abort),
                     };
-                    self.paused_records.insert(agent_id.clone(), rec);
+                    self.paused_records.insert((*agent_id).to_string(), rec);
                     match policy {
                         ResumePolicy::Abort => {
                             transitions.push(PreemptionTransition::AbortedByHuman {
-                                agent_id: agent_id.clone(),
-                                window_id: target.window_id,
+                                agent_id: (*agent_id).to_string(),
+                                window_id: hit_wid,
                             });
                         }
                         _ => {
                             transitions.push(PreemptionTransition::PausedByHuman {
-                                agent_id: agent_id.clone(),
-                                window_id: target.window_id,
+                                agent_id: (*agent_id).to_string(),
+                                window_id: hit_wid,
                                 policy,
                                 reason,
                             });
                         }
                     }
                 }
-            } else if let Some(rec) = self.paused_records.get(agent_id).cloned() {
+            } else if let Some(rec) = self.paused_records.get(*agent_id).cloned() {
                 if let ResumePolicy::AutoAfterIdleMs { idle_ms } = rec.policy {
                     let elapsed = sample
                         .sampled_at_ms
                         .saturating_sub(rec.last_human_activity_ms);
-                    if elapsed >= idle_ms && !fg_match {
-                        self.paused_records.remove(agent_id);
+                    if elapsed >= idle_ms && !any_fg_match {
+                        self.paused_records.remove(*agent_id);
                         transitions.push(PreemptionTransition::AutoResumed {
-                            agent_id: agent_id.clone(),
+                            agent_id: (*agent_id).to_string(),
                             window_id: rec.window_id,
                             idle_ms: elapsed,
                         });
@@ -225,8 +304,7 @@ impl HumanPreemptionTracker {
         }
 
         // Also check auto-resume for any paused agent whose window was released or not in `acquired`.
-        let acquired_agents: std::collections::HashSet<&str> =
-            acquired.iter().map(|(a, _)| a.as_str()).collect();
+        let acquired_agents: HashSet<&str> = agent_order.into_iter().collect();
         let to_resume: Vec<(String, WindowId, u64)> = self
             .paused_records
             .values()

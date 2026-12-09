@@ -24,6 +24,11 @@ const MK_LBUTTON: usize = 0x0001;
 const MK_RBUTTON: usize = 0x0002;
 const MK_MBUTTON: usize = 0x0010;
 
+// Win32 Edit / RichEdit messages used for non-interfering Ctrl shortcuts without stealing focus.
+const EM_SETSEL: u32 = 0x00B1;
+const WM_UNDO: u32 = 0x0304;
+const EM_REDO: u32 = 0x0454; // WM_USER (0x0400) + 84 (RichEdit / RichEditD2DPT)
+
 use crate::window_discovery::{
     get_foreground_hwnd, get_physical_cursor_pos, get_window_class_name, u64_to_hwnd,
 };
@@ -74,10 +79,18 @@ impl Win32MessageBackend {
         (current, local_pt.x, local_pt.y, screen_pt.x, screen_pt.y)
     }
 
+    /// Returns true if the window class represents a standard Win32 `Edit`, `RichEdit*`
+    /// (including Windows 11 Notepad's `RichEditD2DPT`), or `Scintilla` text editor control.
+    fn is_text_edit_class(class_name: &str) -> bool {
+        let cls = class_name.to_ascii_lowercase();
+        cls == "edit" || cls.contains("richedit") || cls.contains("scintilla")
+    }
+
     /// Finds the best child HWND for `WM_CHAR` / keyboard messages (prefers an `Edit` / `RichEdit` child).
     fn resolve_text_target(root_hwnd: HWND) -> HWND {
-        let root_class = get_window_class_name(root_hwnd).to_ascii_lowercase();
-        if root_class.contains("edit") {
+        let root_class = get_window_class_name(root_hwnd);
+        if Self::is_text_edit_class(&root_class) || root_class.to_ascii_lowercase().contains("edit")
+        {
             return root_hwnd;
         }
         let mut children: Vec<HWND> = Vec::new();
@@ -86,8 +99,8 @@ impl Win32MessageBackend {
             let _ = EnumChildWindows(root_hwnd, Some(enum_child_proc), LPARAM(ptr as isize));
         }
         for child in &children {
-            let cls = get_window_class_name(*child).to_ascii_lowercase();
-            if cls == "edit" || cls.contains("richedit") || cls.contains("scintilla") {
+            let cls = get_window_class_name(*child);
+            if Self::is_text_edit_class(&cls) {
                 return *child;
             }
         }
@@ -119,20 +132,28 @@ impl Win32MessageBackend {
         })
     }
 
-    fn send_sync_ping(hwnd: HWND) -> bool {
+    fn send_msg_timeout(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<usize> {
         let mut res = 0usize;
         let r = unsafe {
             SendMessageTimeoutW(
                 hwnd,
-                0, // WM_NULL
-                WPARAM(0),
-                LPARAM(0),
+                msg,
+                wparam,
+                lparam,
                 SMTO_ABORTIFHUNG,
-                200,
+                300,
                 Some(&mut res),
             )
         };
-        r.0 != 0
+        if r.0 != 0 {
+            Some(res)
+        } else {
+            None
+        }
+    }
+
+    fn send_sync_ping(hwnd: HWND) -> bool {
+        Self::send_msg_timeout(hwnd, 0, WPARAM(0), LPARAM(0)).is_some()
     }
 
     fn key_lparam(vk: VIRTUAL_KEY, is_up: bool) -> LPARAM {
@@ -287,6 +308,8 @@ impl InputBackend for Win32MessageBackend {
         let before_cursor = get_physical_cursor_pos();
         let before_fg = get_foreground_hwnd();
 
+        let mut custom_verification: Option<VerificationStatus> = None;
+
         let dispatched = match action {
             InputAction::Move { x, y } => {
                 let (target, cx, cy, _, _) = Self::resolve_target_at_client_point(hwnd, *x, *y);
@@ -399,8 +422,54 @@ impl InputBackend for Win32MessageBackend {
             }
             InputAction::TypeText { text, .. } => {
                 let target = Self::resolve_text_target(hwnd);
-                for code_unit in text.encode_utf16() {
-                    Self::post(target, WM_CHAR, WPARAM(usize::from(code_unit)), LPARAM(1))?;
+                // Convert \r\n, \n, \r into VK_RETURN and \t into VK_TAB so Edit / RichEditD2DPT
+                // controls reliably insert newlines & tabs while keeping all UTF-16 BMP & surrogate pairs intact.
+                let units: Vec<u16> = text.encode_utf16().collect();
+                let mut i = 0usize;
+                while i < units.len() {
+                    let cu = units[i];
+                    if cu == u16::from(b'\r') || cu == u16::from(b'\n') {
+                        if cu == u16::from(b'\r')
+                            && i + 1 < units.len()
+                            && units[i + 1] == u16::from(b'\n')
+                        {
+                            i += 1;
+                        }
+                        Self::post(
+                            target,
+                            WM_KEYDOWN,
+                            WPARAM(usize::from(VK_RETURN.0)),
+                            Self::key_lparam(VK_RETURN, false),
+                        )?;
+                        Self::post(
+                            target,
+                            WM_KEYUP,
+                            WPARAM(usize::from(VK_RETURN.0)),
+                            Self::key_lparam(VK_RETURN, true),
+                        )?;
+                        // Allow the target message loop to run TranslateMessage(VK_RETURN) -> WM_CHAR('\r')
+                        // before subsequent WM_CHAR messages are queued behind it.
+                        std::thread::sleep(Duration::from_millis(15));
+                        let _ = Self::send_sync_ping(target);
+                    } else if cu == u16::from(b'\t') {
+                        Self::post(
+                            target,
+                            WM_KEYDOWN,
+                            WPARAM(usize::from(VK_TAB.0)),
+                            Self::key_lparam(VK_TAB, false),
+                        )?;
+                        Self::post(
+                            target,
+                            WM_KEYUP,
+                            WPARAM(usize::from(VK_TAB.0)),
+                            Self::key_lparam(VK_TAB, true),
+                        )?;
+                        std::thread::sleep(Duration::from_millis(15));
+                        let _ = Self::send_sync_ping(target);
+                    } else {
+                        Self::post(target, WM_CHAR, WPARAM(usize::from(cu)), LPARAM(1))?;
+                    }
+                    i += 1;
                 }
                 let _ = Self::send_sync_ping(target);
                 true
@@ -423,36 +492,164 @@ impl InputBackend for Win32MessageBackend {
                     })?;
                     mod_vks.push(vk);
                 }
-                for vk in &mod_vks {
+
+                let target_class = get_window_class_name(target);
+                let is_edit = Self::is_text_edit_class(&target_class);
+                let is_ctrl_only = !mod_vks.is_empty() && mod_vks.iter().all(|v| *v == VK_CONTROL);
+                let has_ctrl = mod_vks.contains(&VK_CONTROL);
+
+                if is_edit && is_ctrl_only {
+                    match main_vk.0 as u8 {
+                        b'A' => {
+                            let ok = Self::send_msg_timeout(
+                                target,
+                                EM_SETSEL,
+                                WPARAM(0),
+                                LPARAM(-1),
+                            )
+                            .is_some();
+                            custom_verification = Some(if ok {
+                                VerificationStatus::Verified {
+                                    evidence: "win32_edit_em_setsel_all".into(),
+                                }
+                            } else {
+                                VerificationStatus::Unverified {
+                                    reason: "EM_SETSEL(0, -1) timed out on edit control".into(),
+                                }
+                            });
+                            ok
+                        }
+                        b'Z' => {
+                            let res =
+                                Self::send_msg_timeout(target, WM_UNDO, WPARAM(0), LPARAM(0));
+                            custom_verification = Some(match res {
+                                Some(v) if v != 0 => VerificationStatus::Verified {
+                                    evidence: "win32_edit_wm_undo".into(),
+                                },
+                                Some(_) => VerificationStatus::Unverified {
+                                    reason: "WM_UNDO delivered to edit control (nothing to undo or ignored)".into(),
+                                },
+                                None => VerificationStatus::Unverified {
+                                    reason: "WM_UNDO timed out on edit control".into(),
+                                },
+                            });
+                            res.is_some()
+                        }
+                        b'Y' => {
+                            let res =
+                                Self::send_msg_timeout(target, EM_REDO, WPARAM(0), LPARAM(0));
+                            custom_verification = Some(match res {
+                                Some(v) if v != 0 => VerificationStatus::Verified {
+                                    evidence: "win32_richedit_em_redo".into(),
+                                },
+                                Some(_) => VerificationStatus::Unverified {
+                                    reason: "EM_REDO delivered to edit control (RichEdit only; nothing to redo or unsupported on standard Edit)".into(),
+                                },
+                                None => VerificationStatus::Unverified {
+                                    reason: "EM_REDO timed out on edit control".into(),
+                                },
+                            });
+                            res.is_some()
+                        }
+                        b'C' | b'V' | b'X' => {
+                            let key_upper = (main_vk.0 as u8) as char;
+                            return Err(CoreError::PermissionDenied {
+                                agent_id: "win32_message".into(),
+                                operation: format!("press_key(Ctrl+{key_upper})"),
+                                reason: format!(
+                                    "clipboard shortcut Ctrl+{key_upper} is disabled in STRICT_ISOLATED (allow_clipboard: false) and suppressed so literal '{}' is not typed",
+                                    key_upper.to_ascii_lowercase()
+                                ),
+                            });
+                        }
+                        _ if key.trim().len() == 1 => {
+                            // Suppress unsupported single-character Ctrl+<char> combos on Edit/RichEdit
+                            // so PostMessageW + TranslateMessage does NOT type a stray literal character.
+                            let k = key.trim().to_ascii_uppercase();
+                            custom_verification = Some(VerificationStatus::Unverified {
+                                reason: format!(
+                                    "Ctrl+{k} is not supported via non-interfering Win32 edit messages (supported: Ctrl+A via EM_SETSEL, Ctrl+Z via WM_UNDO, Ctrl+Y via EM_REDO); suppressed to avoid typing literal '{}' into '{}'",
+                                    k.to_ascii_lowercase(),
+                                    target_class
+                                ),
+                            });
+                            false
+                        }
+                        _ => {
+                            for vk in &mod_vks {
+                                Self::post(
+                                    target,
+                                    WM_KEYDOWN,
+                                    WPARAM(usize::from(vk.0)),
+                                    Self::key_lparam(*vk, false),
+                                )?;
+                            }
+                            Self::post(
+                                target,
+                                WM_KEYDOWN,
+                                WPARAM(usize::from(main_vk.0)),
+                                Self::key_lparam(main_vk, false),
+                            )?;
+                            Self::post(
+                                target,
+                                WM_KEYUP,
+                                WPARAM(usize::from(main_vk.0)),
+                                Self::key_lparam(main_vk, true),
+                            )?;
+                            for vk in mod_vks.iter().rev() {
+                                Self::post(
+                                    target,
+                                    WM_KEYUP,
+                                    WPARAM(usize::from(vk.0)),
+                                    Self::key_lparam(*vk, true),
+                                )?;
+                            }
+                            let _ = Self::send_sync_ping(target);
+                            true
+                        }
+                    }
+                } else if is_edit && has_ctrl && key.trim().len() == 1 {
+                    let k = key.trim().to_ascii_uppercase();
+                    custom_verification = Some(VerificationStatus::Unverified {
+                        reason: format!(
+                            "modifier combo with Ctrl+{k} is not supported via non-interfering Win32 edit messages (supported: Ctrl+A, Ctrl+Z, Ctrl+Y); suppressed to avoid typing literal '{}' into '{}'",
+                            k.to_ascii_lowercase(),
+                            target_class
+                        ),
+                    });
+                    false
+                } else {
+                    for vk in &mod_vks {
+                        Self::post(
+                            target,
+                            WM_KEYDOWN,
+                            WPARAM(usize::from(vk.0)),
+                            Self::key_lparam(*vk, false),
+                        )?;
+                    }
                     Self::post(
                         target,
                         WM_KEYDOWN,
-                        WPARAM(usize::from(vk.0)),
-                        Self::key_lparam(*vk, false),
+                        WPARAM(usize::from(main_vk.0)),
+                        Self::key_lparam(main_vk, false),
                     )?;
-                }
-                Self::post(
-                    target,
-                    WM_KEYDOWN,
-                    WPARAM(usize::from(main_vk.0)),
-                    Self::key_lparam(main_vk, false),
-                )?;
-                Self::post(
-                    target,
-                    WM_KEYUP,
-                    WPARAM(usize::from(main_vk.0)),
-                    Self::key_lparam(main_vk, true),
-                )?;
-                for vk in mod_vks.iter().rev() {
                     Self::post(
                         target,
                         WM_KEYUP,
-                        WPARAM(usize::from(vk.0)),
-                        Self::key_lparam(*vk, true),
+                        WPARAM(usize::from(main_vk.0)),
+                        Self::key_lparam(main_vk, true),
                     )?;
+                    for vk in mod_vks.iter().rev() {
+                        Self::post(
+                            target,
+                            WM_KEYUP,
+                            WPARAM(usize::from(vk.0)),
+                            Self::key_lparam(*vk, true),
+                        )?;
+                    }
+                    let _ = Self::send_sync_ping(target);
+                    true
                 }
-                let _ = Self::send_sync_ping(target);
-                true
             }
             InputAction::KeyDown { key } => {
                 let target = Self::resolve_text_target(hwnd);
@@ -501,15 +698,16 @@ impl InputBackend for Win32MessageBackend {
             backend: BackendKind::Win32Message,
             dispatched,
             // Distinguish event-dispatch success from verified UI change (FR-012).
-            verification: VerificationStatus::Unverified {
+            verification: custom_verification.unwrap_or_else(|| VerificationStatus::Unverified {
                 reason: "Win32 message posted; state verification not yet run".into(),
-            },
+            }),
             side_effects: SideEffectReport {
                 moved_physical_cursor: before_cursor != after_cursor,
                 changed_foreground_window: before_fg != after_fg,
                 modified_clipboard: false,
                 dispatched_to_target: dispatched,
                 may_have_executed: dispatched,
+                focus_warning: None,
             },
             latency_ms,
             diff: None,

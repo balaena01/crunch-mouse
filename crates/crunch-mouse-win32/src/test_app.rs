@@ -14,13 +14,13 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, MoveWindow, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWMINNOACTIVE,
-    SW_SHOWNOACTIVATE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_RBUTTONUP, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    PostQuitMessage, RegisterClassExW, SendMessageTimeoutW, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CS_DBLCLKS, CS_HREDRAW,
+    CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, MSG, SMTO_ABORTIFHUNG, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::dpi::init_dpi_awareness;
@@ -32,6 +32,8 @@ const ID_EDIT_CONTROL: usize = 1003;
 
 const ES_MULTILINE_BIT: u32 = 0x0004;
 const ES_AUTOVSCROLL_BIT: u32 = 0x0040;
+const ES_WANTRETURN_BIT: u32 = 0x1000;
+const EM_GETSEL: u32 = 0x00B0;
 
 #[derive(Debug, Clone, Default)]
 pub struct TestAppSnapshot {
@@ -215,7 +217,7 @@ impl TestWin32App {
                             | WS_VISIBLE
                             | WS_BORDER
                             | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
-                                ES_MULTILINE_BIT | ES_AUTOVSCROLL_BIT,
+                                ES_MULTILINE_BIT | ES_AUTOVSCROLL_BIT | ES_WANTRETURN_BIT,
                             ),
                         20,
                         68,
@@ -309,6 +311,29 @@ impl TestWin32App {
             return String::new();
         }
         String::from_utf16_lossy(&buf[..copied as usize])
+    }
+
+    /// Returns the current `(start, end)` UTF-16 character selection range of the Edit control (`EM_GETSEL`).
+    pub fn edit_selection(&self) -> (u32, u32) {
+        let eh = u64_to_hwnd(self.edit_hwnd);
+        if eh.0.is_null() {
+            return (0, 0);
+        }
+        let mut start = 0u32;
+        let mut end = 0u32;
+        let mut res = 0usize;
+        let _ = unsafe {
+            SendMessageTimeoutW(
+                eh,
+                EM_GETSEL,
+                WPARAM((&mut start as *mut u32) as usize),
+                LPARAM((&mut end as *mut u32) as isize),
+                SMTO_ABORTIFHUNG,
+                200,
+                Some(&mut res),
+            )
+        };
+        (start, end)
     }
 
     pub fn snapshot(&self) -> TestAppSnapshot {

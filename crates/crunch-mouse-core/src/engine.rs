@@ -1060,6 +1060,64 @@ impl EngineState {
             .collect()
     }
 
+    pub fn has_human_paused_agents(&self) -> bool {
+        !self.human_preemption.all_paused().is_empty()
+    }
+
+    /// Returns true if `agent_id` is neither emergency-stopped, paused, human-paused, nor stopped.
+    pub fn is_agent_active_for_kernel(&self, agent_id: &str) -> bool {
+        if self.emergency_stopped
+            || self.paused_agents.contains(agent_id)
+            || self.human_preemption.pause_record(agent_id).is_some()
+        {
+            return false;
+        }
+        !self
+            .cursors
+            .values()
+            .any(|c| c.agent_id == agent_id && c.status == CursorStatus::Stopped)
+    }
+
+    /// Checks whether `agent_id` is currently allowed to continue an animated operation (slide/wait).
+    pub fn check_agent_not_paused_or_stopped(&self, agent_id: &str) -> Result<(), CoreError> {
+        self.ensure_not_stopped()?;
+        if let Some(rec) = self.human_preemption.pause_record(agent_id) {
+            return Err(CoreError::PausedByHuman {
+                agent_id: agent_id.to_string(),
+                window_id: rec.window_id,
+                policy: rec.policy.to_string(),
+            });
+        }
+        if self.paused_agents.contains(agent_id) {
+            return Err(CoreError::AgentNotActive {
+                agent_id: agent_id.to_string(),
+                state: "paused".into(),
+            });
+        }
+        if self
+            .cursors
+            .values()
+            .any(|c| c.agent_id == agent_id && c.status == CursorStatus::Stopped)
+        {
+            return Err(CoreError::AgentNotActive {
+                agent_id: agent_id.to_string(),
+                state: "stopped".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Updates a virtual cursor's visual position during a smooth slide animation.
+    pub fn set_cursor_slide_position(&mut self, cursor_id: &str, desktop_pos: PointI32) {
+        if let Some(cur) = self.cursors.get_mut(cursor_id) {
+            cur.position = desktop_pos;
+            cur.visible = true;
+            if cur.status == CursorStatus::Idle {
+                cur.status = CursorStatus::Working;
+            }
+        }
+    }
+
     /// Processes a non-blocking human activity sample against all AI-acquired windows (FR-018).
     pub fn process_human_sample(
         &mut self,
@@ -1068,7 +1126,7 @@ impl EngineState {
     ) -> Vec<PreemptionTransition> {
         let transitions = self
             .human_preemption
-            .evaluate_sample(sample, live_targets);
+            .evaluate_sample_with_mode(self.mode, sample, live_targets);
 
         for tr in &transitions {
             match tr {

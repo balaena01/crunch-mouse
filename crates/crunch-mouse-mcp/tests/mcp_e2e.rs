@@ -595,3 +595,191 @@ fn mcp_phase4_vlm_screenshot_adapters_cdp_and_replay() {
 
     let _ = std::fs::remove_file(&scratch_log);
 }
+
+#[test]
+fn mcp_compact_list_windows_grid_screenshot_smooth_move_and_click_wait() {
+    let runtime = Win32Runtime::new(RuntimeConfig {
+        mode: OperationMode::StrictIsolated,
+        enable_overlay: false,
+        enable_hotkey: false,
+        enable_human_monitor: false,
+        ..Default::default()
+    });
+    let app = TestWin32App::spawn("crunch-mouse Compact Grid Slide", 180, 160, 440, 340)
+        .expect("spawn app");
+    let wid_str = app.window_id().unwrap().canonical();
+
+    // 1. Default list_windows (verbose=false) returns compact fields only!
+    let compact_resp = rpc_call(
+        &runtime,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_windows", "arguments": {}}}),
+    );
+    let compact_body = parse_tool_json(&compact_resp);
+    assert_eq!(compact_body["verbose"], false);
+    let compact_win = compact_body["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["canonical_id"] == wid_str)
+        .expect("target window listed in compact output");
+    assert!(compact_win.get("canonical_id").is_some());
+    assert!(compact_win.get("app_name").is_some());
+    assert!(compact_win.get("title").is_some());
+    assert!(compact_win.get("client_rect").is_some());
+    assert!(compact_win.get("minimized").is_some());
+    assert!(compact_win.get("is_elevated").is_some());
+    assert!(compact_win.get("owner_agent").is_some());
+    assert!(compact_win.get("hwnd").is_none(), "compact output must omit hwnd");
+    assert!(compact_win.get("pid").is_none(), "compact output must omit pid");
+    assert!(compact_win.get("window_rect").is_none(), "compact output must omit window_rect");
+    assert!(
+        compact_win.get("available_backends").is_none(),
+        "compact output must omit available_backends"
+    );
+
+    // 2. list_windows(verbose=true) returns full WindowInfo fields!
+    let verbose_resp = rpc_call(
+        &runtime,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_windows", "arguments": {"verbose": true}}}),
+    );
+    let verbose_body = parse_tool_json(&verbose_resp);
+    assert_eq!(verbose_body["verbose"], true);
+    let verbose_win = verbose_body["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["canonical_id"] == wid_str)
+        .expect("target window listed in verbose output");
+    assert!(verbose_win.get("hwnd").is_some());
+    assert!(verbose_win.get("pid").is_some());
+    assert!(verbose_win.get("window_rect").is_some());
+    assert!(verbose_win.get("available_backends").is_some());
+
+    // 3. Assign window, take screenshot with grid=true & grid_step=100.
+    let assigned = rpc_call(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "assign_window", "arguments": {"agent_id": "grid-agent", "window_id": wid_str, "auto_create_cursor": true}}
+        }),
+    );
+    let cur_id = parse_tool_json(&assigned)["cursor"]["cursor_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let shot_plain = rpc_call(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "screenshot", "arguments": {"agent_id": "grid-agent", "cursor_id": cur_id, "window_id": wid_str, "target": "client", "grid": false}}
+        }),
+    );
+    let shot_grid = rpc_call(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {"name": "screenshot", "arguments": {"agent_id": "grid-agent", "cursor_id": cur_id, "window_id": wid_str, "target": "client", "grid": true, "grid_step": 100}}
+        }),
+    );
+    let plain_b64 = shot_plain["result"]["content"][1]["data"].as_str().unwrap();
+    let grid_b64 = shot_grid["result"]["content"][1]["data"].as_str().unwrap();
+    assert_ne!(
+        plain_b64, grid_b64,
+        "grid=true screenshot must annotate the image buffer with coordinate lines/labels"
+    );
+
+    // 4. Smooth move (duration_ms=40) and click (duration_ms=40, wait_after_ms=40) returning post_title & title_changed.
+    let mv = rpc_call(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": {"name": "move", "arguments": {"agent_id": "grid-agent", "cursor_id": cur_id, "window_id": wid_str, "x": 80, "y": 120, "duration_ms": 40}}
+        }),
+    );
+    assert!(mv["result"]["isError"].is_null());
+
+    let clk = rpc_call(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {"name": "click", "arguments": {"agent_id": "grid-agent", "cursor_id": cur_id, "window_id": wid_str, "x": 120, "y": 210, "duration_ms": 40, "wait_after_ms": 40}}
+        }),
+    );
+    assert!(clk["result"]["isError"].is_null());
+    let clk_body = parse_tool_json(&clk);
+    assert_eq!(clk_body["post_title"], "crunch-mouse Compact Grid Slide");
+    assert_eq!(clk_body["title_changed"], false);
+}
+
+#[test]
+fn mcp_get_ui_tree_compact_default_and_full_tree_mode() {
+    let runtime = Win32Runtime::new(RuntimeConfig {
+        mode: OperationMode::StrictIsolated,
+        enable_overlay: false,
+        enable_hotkey: false,
+        enable_human_monitor: false,
+        ..Default::default()
+    });
+    let app =
+        TestWin32App::spawn("crunch-mouse Compact UI Tree", 190, 170, 440, 340).expect("spawn app");
+    let wid_str = app.window_id().unwrap().canonical();
+
+    let assigned = rpc_call(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "assign_window", "arguments": {"agent_id": "uia-agent", "window_id": wid_str, "auto_create_cursor": true}}
+        }),
+    );
+    let cur_id = parse_tool_json(&assigned)["cursor"]["cursor_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Default get_ui_tree (compact=true) returns flat compact elements without nested root.
+    let compact_resp = rpc_call(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "get_ui_tree", "arguments": {"agent_id": "uia-agent", "cursor_id": cur_id, "window_id": wid_str}}
+        }),
+    );
+    let compact_text = compact_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let compact_body: Value = serde_json::from_str(compact_text).unwrap();
+    assert_eq!(compact_body["untrusted_external_data"], true);
+    assert_eq!(compact_body["compact"], true);
+    assert!(compact_body.get("root").is_none(), "compact mode must omit nested root tree");
+    let total_nodes = compact_body["total_nodes"].as_u64().unwrap();
+    let shown_nodes = compact_body["shown_nodes"].as_u64().unwrap();
+    let elems = compact_body["elements"].as_array().unwrap();
+    assert!(total_nodes >= shown_nodes && shown_nodes == elems.len() as u64);
+    let btn = elems
+        .iter()
+        .find(|e| e.get("name").and_then(Value::as_str) == Some("Invoke Target"))
+        .expect("Invoke Target button must appear in compact elements");
+    assert_eq!(btn["control_type"], "Button");
+    assert!(btn["patterns"].as_array().unwrap().iter().any(|p| p == "Invoke"));
+    assert_eq!(btn["rect"].as_array().unwrap().len(), 4);
+    assert!(btn.get("children").is_none());
+
+    // 2. get_ui_tree(compact=false) returns full nested root tree for backward compatibility.
+    let full_resp = rpc_call(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "get_ui_tree", "arguments": {"agent_id": "uia-agent", "cursor_id": cur_id, "window_id": wid_str, "compact": false}}
+        }),
+    );
+    let full_text = full_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let full_body: Value = serde_json::from_str(full_text).unwrap();
+    assert_eq!(full_body["untrusted_external_data"], true);
+    assert!(full_body.get("root").is_some(), "compact=false must return full nested root tree");
+    assert!(full_body.get("elements").is_none());
+    assert!(
+        compact_text.len() < full_text.len(),
+        "compact JSON ({} bytes) should be smaller than full nested JSON ({} bytes)",
+        compact_text.len(),
+        full_text.len()
+    );
+}

@@ -234,6 +234,7 @@ impl InputBackend for MockBackend {
                 modified_clipboard: false,
                 dispatched_to_target: self.succeeds,
                 may_have_executed: self.may_have_executed,
+                focus_warning: None,
             },
             latency_ms: 0.5,
             diff: None,
@@ -585,6 +586,7 @@ fn human_preemption_auto_pause_idle_resume_explicit_and_abort() {
             last_input_tick_ms: 1000,
             foreground_hwnd: 0x9999,
             cursor_pos: PointI32::new(10, 10),
+            cursor_root_hwnd: 0x9999,
             sampled_at_ms: 10_000,
         },
         &target,
@@ -597,6 +599,7 @@ fn human_preemption_auto_pause_idle_resume_explicit_and_abort() {
             last_input_tick_ms: 1200,
             foreground_hwnd: win.hwnd,
             cursor_pos: PointI32::new(300, 300),
+            cursor_root_hwnd: win.hwnd,
             sampled_at_ms: 10_200,
         },
         &target,
@@ -627,6 +630,7 @@ fn human_preemption_auto_pause_idle_resume_explicit_and_abort() {
             last_input_tick_ms: 1200,
             foreground_hwnd: 0x9999,
             cursor_pos: PointI32::new(300, 300),
+            cursor_root_hwnd: 0x9999,
             sampled_at_ms: 10_800,
         },
         &target,
@@ -646,6 +650,7 @@ fn human_preemption_auto_pause_idle_resume_explicit_and_abort() {
             last_input_tick_ms: 2000,
             foreground_hwnd: win.hwnd,
             cursor_pos: PointI32::new(320, 320),
+            cursor_root_hwnd: win.hwnd,
             sampled_at_ms: 12_000,
         },
         &target,
@@ -655,6 +660,7 @@ fn human_preemption_auto_pause_idle_resume_explicit_and_abort() {
             last_input_tick_ms: 2000,
             foreground_hwnd: 0x9999,
             cursor_pos: PointI32::new(320, 320),
+            cursor_root_hwnd: 0x9999,
             sampled_at_ms: 20_000,
         },
         &target,
@@ -676,6 +682,7 @@ fn human_preemption_auto_pause_idle_resume_explicit_and_abort() {
             last_input_tick_ms: 3000,
             foreground_hwnd: win.hwnd,
             cursor_pos: PointI32::new(340, 340),
+            cursor_root_hwnd: win.hwnd,
             sampled_at_ms: 21_000,
         },
         &target,
@@ -1048,4 +1055,201 @@ fn cursor_position_and_visibility_lifecycle_across_assign_handoff_and_unassign()
     assert!(reassigned.visible);
     assert_eq!(reassigned.target_window, Some(win.window_id));
     assert_eq!(reassigned.position, expected_center);
+}
+
+#[test]
+fn strict_isolated_human_input_on_other_window_never_pauses_background_ai() {
+    let mut engine = EngineState::new(OperationMode::StrictIsolated);
+    engine.set_default_resume_policy(ResumePolicy::AutoAfterIdleMs { idle_ms: 400 });
+
+    let chrome_win = sample_window(0x2000, 100, 5000, "chrome.exe");
+    let dialog_win = sample_window(0x2001, 100, 5000, "chrome.exe");
+    let cur = engine
+        .assign_window("othello-ai", &chrome_win, None, None, None, None, true)
+        .unwrap();
+    let targets = vec![
+        (
+            "othello-ai".to_string(),
+            AcquiredWindowTarget {
+                window_id: chrome_win.window_id,
+                window_rect: chrome_win.window_rect,
+                visible: true,
+                minimized: false,
+            },
+        ),
+        (
+            "othello-ai".to_string(),
+            AcquiredWindowTarget {
+                window_id: dialog_win.window_id,
+                window_rect: dialog_win.window_rect,
+                visible: true,
+                minimized: false,
+            },
+        ),
+    ];
+
+    let crunch_code_hwnd = 0x9999u64;
+
+    // Baseline sample while user is in Crunch Code (TAP ARENA).
+    let t0 = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 100,
+            foreground_hwnd: crunch_code_hwnd,
+            cursor_pos: PointI32::new(250, 250),
+            cursor_root_hwnd: crunch_code_hwnd,
+            sampled_at_ms: 1_000,
+        },
+        &targets,
+    );
+    assert!(t0.is_empty());
+
+    // User furiously clicks & moves mouse inside overlapping coordinates (260, 260) in Crunch Code
+    // while Chrome (othello-ai) sits behind it -> MUST NOT pause othello-ai!
+    for step in 1..=5u32 {
+        let tr = engine.process_human_sample(
+            HumanActivitySample {
+                last_input_tick_ms: 100 + step * 50,
+                foreground_hwnd: crunch_code_hwnd,
+                cursor_pos: PointI32::new(250 + (step as i32) * 10, 260),
+                cursor_root_hwnd: crunch_code_hwnd,
+                sampled_at_ms: 1_000 + u64::from(step) * 50,
+            },
+            &targets,
+        );
+        assert!(
+            tr.is_empty(),
+            "unrelated window input must NEVER pause background AI in STRICT_ISOLATED"
+        );
+    }
+    let click = InputAction::Click {
+        x: 100,
+        y: 100,
+        button: MouseButton::Left,
+    };
+    assert!(engine
+        .authorize_action("othello-ai", &cur.cursor_id, &chrome_win, &click, None)
+        .is_ok());
+
+    // Now human directly touches an owned dialog of othello-ai -> MUST pause othello-ai!
+    let t_pause = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 500,
+            foreground_hwnd: crunch_code_hwnd,
+            cursor_pos: PointI32::new(300, 300),
+            cursor_root_hwnd: dialog_win.hwnd,
+            sampled_at_ms: 2_000,
+        },
+        &targets,
+    );
+    assert!(matches!(
+        t_pause.as_slice(),
+        [PreemptionTransition::PausedByHuman { .. }]
+    ));
+
+    // Human returns to Crunch Code and keeps clicking TAP ARENA for >= 400ms -> othello-ai AutoResumes!
+    let t_resume = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 950,
+            foreground_hwnd: crunch_code_hwnd,
+            cursor_pos: PointI32::new(310, 310),
+            cursor_root_hwnd: crunch_code_hwnd,
+            sampled_at_ms: 2_500,
+        },
+        &targets,
+    );
+    assert!(matches!(
+        t_resume.as_slice(),
+        [PreemptionTransition::AutoResumed { .. }]
+    ));
+    assert!(engine
+        .authorize_action("othello-ai", &cur.cursor_id, &chrome_win, &click, None)
+        .is_ok());
+}
+
+#[test]
+fn strict_isolated_mouse_move_on_other_window_ignores_foreground_target_while_keyboard_and_target_cursor_pause() {
+    let mut engine = EngineState::new(OperationMode::StrictIsolated);
+    engine.set_default_resume_policy(ResumePolicy::ExplicitResume);
+
+    let calc_win = sample_window(0x3000, 120, 6000, "ApplicationFrameHost.exe");
+    let cur = engine
+        .assign_window("calc-ai", &calc_win, None, None, None, None, true)
+        .unwrap();
+    let targets = vec![(
+        "calc-ai".to_string(),
+        AcquiredWindowTarget {
+            window_id: calc_win.window_id,
+            window_rect: calc_win.window_rect,
+            visible: true,
+            minimized: false,
+        },
+    )];
+    let chrome_hwnd = 0x8888u64;
+
+    // Baseline: UWP Calculator just self-activated as foreground, while user's cursor is over Chrome.
+    let t0 = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 100,
+            foreground_hwnd: calc_win.hwnd,
+            cursor_pos: PointI32::new(800, 400),
+            cursor_root_hwnd: chrome_hwnd,
+            sampled_at_ms: 1_000,
+        },
+        &targets,
+    );
+    assert!(t0.is_empty());
+
+    // 1. User moves physical mouse over Chrome while Calculator is foreground -> MUST NOT false-pause!
+    let t1 = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 150,
+            foreground_hwnd: calc_win.hwnd,
+            cursor_pos: PointI32::new(840, 420),
+            cursor_root_hwnd: chrome_hwnd,
+            sampled_at_ms: 1_050,
+        },
+        &targets,
+    );
+    assert!(
+        t1.is_empty(),
+        "mouse movement over another window must NOT pause agent even when target is foreground"
+    );
+
+    // 2. Cursor stays stationary over Chrome, user types on keyboard while Calculator is foreground -> MUST pause!
+    let t2 = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 220,
+            foreground_hwnd: calc_win.hwnd,
+            cursor_pos: PointI32::new(840, 420),
+            cursor_root_hwnd: chrome_hwnd,
+            sampled_at_ms: 1_120,
+        },
+        &targets,
+    );
+    assert!(
+        matches!(t2.as_slice(), [PreemptionTransition::PausedByHuman { .. }]),
+        "keyboard input while target window is foreground must pause agent"
+    );
+
+    engine.resume_agent("calc-ai").unwrap();
+    assert_eq!(
+        engine.get_cursor(&cur.cursor_id).unwrap().status,
+        CursorStatus::Idle
+    );
+
+    // 3. Physical cursor moves directly onto Calculator (even if Chrome is foreground) -> MUST pause!
+    let t3 = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 300,
+            foreground_hwnd: chrome_hwnd,
+            cursor_pos: PointI32::new(250, 250),
+            cursor_root_hwnd: calc_win.hwnd,
+            sampled_at_ms: 1_200,
+        },
+        &targets,
+    );
+    assert!(
+        matches!(t3.as_slice(), [PreemptionTransition::PausedByHuman { .. }]),
+        "mouse movement directly on target window must pause agent"
+    );
 }

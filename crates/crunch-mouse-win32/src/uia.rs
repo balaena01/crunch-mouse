@@ -464,16 +464,24 @@ impl InputBackend for UiAutomationBackend {
         BackendKind::UiAutomation
     }
 
-    fn capabilities(&self, _window: &WindowInfo) -> BackendCapabilities {
+    fn capabilities(&self, window: &WindowInfo) -> BackendCapabilities {
+        let mut notes = vec![
+            "Executes UI Automation patterns (Invoke, Value, Toggle, ExpandCollapse, Scroll, SelectionItem) without SetFocus".into(),
+        ];
+        if window.class_name.contains("ApplicationFrameWindow")
+            || window.app_name.eq_ignore_ascii_case("applicationframehost.exe")
+        {
+            notes.push(
+                "UWP/XAML apps (ApplicationFrameHost.exe) may self-activate and steal foreground focus on InvokePattern::Invoke() and absorb the first inactive invoke; check side_effects.changed_foreground_window and focus_warning".into(),
+            );
+        }
         BackendCapabilities {
             kind: BackendKind::UiAutomation,
             supported_ops: vec![AllowedOp::InvokeElement, AllowedOp::ReadUiTree],
             non_interfering: true,
             supports_unicode_text: true,
             supports_background_window: true,
-            notes: vec![
-                "Executes UI Automation patterns (Invoke, Value, Toggle, ExpandCollapse, Scroll, SelectionItem) without SetFocus".into(),
-            ],
+            notes,
         }
     }
 
@@ -637,10 +645,27 @@ impl InputBackend for UiAutomationBackend {
 
         let after_cursor = get_physical_cursor_pos();
         let after_fg = get_foreground_hwnd();
+        let changed_fg = before_fg != after_fg;
         let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+        let focus_warning = if changed_fg {
+            Some(format!(
+                "target app '{}' ({}) self-activated and changed foreground focus during UIA {:?}; UWP/XAML apps may force activation on Invoke() and absorb the first inactive click — verify target state before continuing",
+                window.app_name, window.class_name, element_action
+            ))
+        } else {
+            None
+        };
 
         let verification = if evidence.contains("verified") || evidence.contains("changed") {
             VerificationStatus::Verified { evidence }
+        } else if changed_fg {
+            VerificationStatus::Unverified {
+                reason: format!(
+                    "{evidence}; WARNING: target app '{}' self-activated foreground focus during UIA action (verify target state)",
+                    window.app_name
+                ),
+            }
         } else {
             VerificationStatus::Unverified {
                 reason: format!("{evidence}; awaiting external verification"),
@@ -653,10 +678,11 @@ impl InputBackend for UiAutomationBackend {
             verification,
             side_effects: SideEffectReport {
                 moved_physical_cursor: before_cursor != after_cursor,
-                changed_foreground_window: before_fg != after_fg,
+                changed_foreground_window: changed_fg,
                 modified_clipboard: false,
                 dispatched_to_target: true,
                 may_have_executed: true,
+                focus_warning,
             },
             latency_ms,
             diff: None,

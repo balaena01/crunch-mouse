@@ -155,22 +155,81 @@ impl Win32Runtime {
             let state_hm = Arc::clone(&state);
             let overlay_hm = overlay.as_ref().map(Arc::clone);
             let kernel_hm = Arc::clone(&kernel_gate);
+            let prev_paused: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
             Some(HumanPriorityMonitor::start(
                 Arc::clone(&state),
                 Duration::from_millis(50),
-                move || {
-                    if let Ok(st) = state_hm.lock() {
-                        for rec in st.snapshot().human_paused_agents {
-                            let target_st = if rec.aborted {
-                                KernelAgentStatus::Stopped
-                            } else {
-                                KernelAgentStatus::PausedByHuman
-                            };
-                            let _ = kernel_hm.check_step(&KernelRequest::TransitionAgent {
-                                agent_id: rec.agent_id,
-                                to_status: target_st,
-                            });
+                move |transitions, closed_windows| {
+                    for (owner, wid) in closed_windows {
+                        let _ = kernel_hm.check_step(&KernelRequest::ReleaseResource {
+                            agent_id: owner.clone(),
+                            resource: KernelResource::Window {
+                                window_id: wid.canonical(),
+                            },
+                        });
+                    }
+
+                    let mut synced_agents = HashSet::new();
+                    for tr in transitions {
+                        match tr {
+                            PreemptionTransition::PausedByHuman { agent_id, .. } => {
+                                let _ = kernel_hm.check_step(&KernelRequest::TransitionAgent {
+                                    agent_id: agent_id.clone(),
+                                    to_status: KernelAgentStatus::PausedByHuman,
+                                });
+                                synced_agents.insert(agent_id.clone());
+                            }
+                            PreemptionTransition::AutoResumed { agent_id, .. } => {
+                                let _ = kernel_hm.check_step(&KernelRequest::TransitionAgent {
+                                    agent_id: agent_id.clone(),
+                                    to_status: KernelAgentStatus::Idle,
+                                });
+                                synced_agents.insert(agent_id.clone());
+                            }
+                            PreemptionTransition::AbortedByHuman { agent_id, .. } => {
+                                let _ = kernel_hm.check_step(&KernelRequest::TransitionAgent {
+                                    agent_id: agent_id.clone(),
+                                    to_status: KernelAgentStatus::Stopped,
+                                });
+                                synced_agents.insert(agent_id.clone());
+                            }
                         }
+                    }
+
+                    if let Ok(st) = state_hm.lock() {
+                        let snap = st.snapshot();
+                        let mut cur_paused = HashSet::new();
+                        for rec in &snap.human_paused_agents {
+                            cur_paused.insert(rec.agent_id.clone());
+                            if !synced_agents.contains(&rec.agent_id) {
+                                let target_st = if rec.aborted {
+                                    KernelAgentStatus::Stopped
+                                } else {
+                                    KernelAgentStatus::PausedByHuman
+                                };
+                                let _ = kernel_hm.check_step(&KernelRequest::TransitionAgent {
+                                    agent_id: rec.agent_id.clone(),
+                                    to_status: target_st,
+                                });
+                            }
+                        }
+
+                        if let Ok(mut prev) = prev_paused.lock() {
+                            for old_agent in prev.iter() {
+                                if !cur_paused.contains(old_agent)
+                                    && !synced_agents.contains(old_agent)
+                                    && st.is_agent_active_for_kernel(old_agent)
+                                {
+                                    let _ =
+                                        kernel_hm.check_step(&KernelRequest::TransitionAgent {
+                                            agent_id: old_agent.clone(),
+                                            to_status: KernelAgentStatus::Idle,
+                                        });
+                                }
+                            }
+                            *prev = cur_paused;
+                        }
+
                         if let Some(ov) = overlay_hm.as_ref() {
                             ov.sync_cursors(st.cursors());
                         }
@@ -675,6 +734,14 @@ impl Win32Runtime {
         self.check_emergency_atomic()?;
         let live = self.resolve_window(window_id)?;
         self.ensure_agent_registered_in_kernel(agent_id, permissions.as_ref())?;
+        // Ensure Lean 4 kernel status is synchronized to active (`Idle`) whenever Rust
+        // considers this agent active (prevents stale PausedByHuman lockouts).
+        if self.state.lock().unwrap().is_agent_active_for_kernel(agent_id) {
+            let _ = self.kernel_gate.check_step(&KernelRequest::TransitionAgent {
+                agent_id: agent_id.to_string(),
+                to_status: KernelAgentStatus::Idle,
+            });
+        }
         self.gate_step(
             "assign_window",
             KernelRequest::AssignWindow {
@@ -969,6 +1036,7 @@ impl Win32Runtime {
             let can_use_cdp = matches!(target, CaptureTarget::Window | CaptureTarget::Client)
                 && options.crop_rect.is_none()
                 && !options.include_diff_overlay
+                && !options.grid
                 && !options.force_print_window
                 && self.cdp_backend.match_endpoint(win).is_some();
             if can_use_cdp {
@@ -1038,6 +1106,92 @@ impl Win32Runtime {
             .transform(pt, space, CoordinateSpace::DesktopAbsolute)?
             .round_i32();
         Ok((client, desktop))
+    }
+
+    /// Smoothly slides a virtual cursor from its current position to `target_client` over `duration_ms`
+    /// using ~16ms cubic-smoothstep steps, aborting immediately on emergency stop or human pause.
+    pub fn smooth_slide_cursor(
+        &self,
+        agent_id: &str,
+        cursor_id: &str,
+        window_id: WindowId,
+        target_client: PointI32,
+        duration_ms: u64,
+    ) -> Result<(), CoreError> {
+        let dur_ms = duration_ms.min(3_000);
+        if dur_ms == 0 {
+            return Ok(());
+        }
+        self.check_emergency_atomic()?;
+        let live = self.resolve_window(window_id)?;
+
+        // Pre-authorize move against EngineState before animating.
+        let start_desktop = {
+            let mut st = self.state.lock().unwrap();
+            st.authorize_action(
+                agent_id,
+                cursor_id,
+                &live,
+                &InputAction::Move {
+                    x: target_client.x,
+                    y: target_client.y,
+                },
+                None,
+            )?;
+            st.get_cursor(cursor_id)
+                .map(|c| c.position)
+                .unwrap_or_else(|| {
+                    PointI32::new(
+                        live.client_rect.left + live.client_rect.width() / 2,
+                        live.client_rect.top + live.client_rect.height() / 2,
+                    )
+                })
+        };
+
+        let target_desktop = PointI32::new(
+            live.client_rect.left + target_client.x,
+            live.client_rect.top + target_client.y,
+        );
+        let steps = ((dur_ms as f64) / 16.0).ceil().clamp(1.0, 188.0) as u32;
+        let step_sleep = Duration::from_millis((dur_ms / u64::from(steps)).max(1));
+
+        for s in 1..=steps {
+            self.check_emergency_atomic()?;
+            {
+                let mut st = self.state.lock().unwrap();
+                st.check_agent_not_paused_or_stopped(agent_id)?;
+                let raw_t = f64::from(s) / f64::from(steps);
+                // Smoothstep easing: 3t^2 - 2t^3
+                let ease = raw_t * raw_t * (3.0 - 2.0 * raw_t);
+                let x = f64::from(start_desktop.x)
+                    + f64::from(target_desktop.x - start_desktop.x) * ease;
+                let y = f64::from(start_desktop.y)
+                    + f64::from(target_desktop.y - start_desktop.y) * ease;
+                st.set_cursor_slide_position(
+                    cursor_id,
+                    PointI32::new(x.round() as i32, y.round() as i32),
+                );
+            }
+            self.sync_overlay();
+            if s < steps {
+                thread::sleep(step_sleep);
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits for `duration`, checking the atomic emergency-stop flag every ~20ms for immediate abort.
+    pub fn wait_interruptible(&self, duration: Duration) -> Result<(), CoreError> {
+        let deadline = Instant::now() + duration;
+        loop {
+            self.check_emergency_atomic()?;
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            thread::sleep(remaining.min(Duration::from_millis(20)));
+        }
     }
 
     /// Authorizes via Lean 4 kernel + EngineState, executes, optionally verifies before/after UI+pixel state,
@@ -1203,7 +1357,10 @@ impl Win32Runtime {
             }
         };
 
-        if verify_outcome && !matches!(outcome.verification, VerificationStatus::Verified { .. }) {
+        if verify_outcome
+            && outcome.dispatched
+            && !matches!(outcome.verification, VerificationStatus::Verified { .. })
+        {
             thread::sleep(Duration::from_millis(25));
             let after_uia = UiAutomationBackend::compute_tree_digest(&live);
             let after_rgba = self.capture_pool.capture_raw_rgba(&live, roi);

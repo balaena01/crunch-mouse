@@ -162,6 +162,10 @@ pub struct SideEffectReport {
     /// True if the action may have already taken effect in the target app.
     /// The selector MUST NOT retry on a fallback backend when this is true (FR-006).
     pub may_have_executed: bool,
+    /// Optional diagnostic warning when the target app itself self-activated / stole foreground
+    /// focus (e.g. UWP/XAML `InvokePattern::Invoke()`), reported honestly without OS focus hacks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_warning: Option<String>,
 }
 
 /// Distinguishes event-dispatch success from verified UI/pixel state change (FR-012).
