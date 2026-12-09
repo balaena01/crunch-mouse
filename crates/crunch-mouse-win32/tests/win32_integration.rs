@@ -521,10 +521,33 @@ fn phase2_human_preemption_dialog_inheritance_target_close_and_wgc_pool() {
         allow_owned_dialogs: true,
         allow_popup_menus: true,
     });
-    let inherited = runtime
-        .inherit_dialog("p2-agent", wid, dlg_wid, None)
-        .unwrap();
-    assert_eq!(inherited.owner_agent.as_deref(), Some("p2-agent"));
+    if found.is_elevated == Some(true) {
+        // Elevated runners (e.g. GitHub Actions Administrator) verify on a live
+        // Win32 dialog that elevated dialogs are NEVER auto-inherited even with opt-in enabled.
+        let dialogs_enabled = runtime.list_dialogs(wid).unwrap();
+        let found_after = dialogs_enabled
+            .iter()
+            .find(|d| d.window_id == dlg_wid)
+            .expect("owned dialog still discovered");
+        assert!(
+            !found_after.eligible_for_inheritance,
+            "elevated dialog must remain ineligible even when dialog policy is enabled"
+        );
+        match runtime.inherit_dialog("p2-agent", wid, dlg_wid, None) {
+            Err(CoreError::DialogInheritanceDenied { reason, .. }) => {
+                assert!(
+                    reason.contains("elevated"),
+                    "expected elevated denial reason, got: {reason}"
+                );
+            }
+            other => panic!("expected DialogInheritanceDenied for elevated dialog, got {other:?}"),
+        }
+    } else {
+        let inherited = runtime
+            .inherit_dialog("p2-agent", wid, dlg_wid, None)
+            .unwrap();
+        assert_eq!(inherited.owner_agent.as_deref(), Some("p2-agent"));
+    }
     drop(dlg);
 
     // 4. Deterministic human preemption -> PausedByHuman -> AutoAfterIdleMs resume (FR-018).
