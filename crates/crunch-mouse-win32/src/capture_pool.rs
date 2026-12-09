@@ -48,8 +48,9 @@ struct PooledWgcSession {
     window_size: (i32, i32),
     closed: Arc<AtomicBool>,
     item_closed: Arc<AtomicBool>,
+    ever_received_frame: Arc<AtomicBool>,
     session: Option<GraphicsCaptureSession>,
-    frame_pool: Direct3D11CaptureFramePool,
+    frame_pool: Option<Direct3D11CaptureFramePool>,
     item: Option<GraphicsCaptureItem>,
     token: EventRegistrationToken,
     latest: Arc<(Mutex<LatestFrame>, Condvar)>,
@@ -59,28 +60,36 @@ struct PooledWgcSession {
 impl Drop for PooledWgcSession {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::SeqCst);
-        let _ = self.frame_pool.RemoveFrameArrived(self.token);
+        if let Some(pool) = self.frame_pool.as_ref() {
+            let _ = pool.RemoveFrameArrived(self.token);
+        }
         let alive = !self.item_closed.load(Ordering::SeqCst)
             && unsafe { IsWindow(u64_to_hwnd(self.hwnd)) }.as_bool();
-        if alive {
+        let had_frame = self.ever_received_frame.load(Ordering::Acquire);
+        if alive && had_frame {
             if let Some(sess) = self.session.take() {
                 let _ = sess.Close();
             }
-            let _ = self.frame_pool.Close();
+            if let Some(pool) = self.frame_pool.take() {
+                let _ = pool.Close();
+            }
             let _ = self.item.take();
         } else {
-            // Release all DXGI frame buffers synchronously, then offload dead-HWND
-            // GraphicsCaptureSession teardown to a detached thread to avoid a Windows 11
-            // DWM hang when the captured window's thread has already exited.
-            let _ = self.frame_pool.Close();
+            // Offload WinRT/DWM teardown to a detached reaper thread when the target
+            // window is dead OR WGC never produced a frame (e.g. headless CI / WARP stall),
+            // avoiding synchronous `Close()` hangs on the WGC pool worker thread.
             let sess = self.session.take();
+            let pool = self.frame_pool.take();
             let item = self.item.take();
-            if sess.is_some() || item.is_some() {
+            if sess.is_some() || pool.is_some() || item.is_some() {
                 let _ = thread::Builder::new()
                     .name("crunch-mouse-wgc-reap".into())
                     .spawn(move || {
                         if let Some(s) = sess {
                             let _ = s.Close();
+                        }
+                        if let Some(p) = pool {
+                            let _ = p.Close();
                         }
                         drop(item);
                     });
@@ -128,6 +137,7 @@ impl PooledWgcSession {
 
         let closed = Arc::new(AtomicBool::new(false));
         let item_closed = Arc::new(AtomicBool::new(false));
+        let ever_received_frame = Arc::new(AtomicBool::new(false));
         let item_closed_cb = Arc::clone(&item_closed);
         let _ = item.Closed(&TypedEventHandler::<GraphicsCaptureItem, _>::new(
             move |_, _| {
@@ -136,6 +146,7 @@ impl PooledWgcSession {
             },
         ));
         let closed_cb = Arc::clone(&closed);
+        let ever_received_frame_cb = Arc::clone(&ever_received_frame);
         let latest = Arc::new((
             Mutex::new(LatestFrame {
                 seq: 0,
@@ -163,6 +174,7 @@ impl PooledWgcSession {
                                         if let Ok(img) =
                                             readback_d3d11_texture(&device_cb, &ctx_cb, &tex)
                                         {
+                                            ever_received_frame_cb.store(true, Ordering::Release);
                                             let (lock, cvar) = &*latest_cb;
                                             if let Ok(mut guard) = lock.lock() {
                                                 guard.seq += 1;
@@ -191,8 +203,9 @@ impl PooledWgcSession {
             window_size: expected_size,
             closed,
             item_closed,
+            ever_received_frame,
             session: Some(session),
-            frame_pool,
+            frame_pool: Some(frame_pool),
             item: Some(item),
             token,
             latest,
@@ -262,6 +275,7 @@ pub struct WgcSessionPool {
     tx: Mutex<mpsc::Sender<PoolCmd>>,
     active_count: Arc<AtomicUsize>,
     last_frames: Mutex<HashMap<WindowId, RgbaImage>>,
+    worker_done: Arc<(Mutex<bool>, Condvar)>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -277,10 +291,23 @@ impl WgcSessionPool {
         let (tx, rx) = mpsc::channel::<PoolCmd>();
         let active_count = Arc::new(AtomicUsize::new(0));
         let active_c = Arc::clone(&active_count);
+        let worker_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_done_c = Arc::clone(&worker_done);
 
         let handle = thread::Builder::new()
             .name("crunch-mouse-wgc-pool".into())
             .spawn(move || {
+                struct WorkerDoneGuard(Arc<(Mutex<bool>, Condvar)>);
+                impl Drop for WorkerDoneGuard {
+                    fn drop(&mut self) {
+                        let (lock, cvar) = &*self.0;
+                        if let Ok(mut done) = lock.lock() {
+                            *done = true;
+                            cvar.notify_all();
+                        }
+                    }
+                }
+                let _done_guard = WorkerDoneGuard(worker_done_c);
                 run_wgc_worker(rx, max_sessions, idle_ttl, active_c);
             })
             .ok();
@@ -289,6 +316,7 @@ impl WgcSessionPool {
             tx: Mutex::new(tx),
             active_count,
             last_frames: Mutex::new(HashMap::new()),
+            worker_done,
             handle,
         }
     }
@@ -529,7 +557,19 @@ impl Drop for WgcSessionPool {
             let _ = tx.send(PoolCmd::Shutdown);
         }
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            let (lock, cvar) = &*self.worker_done;
+            let finished = lock
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    cvar.wait_timeout_while(g, Duration::from_secs(2), |done| !*done)
+                        .ok()
+                })
+                .is_some_and(|(g, _)| *g);
+            if finished {
+                let _ = h.join();
+            }
+            // If WinRT/DWM refuses to return during shutdown, detach instead of hanging forever.
         }
     }
 }

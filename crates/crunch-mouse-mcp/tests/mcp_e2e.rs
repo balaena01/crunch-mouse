@@ -1,8 +1,15 @@
 use std::io::{BufReader, Cursor, Read, Write};
 use std::net::TcpStream;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::Duration;
+
+fn serialize_mcp_e2e_test() -> MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 use crunch_mouse_core::OperationMode;
 use crunch_mouse_mcp::{handle_jsonrpc_message, serve_stdio, spawn_loopback_http};
@@ -22,6 +29,7 @@ fn parse_tool_json(resp: &Value) -> Value {
 
 #[test]
 fn mcp_stdio_end_to_end_lifecycle_and_safety_guards() {
+    let _serial = serialize_mcp_e2e_test();
     let runtime = Win32Runtime::new(RuntimeConfig {
         mode: OperationMode::StrictIsolated,
         enable_overlay: false,
@@ -272,6 +280,7 @@ fn mcp_stdio_end_to_end_lifecycle_and_safety_guards() {
 
 #[test]
 fn mcp_stdio_disconnect_cleans_up_locks_and_cursors() {
+    let _serial = serialize_mcp_e2e_test();
     let runtime = Win32Runtime::new(RuntimeConfig {
         mode: OperationMode::StrictIsolated,
         enable_overlay: false,
@@ -345,6 +354,7 @@ fn loopback_http_requires_bearer_token_and_binds_localhost() {
 
 #[test]
 fn mcp_phase3_assign_progress_handoff_and_kernel_status() {
+    let _serial = serialize_mcp_e2e_test();
     let runtime = Win32Runtime::new(RuntimeConfig {
         mode: OperationMode::StrictIsolated,
         enable_overlay: false,
@@ -486,6 +496,7 @@ fn mcp_phase3_assign_progress_handoff_and_kernel_status() {
 
 #[test]
 fn mcp_phase4_vlm_screenshot_adapters_cdp_and_replay() {
+    let _serial = serialize_mcp_e2e_test();
     let scratch_log = std::env::var("CRUNCH_SCRATCH")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir())
@@ -604,6 +615,7 @@ fn mcp_phase4_vlm_screenshot_adapters_cdp_and_replay() {
 
 #[test]
 fn mcp_compact_list_windows_grid_screenshot_smooth_move_and_click_wait() {
+    let _serial = serialize_mcp_e2e_test();
     let runtime = Win32Runtime::new(RuntimeConfig {
         mode: OperationMode::StrictIsolated,
         enable_overlay: false,
@@ -720,6 +732,7 @@ fn mcp_compact_list_windows_grid_screenshot_smooth_move_and_click_wait() {
 
 #[test]
 fn mcp_get_ui_tree_compact_default_and_full_tree_mode() {
+    let _serial = serialize_mcp_e2e_test();
     let runtime = Win32Runtime::new(RuntimeConfig {
         mode: OperationMode::StrictIsolated,
         enable_overlay: false,

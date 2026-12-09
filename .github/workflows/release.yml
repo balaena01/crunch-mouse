@@ -12,6 +12,7 @@ jobs:
   release-windows:
     name: Build & Publish Windows x64 Release
     runs-on: windows-latest
+    timeout-minutes: 20
     defaults:
       run:
         shell: pwsh

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -412,6 +412,7 @@ pub struct OverlayManager {
     tx: mpsc::Sender<OverlayCommand>,
     stats: Arc<Mutex<OverlayStatsInternal>>,
     overlay_hwnds: Arc<Mutex<HashSet<u64>>>,
+    worker_done: Arc<(Mutex<bool>, Condvar)>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -465,12 +466,25 @@ impl OverlayManager {
         let (tx, rx) = mpsc::channel();
         let stats = Arc::new(Mutex::new(OverlayStatsInternal::default()));
         let overlay_hwnds = Arc::new(Mutex::new(HashSet::new()));
+        let worker_done = Arc::new((Mutex::new(false), Condvar::new()));
         let stats_clone = Arc::clone(&stats);
         let hwnds_clone = Arc::clone(&overlay_hwnds);
+        let done_clone = Arc::clone(&worker_done);
 
         let handle = thread::Builder::new()
             .name("crunch-mouse-overlay".into())
             .spawn(move || {
+                struct OverlayDoneGuard(Arc<(Mutex<bool>, Condvar)>);
+                impl Drop for OverlayDoneGuard {
+                    fn drop(&mut self) {
+                        let (lock, cvar) = &*self.0;
+                        if let Ok(mut done) = lock.lock() {
+                            *done = true;
+                            cvar.notify_all();
+                        }
+                    }
+                }
+                let _done_guard = OverlayDoneGuard(done_clone);
                 run_overlay_loop(rx, stats_clone, hwnds_clone);
             })
             .ok();
@@ -479,6 +493,7 @@ impl OverlayManager {
             tx,
             stats,
             overlay_hwnds,
+            worker_done,
             handle,
         }
     }
@@ -506,7 +521,18 @@ impl Drop for OverlayManager {
     fn drop(&mut self) {
         let _ = self.tx.send(OverlayCommand::Shutdown);
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            let (lock, cvar) = &*self.worker_done;
+            let finished = lock
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    cvar.wait_timeout_while(g, Duration::from_secs(2), |done| !*done)
+                        .ok()
+                })
+                .is_some_and(|(g, _)| *g);
+            if finished {
+                let _ = h.join();
+            }
         }
     }
 }

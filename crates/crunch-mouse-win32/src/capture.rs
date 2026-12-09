@@ -493,13 +493,26 @@ fn capture_hwnd_wgc(hwnd: HWND) -> Result<(RgbaImage, &'static str), String> {
         .StartCapture()
         .map_err(|e| format!("StartCapture failed: {e}"))?;
 
-    let frame_res = rx
-        .recv_timeout(Duration::from_millis(800))
-        .map_err(|_| "timed out waiting for WGC frame".to_string())?;
-
-    let _ = frame_pool.RemoveFrameArrived(token);
-    let _ = session.Close();
-    let _ = frame_pool.Close();
+    let frame_res = match rx.recv_timeout(Duration::from_millis(800)) {
+        Ok(res) => {
+            let _ = frame_pool.RemoveFrameArrived(token);
+            let _ = session.Close();
+            let _ = frame_pool.Close();
+            res
+        }
+        Err(_) => {
+            let _ = frame_pool.RemoveFrameArrived(token);
+            // Offload stalled headless/WARP WGC teardown so timeout never hangs caller.
+            let _ = std::thread::Builder::new()
+                .name("crunch-mouse-wgc-oneshot-reap".into())
+                .spawn(move || {
+                    let _ = session.Close();
+                    let _ = frame_pool.Close();
+                    drop(item);
+                });
+            return Err("timed out waiting for WGC frame".to_string());
+        }
+    };
 
     frame_res.map(|img| (img, driver_name))
 }

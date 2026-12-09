@@ -1,6 +1,16 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Serializes in-process Win32 desktop / UIA / WGC / overlay integration tests so
+/// concurrent test threads do not contend on shared COM/DWM/Z-order state within
+/// one process (especially on headless CI runners).
+fn serialize_win32_test() -> MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 use crunch_mouse_core::{
     CaptureStatus, CaptureTarget, CharacterProfile, CoordinateSpace, CoreError, CursorColor,
@@ -16,6 +26,7 @@ use crunch_mouse_win32::{
 
 #[test]
 fn win32_background_input_uia_capture_and_non_interference() {
+    let _serial = serialize_win32_test();
     let runtime = Win32Runtime::new(RuntimeConfig {
         mode: OperationMode::StrictIsolated,
         enable_overlay: true,
@@ -285,6 +296,7 @@ fn win32_background_input_uia_capture_and_non_interference() {
 
 #[test]
 fn phase2_four_agents_concurrent_windows_and_lock_contention() {
+    let _serial = serialize_win32_test();
     let runtime = Arc::new(Win32Runtime::new(RuntimeConfig {
         mode: OperationMode::StrictIsolated,
         enable_overlay: false,
@@ -384,6 +396,7 @@ fn phase2_four_agents_concurrent_windows_and_lock_contention() {
 
 #[test]
 fn phase2_human_preemption_dialog_inheritance_target_close_and_wgc_pool() {
+    let _serial = serialize_win32_test();
     let scratch_log = std::env::var("CRUNCH_SCRATCH")
         .map(|s| std::path::PathBuf::from(s).join("phase2_test_audit.jsonl"))
         .unwrap_or_else(|_| std::env::temp_dir().join("crunch_mouse_phase2_audit.jsonl"));
@@ -868,6 +881,7 @@ fn phase3_lean4_kernel_rejects_all_seven_forbidden_cases() {
 
 #[test]
 fn phase3_character_png_badge_gm_assign_progress_and_atomic_handoff() {
+    let _serial = serialize_win32_test();
     let badge_path = std::env::var("CRUNCH_SCRATCH")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir())
@@ -1450,6 +1464,7 @@ fn phase4_jsonrpc_app_adapter_blender_ipc_mock() {
 
 #[test]
 fn phase4_vlm_jpeg_crop_diff_overlay_and_replay_visual_and_execute() {
+    let _serial = serialize_win32_test();
     use crunch_mouse_core::{CoordinateSpace, ImageFormat, PointF64, RectI32, ReplayMode, ReplayStepStatus};
 
     let scratch_log = std::env::var("CRUNCH_SCRATCH")
@@ -1659,6 +1674,7 @@ fn phase4_vlm_jpeg_crop_diff_overlay_and_replay_visual_and_execute() {
 
 #[test]
 fn human_auto_resume_syncs_lean4_kernel_back_to_active_and_ignores_other_window() {
+    let _serial = serialize_win32_test();
     // Enable LIVE HumanPriorityMonitor + LIVE Lean 4 kernel with fast 150ms auto-resume!
     let runtime = Win32Runtime::new(RuntimeConfig {
         mode: OperationMode::StrictIsolated,
@@ -1784,6 +1800,7 @@ fn human_auto_resume_syncs_lean4_kernel_back_to_active_and_ignores_other_window(
 
 #[test]
 fn smooth_slide_and_interruptible_wait_abort_on_emergency_stop() {
+    let _serial = serialize_win32_test();
     let runtime = Arc::new(Win32Runtime::new(RuntimeConfig {
         mode: OperationMode::StrictIsolated,
         enable_overlay: false,
@@ -1845,6 +1862,7 @@ fn smooth_slide_and_interruptible_wait_abort_on_emergency_stop() {
 
 #[test]
 fn win32_edit_newlines_tabs_surrogate_emoji_and_ctrl_shortcuts() {
+    let _serial = serialize_win32_test();
     let runtime = Win32Runtime::new(RuntimeConfig {
         mode: OperationMode::StrictIsolated,
         enable_overlay: false,

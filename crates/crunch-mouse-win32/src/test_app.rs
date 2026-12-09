@@ -1,5 +1,5 @@
 use std::ffi::c_void;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -11,16 +11,17 @@ use windows::Win32::Graphics::Gdi::{
     SetBkMode, SetTextColor, DT_LEFT, DT_WORDBREAK, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, MoveWindow, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SendMessageTimeoutW, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CS_DBLCLKS, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, MSG, SMTO_ABORTIFHUNG, SWP_NOACTIVATE,
+    PostQuitMessage, PostThreadMessageW, RegisterClassExW, SendMessageTimeoutW, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CS_DBLCLKS,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, MSG, SMTO_ABORTIFHUNG, SWP_NOACTIVATE,
     SWP_SHOWWINDOW, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WM_CLOSE, WM_COMMAND, WM_DESTROY,
     WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_USER, WNDCLASSEXW, WS_BORDER, WS_CHILD,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::dpi::init_dpi_awareness;
@@ -29,6 +30,64 @@ use crate::window_discovery::{hwnd_to_u64, u64_to_hwnd, window_info_from_hwnd};
 const ID_ACTION_BUTTON: usize = 1001;
 const ID_CHECK_BUTTON: usize = 1002;
 const ID_EDIT_CONTROL: usize = 1003;
+const WM_SPAWN_OWNED_DIALOG: u32 = WM_USER + 0x42;
+
+type DoneSignal = Arc<(Mutex<bool>, Condvar)>;
+
+fn new_done_signal() -> DoneSignal {
+    Arc::new((Mutex::new(false), Condvar::new()))
+}
+
+struct SignalOnDrop(DoneSignal);
+
+impl Drop for SignalOnDrop {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_all();
+        }
+    }
+}
+
+fn wait_done(signal: &DoneSignal, timeout: Duration) -> bool {
+    let (lock, cvar) = &**signal;
+    lock.lock()
+        .ok()
+        .and_then(|g| cvar.wait_timeout_while(g, timeout, |done| !*done).ok())
+        .is_some_and(|(g, _)| *g)
+}
+
+fn shutdown_window_thread(
+    hwnd: u64,
+    thread_id: u32,
+    done: &DoneSignal,
+    handle: &mut Option<JoinHandle<()>>,
+) {
+    let _ = unsafe { PostMessageW(u64_to_hwnd(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    if !wait_done(done, Duration::from_millis(1500)) {
+        let _ = unsafe { PostMessageW(u64_to_hwnd(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        if thread_id != 0 {
+            let _ = unsafe { PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        }
+        let _ = wait_done(done, Duration::from_millis(1500));
+    }
+    if let Some(h) = handle.take() {
+        if wait_done(done, Duration::from_millis(50)) {
+            let _ = h.join();
+        }
+    }
+}
+
+struct SpawnDialogRequest {
+    title: String,
+    reply: mpsc::Sender<Result<u64, String>>,
+    destroyed: DoneSignal,
+}
+
+struct OwnedDialogUserData {
+    _signal_on_drop: SignalOnDrop,
+}
 
 const ES_MULTILINE_BIT: u32 = 0x0004;
 const ES_AUTOVSCROLL_BIT: u32 = 0x0040;
@@ -75,7 +134,9 @@ struct WindowUserData {
 pub struct TestWin32App {
     hwnd: u64,
     edit_hwnd: u64,
+    thread_id: u32,
     state: Arc<Mutex<SharedState>>,
+    done: DoneSignal,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -107,11 +168,15 @@ impl TestWin32App {
         let title_owned = title.to_string();
         let state = Arc::new(Mutex::new(SharedState::default()));
         let state_thread = Arc::clone(&state);
-        let (tx, rx) = mpsc::channel::<Result<(u64, u64), String>>();
+        let done = new_done_signal();
+        let done_thread = Arc::clone(&done);
+        let (tx, rx) = mpsc::channel::<Result<(u64, u64, u32), String>>();
 
         let handle = thread::Builder::new()
             .name("crunch-mouse-test-app".into())
             .spawn(move || {
+                let _done_guard = SignalOnDrop(done_thread);
+                let tid = unsafe { GetCurrentThreadId() };
                 init_dpi_awareness();
                 let class_name: Vec<u16> =
                     "CrunchMouseTestAppClass\0".encode_utf16().collect();
@@ -254,7 +319,7 @@ impl TestWin32App {
                     }
                 }
 
-                let _ = tx.send(Ok((hwnd_to_u64(hwnd), hwnd_to_u64(edit_hwnd))));
+                let _ = tx.send(Ok((hwnd_to_u64(hwnd), hwnd_to_u64(edit_hwnd), tid)));
 
                 let mut msg = MSG::default();
                 while unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) }.as_bool() {
@@ -269,7 +334,7 @@ impl TestWin32App {
             })
             .map_err(|e| format!("failed to spawn test app thread: {e}"))?;
 
-        let (hwnd, edit_hwnd) = rx
+        let (hwnd, edit_hwnd, thread_id) = rx
             .recv_timeout(Duration::from_secs(3))
             .map_err(|_| "timed out waiting for test app window creation".to_string())??;
 
@@ -279,7 +344,9 @@ impl TestWin32App {
         Ok(Self {
             hwnd,
             edit_hwnd,
+            thread_id,
             state,
+            done,
             handle: Some(handle),
         })
     }
@@ -371,24 +438,50 @@ impl TestWin32App {
 
     /// Closes this test window immediately (simulates target window terminating mid-operation, FR-019).
     pub fn close_now(&mut self) {
-        let _ = unsafe { PostMessageW(u64_to_hwnd(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
+        shutdown_window_thread(self.hwnd, self.thread_id, &self.done, &mut self.handle);
     }
 
-    /// Spawns a non-activating popup dialog owned by this window (`GW_OWNER = self.hwnd`, FR-015).
+    /// Spawns a non-activating popup dialog owned by this window (`GW_OWNER = self.hwnd`, FR-015)
+    /// on the same Win32 UI thread to avoid cross-thread `AttachThreadInput` deadlocks.
     pub fn spawn_owned_dialog(&self, title: &str) -> Result<TestOwnedDialog, String> {
-        TestOwnedDialog::spawn(self.hwnd, title)
+        let (tx, rx) = mpsc::channel::<Result<u64, String>>();
+        let destroyed = new_done_signal();
+        let req = Box::new(SpawnDialogRequest {
+            title: title.to_string(),
+            reply: tx,
+            destroyed: Arc::clone(&destroyed),
+        });
+        let req_ptr = Box::into_raw(req);
+        let posted = unsafe {
+            PostMessageW(
+                u64_to_hwnd(self.hwnd),
+                WM_SPAWN_OWNED_DIALOG,
+                WPARAM(0),
+                LPARAM(req_ptr as isize),
+            )
+        };
+        if let Err(e) = posted {
+            unsafe {
+                drop(Box::from_raw(req_ptr));
+            }
+            return Err(format!("PostMessageW(WM_SPAWN_OWNED_DIALOG) failed: {e}"));
+        }
+        let hwnd = rx
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|_| "timed out waiting for same-thread owned dialog".to_string())??;
+        thread::sleep(Duration::from_millis(40));
+        Ok(TestOwnedDialog {
+            hwnd,
+            thread_id: 0,
+            done: destroyed,
+            handle: None,
+        })
     }
 }
 
 impl Drop for TestWin32App {
     fn drop(&mut self) {
-        let _ = unsafe { PostMessageW(u64_to_hwnd(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
+        shutdown_window_thread(self.hwnd, self.thread_id, &self.done, &mut self.handle);
     }
 }
 
@@ -560,6 +653,14 @@ unsafe extern "system" fn test_app_wnd_proc(
                 let _ = InvalidateRect(hwnd, None, false);
             }
         }
+        WM_SPAWN_OWNED_DIALOG => {
+            if lparam.0 != 0 {
+                let req = Box::from_raw(lparam.0 as *mut SpawnDialogRequest);
+                let res = create_same_thread_owned_dialog(hwnd, &req.title, req.destroyed);
+                let _ = req.reply.send(res);
+            }
+            return LRESULT(0);
+        }
         WM_CLOSE => {
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
@@ -576,15 +677,21 @@ unsafe extern "system" fn test_app_wnd_proc(
 /// Topmost non-activating occluder window owned by our test process (verifies occluded capture & cursor hiding).
 pub struct TestOccluderWindow {
     hwnd: u64,
+    thread_id: u32,
+    done: DoneSignal,
     handle: Option<JoinHandle<()>>,
 }
 
 impl TestOccluderWindow {
     pub fn spawn(x: i32, y: i32, width: i32, height: i32) -> Result<Self, String> {
-        let (tx, rx) = mpsc::channel::<Result<u64, String>>();
+        let done = new_done_signal();
+        let done_thread = Arc::clone(&done);
+        let (tx, rx) = mpsc::channel::<Result<(u64, u32), String>>();
         let handle = thread::Builder::new()
             .name("crunch-mouse-test-occluder".into())
             .spawn(move || {
+                let _done_guard = SignalOnDrop(done_thread);
+                let tid = unsafe { GetCurrentThreadId() };
                 init_dpi_awareness();
                 let class_name: Vec<u16> =
                     "CrunchMouseTestOccluderClass\0".encode_utf16().collect();
@@ -633,7 +740,7 @@ impl TestOccluderWindow {
                         SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
                 }
-                let _ = tx.send(Ok(hwnd_to_u64(hwnd)));
+                let _ = tx.send(Ok((hwnd_to_u64(hwnd), tid)));
 
                 let mut msg = MSG::default();
                 while unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) }.as_bool() {
@@ -643,12 +750,14 @@ impl TestOccluderWindow {
             })
             .map_err(|e| format!("failed to spawn occluder thread: {e}"))?;
 
-        let hwnd = rx
+        let (hwnd, thread_id) = rx
             .recv_timeout(Duration::from_secs(3))
             .map_err(|_| "timed out waiting for occluder window".to_string())??;
         thread::sleep(Duration::from_millis(50));
         Ok(Self {
             hwnd,
+            thread_id,
+            done,
             handle: Some(handle),
         })
     }
@@ -660,10 +769,84 @@ impl TestOccluderWindow {
 
 impl Drop for TestOccluderWindow {
     fn drop(&mut self) {
-        let _ = unsafe { PostMessageW(u64_to_hwnd(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        shutdown_window_thread(self.hwnd, self.thread_id, &self.done, &mut self.handle);
+    }
+}
+
+unsafe fn create_same_thread_owned_dialog(
+    owner_hwnd: HWND,
+    title: &str,
+    destroyed: DoneSignal,
+) -> Result<u64, String> {
+    let class_name: Vec<u16> = "CrunchMouseSameThreadDialogClass\0"
+        .encode_utf16()
+        .collect();
+    let hinstance = GetModuleHandleW(None).unwrap_or_default();
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(owned_dialog_wnd_proc),
+        hInstance: hinstance.into(),
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        ..Default::default()
+    };
+    let _ = RegisterClassExW(&wc);
+
+    let title_w: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    let hwnd = CreateWindowExW(
+        WS_EX_NOACTIVATE,
+        PCWSTR(class_name.as_ptr()),
+        PCWSTR(title_w.as_ptr()),
+        WS_OVERLAPPEDWINDOW,
+        220,
+        220,
+        300,
+        180,
+        owner_hwnd,
+        None,
+        hinstance,
+        None,
+    )
+    .map_err(|e| format!("CreateWindowExW same-thread dialog failed: {e}"))?;
+
+    let data = Box::new(OwnedDialogUserData {
+        _signal_on_drop: SignalOnDrop(destroyed),
+    });
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(data) as isize);
+    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    Ok(hwnd_to_u64(hwnd))
+}
+
+unsafe extern "system" fn owned_dialog_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut client = RECT::default();
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut client);
+            let brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x0011AA33));
+            let _ = FillRect(hdc, &client, brush);
+            let _ = DeleteObject(brush);
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
         }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut OwnedDialogUserData;
+            if !ptr.is_null() {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(ptr));
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
@@ -700,16 +883,22 @@ unsafe extern "system" fn occluder_wnd_proc(
 /// Non-activating popup dialog owned by a parent `TestWin32App` window (tests FR-015 dialog tracking).
 pub struct TestOwnedDialog {
     hwnd: u64,
+    thread_id: u32,
+    done: DoneSignal,
     handle: Option<JoinHandle<()>>,
 }
 
 impl TestOwnedDialog {
     pub fn spawn(owner_hwnd: u64, title: &str) -> Result<Self, String> {
         let title_owned = title.to_string();
-        let (tx, rx) = mpsc::channel::<Result<u64, String>>();
+        let done = new_done_signal();
+        let done_thread = Arc::clone(&done);
+        let (tx, rx) = mpsc::channel::<Result<(u64, u32), String>>();
         let handle = thread::Builder::new()
             .name("crunch-mouse-test-dialog".into())
             .spawn(move || {
+                let _done_guard = SignalOnDrop(done_thread);
+                let tid = unsafe { GetCurrentThreadId() };
                 init_dpi_awareness();
                 let class_name: Vec<u16> =
                     "CrunchMouseTestDialogClass\0".encode_utf16().collect();
@@ -750,7 +939,7 @@ impl TestOwnedDialog {
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 }
-                let _ = tx.send(Ok(hwnd_to_u64(hwnd)));
+                let _ = tx.send(Ok((hwnd_to_u64(hwnd), tid)));
 
                 let mut msg = MSG::default();
                 while unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) }.as_bool() {
@@ -760,12 +949,14 @@ impl TestOwnedDialog {
             })
             .map_err(|e| format!("failed to spawn dialog thread: {e}"))?;
 
-        let hwnd = rx
+        let (hwnd, thread_id) = rx
             .recv_timeout(Duration::from_secs(3))
             .map_err(|_| "timed out waiting for owned dialog".to_string())??;
         thread::sleep(Duration::from_millis(50));
         Ok(Self {
             hwnd,
+            thread_id,
+            done,
             handle: Some(handle),
         })
     }
@@ -785,9 +976,11 @@ impl TestOwnedDialog {
 
 impl Drop for TestOwnedDialog {
     fn drop(&mut self) {
-        let _ = unsafe { PostMessageW(u64_to_hwnd(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        if self.handle.is_some() {
+            shutdown_window_thread(self.hwnd, self.thread_id, &self.done, &mut self.handle);
+        } else {
+            let _ = unsafe { PostMessageW(u64_to_hwnd(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            let _ = wait_done(&self.done, Duration::from_millis(1500));
         }
     }
 }
