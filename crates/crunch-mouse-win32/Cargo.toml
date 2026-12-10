@@ -6,15 +6,13 @@ license.workspace = true
 repository.workspace = true
 description = "Windows native Win32/WinRT/COM PlatformBackend implementation for crunch-mouse"
 
-[dependencies]
+[target.'cfg(windows)'.dependencies]
 crunch-mouse-core.workspace = true
 crunch-mouse-runtime.workspace = true
 png.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-
-[target.'cfg(windows)'.dependencies]
 windows.workspace = true
 
-[dev-dependencies]
+[target.'cfg(windows)'.dev-dependencies]
 base64.workspace = true

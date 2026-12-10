@@ -16,7 +16,10 @@ use tracing_subscriber::EnvFilter;
 #[cfg(windows)]
 type PlatformRuntime = crunch_mouse_win32::Win32Runtime;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+type PlatformRuntime = crunch_mouse_linux::LinuxRuntime;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 type PlatformRuntime =
     crunch_mouse_runtime::MouseRuntime<crunch_mouse_runtime::StubPlatformBackend>;
 

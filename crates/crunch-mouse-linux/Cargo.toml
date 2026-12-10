@@ -1,0 +1,15 @@
+[package]
+name = "crunch-mouse-linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Linux native X11/EWMH/XComposite, AT-SPI2 D-Bus, and Xvfb/Xephyr virtual-display PlatformBackend for crunch-mouse"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+crunch-mouse-core.workspace = true
+crunch-mouse-runtime.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+x11rb = { version = "0.13", default-features = false, features = ["composite", "randr", "screensaver", "shape", "xtest"] }
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }

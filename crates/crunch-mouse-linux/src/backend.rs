@@ -1,0 +1,328 @@
+use std::collections::HashSet;
+use std::sync::{Arc, RwLock};
+
+use crunch_mouse_core::{
+    CaptureResult, CaptureStatus, CaptureTarget, CoreError, DialogInfo, DialogInheritancePolicy,
+    HeldInputRelease, HumanActivitySample, InputBackend, MonitorInfo, PointI32, RectI32,
+    UiTreeSnapshot, WindowId, WindowInfo,
+};
+pub use crunch_mouse_runtime::{ConfigurableBackend, MouseRuntime, RuntimeConfig};
+use crunch_mouse_runtime::{
+    CaptureOptions, OverlayHost, PlatformBackend, PlatformCapabilities, SideEffectProbe,
+};
+
+use crate::atspi::AtSpi2Backend;
+use crate::virtual_display::{
+    VirtualDisplayConfig, VirtualDisplayInputBackend, VirtualDisplayRegistry, VirtualDisplaySession,
+};
+use crate::x11_capture::X11CaptureCache;
+use crate::x11_human::sample_x11_human_activity;
+use crate::x11_overlay::X11OverlayManager;
+use crate::x11_window::X11Client;
+
+/// Linux side-effect probe for CDP / AppAdapter verification on shared X11 desktops.
+pub struct LinuxSideEffectProbe {
+    active_display: Arc<RwLock<Option<String>>>,
+    registry: Arc<VirtualDisplayRegistry>,
+}
+
+impl SideEffectProbe for LinuxSideEffectProbe {
+    fn physical_cursor_pos(&self) -> Option<PointI32> {
+        let disp = self.active_display.read().unwrap().clone()?;
+        if self.registry.is_isolated(&disp) {
+            return None;
+        }
+        let client = X11Client::connect(Some(&disp)).ok()?;
+        client.query_pointer().map(|(pt, _)| pt)
+    }
+
+    fn foreground_window(&self) -> Option<u64> {
+        let disp = self.active_display.read().unwrap().clone()?;
+        if self.registry.is_isolated(&disp) {
+            return None;
+        }
+        let client = X11Client::connect(Some(&disp)).ok()?;
+        client.get_active_window().map(u64::from)
+    }
+}
+
+/// Native Linux `PlatformBackend` supporting:
+/// - X11 / EWMH window discovery & `/proc/<pid>/stat` PID-reuse protection
+/// - XComposite / GetImage window & desktop capture
+/// - AT-SPI2 D-Bus non-interfering UI tree, password detection, and element actions
+/// - Managed `Xvfb` / `Xephyr` virtual-display isolation with guarded XTest input
+/// - XShape click-through virtual cursor overlay and non-blocking human-priority polling
+/// - Graceful degradation on pure Wayland or headless systems (CDP & AppAdapter stay active)
+pub struct LinuxBackend {
+    active_display: Arc<RwLock<Option<String>>>,
+    registry: Arc<VirtualDisplayRegistry>,
+    capture_cache: Arc<X11CaptureCache>,
+}
+
+impl LinuxBackend {
+    pub fn new() -> Self {
+        let registry = Arc::new(VirtualDisplayRegistry::new());
+        let initial_display = std::env::var("CRUNCH_MOUSE_ISOLATED_DISPLAY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("DISPLAY").ok().filter(|s| !s.trim().is_empty()));
+        Self {
+            active_display: Arc::new(RwLock::new(initial_display)),
+            registry,
+            capture_cache: Arc::new(X11CaptureCache::new()),
+        }
+    }
+
+    /// Creates a `LinuxBackend` targeting an explicit X11 display (or `None` for headless/no-X11).
+    pub fn with_display(display: Option<String>) -> Self {
+        Self {
+            active_display: Arc::new(RwLock::new(display)),
+            registry: Arc::new(VirtualDisplayRegistry::default()),
+            capture_cache: Arc::new(X11CaptureCache::new()),
+        }
+    }
+
+    /// Starts a managed isolated `Xvfb` or `Xephyr` display and switches this backend to it.
+    pub fn start_virtual_display(
+        &self,
+        config: VirtualDisplayConfig,
+    ) -> Result<Arc<VirtualDisplaySession>, String> {
+        let session = self.registry.start_display(config)?;
+        *self.active_display.write().unwrap() = Some(session.display_name().to_string());
+        Ok(session)
+    }
+
+    /// Registers an existing external isolated display and points this backend at it.
+    pub fn attach_isolated_display(&self, display: &str) {
+        self.registry.register_external_isolated(display);
+        *self.active_display.write().unwrap() = Some(display.trim().to_string());
+    }
+
+    pub fn active_display(&self) -> Option<String> {
+        self.active_display.read().unwrap().clone()
+    }
+
+    pub fn is_active_display_isolated(&self) -> bool {
+        self.active_display
+            .read()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|d| self.registry.is_isolated(d))
+    }
+
+    pub fn registry(&self) -> &Arc<VirtualDisplayRegistry> {
+        &self.registry
+    }
+
+    fn connect_x11(&self) -> Option<X11Client> {
+        let disp = self.active_display.read().unwrap().clone()?;
+        X11Client::connect(Some(&disp)).ok()
+    }
+}
+
+impl Default for LinuxBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ConfigurableBackend for LinuxBackend {
+    fn from_runtime_config(_config: &RuntimeConfig) -> Self {
+        Self::new()
+    }
+}
+
+impl PlatformBackend for LinuxBackend {
+    fn platform_name(&self) -> &'static str {
+        "linux"
+    }
+
+    fn platform_capabilities(&self) -> PlatformCapabilities {
+        let x11_connected = self.connect_x11().is_some();
+        let isolated = self.is_active_display_isolated();
+        let atspi_ok = AtSpi2Backend::is_available();
+        let mut notes = vec![
+            "Non-interfering STRICT_ISOLATED on shared desktops uses AT-SPI2, loopback CDP, and AppAdapter (XTest is strictly forbidden on shared desktops).".into(),
+            "Coordinate-based XTest automation is permitted only inside managed or explicitly registered Xvfb/Xephyr isolated virtual displays.".into(),
+        ];
+        if !x11_connected {
+            notes.push(
+                "No X11 DISPLAY reachable in this session (pure Wayland or headless); degraded safely with CDP, AppAdapter, and on-demand Xvfb/Xephyr virtual display support.".into(),
+            );
+        }
+        if !atspi_ok {
+            notes.push(
+                "AT-SPI2 D-Bus accessibility bus not detected in this session.".into(),
+            );
+        }
+        if isolated {
+            if let Some(disp) = self.active_display() {
+                notes.push(format!("Active isolated virtual display: {disp}"));
+            }
+        }
+        PlatformCapabilities {
+            platform_name: "linux".into(),
+            supports_native_strict_isolated: true,
+            supports_virtual_display_isolation: true,
+            supports_overlay: x11_connected && !isolated,
+            supports_global_hotkey: false,
+            supports_human_monitor: x11_connected && !isolated,
+            notes,
+        }
+    }
+
+    fn side_effect_probe(&self) -> Arc<dyn SideEffectProbe> {
+        Arc::new(LinuxSideEffectProbe {
+            active_display: Arc::clone(&self.active_display),
+            registry: Arc::clone(&self.registry),
+        })
+    }
+
+    fn list_windows(
+        &self,
+        include_invisible: bool,
+        exclude_window_ids: &HashSet<u64>,
+        owner_lookup: &dyn Fn(WindowId) -> Option<String>,
+    ) -> Vec<WindowInfo> {
+        let Some(x11) = self.connect_x11() else {
+            return Vec::new();
+        };
+        let isolated = self.is_active_display_isolated();
+        x11.enumerate_windows(include_invisible, exclude_window_ids, isolated, owner_lookup)
+    }
+
+    fn resolve_window(
+        &self,
+        window_id: WindowId,
+        owner_lookup: &dyn Fn(WindowId) -> Option<String>,
+    ) -> Option<WindowInfo> {
+        let x11 = self.connect_x11()?;
+        let isolated = self.is_active_display_isolated();
+        x11.resolve_window_id(window_id, isolated, owner_lookup)
+    }
+
+    fn is_window_alive(&self, window_id: WindowId) -> bool {
+        let Some(x11) = self.connect_x11() else {
+            return false;
+        };
+        u32::try_from(window_id.native_id())
+            .ok()
+            .is_some_and(|w| x11.is_window_alive(w))
+    }
+
+    fn list_monitors(&self) -> Vec<MonitorInfo> {
+        self.connect_x11()
+            .map(|x11| x11.list_monitors())
+            .unwrap_or_default()
+    }
+
+    fn monitor_for_window(&self, window: &WindowInfo) -> Option<MonitorInfo> {
+        self.connect_x11()?.monitor_for_window(window)
+    }
+
+    fn discover_owned_dialogs(
+        &self,
+        parent: &WindowInfo,
+        policy: DialogInheritancePolicy,
+    ) -> Vec<DialogInfo> {
+        let Some(x11) = self.connect_x11() else {
+            return Vec::new();
+        };
+        let isolated = self.is_active_display_isolated();
+        x11.discover_owned_dialogs(parent, policy, isolated)
+    }
+
+    fn native_input_backends(&self) -> Vec<Box<dyn InputBackend>> {
+        vec![
+            Box::new(VirtualDisplayInputBackend::new(
+                Arc::clone(&self.active_display),
+                Arc::clone(&self.registry),
+            )),
+            Box::new(AtSpi2Backend::new()),
+        ]
+    }
+
+    fn release_held_inputs(&self, releases: &[HeldInputRelease]) {
+        let vdi = VirtualDisplayInputBackend::new(
+            Arc::clone(&self.active_display),
+            Arc::clone(&self.registry),
+        );
+        for rel in releases {
+            vdi.release_held_inputs(&rel.pressed_buttons, &rel.held_keys);
+        }
+    }
+
+    fn get_ui_tree(
+        &self,
+        window: &WindowInfo,
+        max_depth: usize,
+        max_nodes: usize,
+    ) -> Result<UiTreeSnapshot, CoreError> {
+        AtSpi2Backend::get_ui_tree(window, max_depth, max_nodes)
+    }
+
+    fn window_has_password_edit(&self, window: &WindowInfo) -> bool {
+        AtSpi2Backend::window_has_password_edit(window)
+    }
+
+    fn is_password_element(&self, _window: &WindowInfo, element_id: &str) -> bool {
+        AtSpi2Backend::is_password_element(element_id)
+    }
+
+    fn compute_ui_tree_digest(&self, window: &WindowInfo) -> Option<u64> {
+        AtSpi2Backend::compute_tree_digest(window)
+    }
+
+    fn capture(
+        &self,
+        window: Option<&WindowInfo>,
+        target: &CaptureTarget,
+        options: &CaptureOptions,
+    ) -> CaptureResult {
+        let Some(x11) = self.connect_x11() else {
+            return CaptureResult::failed(CaptureStatus::Unavailable {
+                reason: "X11 DISPLAY is unavailable (pure Wayland or headless); register a loopback CDP endpoint or start an isolated Xvfb/Xephyr virtual display".into(),
+            });
+        };
+        self.capture_cache.capture_target(&x11, window, target, options)
+    }
+
+    fn capture_raw_rgba(
+        &self,
+        window: &WindowInfo,
+        client_roi: Option<RectI32>,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let x11 = self.connect_x11()?;
+        self.capture_cache.capture_raw_rgba(&x11, window, client_roi)
+    }
+
+    fn active_capture_sessions(&self) -> usize {
+        self.capture_cache.active_count()
+    }
+
+    fn invalidate_capture_session(&self, window_id: WindowId) {
+        self.capture_cache.invalidate(window_id);
+    }
+
+    fn start_overlay(&self) -> Option<Arc<dyn OverlayHost>> {
+        if self.is_active_display_isolated() {
+            // Headless Xvfb displays do not need an interactive visual cursor overlay.
+            return None;
+        }
+        let disp = self.active_display.read().unwrap().clone()?;
+        X11OverlayManager::start(disp).map(|ov| Arc::new(ov) as Arc<dyn OverlayHost>)
+    }
+
+    fn sample_human_activity(&self) -> HumanActivitySample {
+        let isolated = self.is_active_display_isolated();
+        let x11 = self.connect_x11();
+        sample_x11_human_activity(x11.as_ref(), isolated)
+    }
+
+    fn supports_human_monitor(&self) -> bool {
+        !self.is_active_display_isolated() && self.connect_x11().is_some()
+    }
+}
+
+/// Linux runtime alias backed by `MouseRuntime<LinuxBackend>`.
+pub type LinuxRuntime = MouseRuntime<LinuxBackend>;

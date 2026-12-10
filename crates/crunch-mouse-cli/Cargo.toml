@@ -22,3 +22,6 @@ tracing-subscriber.workspace = true
 [target.'cfg(windows)'.dependencies]
 crunch-mouse-win32.workspace = true
 png.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+crunch-mouse-linux.workspace = true
