@@ -5,7 +5,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crunch_mouse_core::{CursorColor, CursorStatus, EngineState, PointI32, VirtualCursor};
-use serde::{Deserialize, Serialize};
+use crunch_mouse_runtime::{OverlayHost, OverlayStats};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -392,16 +392,6 @@ fn load_circular_png_badge(path: &str, target: usize) -> Option<CachedBadge> {
     })
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct OverlayStats {
-    pub frames_rendered: u64,
-    pub avg_frame_ms: f64,
-    pub max_frame_ms: f64,
-    pub p95_frame_ms: f64,
-    pub visible_cursors: usize,
-    pub occluded_hidden_cursors: usize,
-}
-
 enum OverlayCommand {
     SyncCursors(Vec<VirtualCursor>),
     Shutdown,
@@ -514,6 +504,20 @@ impl OverlayManager {
             .lock()
             .map(|g| g.snapshot())
             .unwrap_or_default()
+    }
+}
+
+impl OverlayHost for OverlayManager {
+    fn sync_cursors(&self, cursors: Vec<VirtualCursor>) {
+        OverlayManager::sync_cursors(self, cursors);
+    }
+
+    fn overlay_window_ids(&self) -> HashSet<u64> {
+        OverlayManager::overlay_hwnds(self)
+    }
+
+    fn stats(&self) -> OverlayStats {
+        OverlayManager::stats(self)
     }
 }
 

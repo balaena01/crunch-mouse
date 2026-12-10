@@ -7,13 +7,16 @@ use crate::backend::BackendKind;
 use crate::coords::RectI32;
 use crate::error::CoreError;
 
-/// Globally unique identifier for a live Windows window instance.
+/// Globally unique identifier for a live native OS window instance.
 ///
-/// Combines `(hwnd, pid, process_start_time_100ns)` so that HWND reuse after a
-/// window closes and another process creates a window with the same handle can
-/// never be mistaken for the original target (FR-013).
+/// Combines `(hwnd / native_id, pid, process_start_time_100ns)` so that handle reuse
+/// after a window closes and another process creates a window with the same native ID
+/// (Win32 `HWND`, X11 `Window`, Wayland compositor handle, or macOS `CGWindowID`)
+/// can never be mistaken for the original target (FR-013).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WindowId {
+    /// OS-native window handle (`HWND` on Windows, `Window` on X11, `CGWindowID` on macOS).
+    /// Kept as `hwnd` for wire/API backward compatibility; use `native_id()` in OS-agnostic code.
     pub hwnd: u64,
     pub pid: u32,
     pub process_start_time_100ns: u64,
@@ -28,10 +31,26 @@ impl WindowId {
         }
     }
 
+    /// OS-agnostic constructor alias for `WindowId::new`.
+    pub const fn from_native(native_id: u64, pid: u32, process_start_time_100ns: u64) -> Self {
+        Self::new(native_id, pid, process_start_time_100ns)
+    }
+
+    /// Returns the OS-native numeric window handle (`HWND` / X11 `Window` / `CGWindowID`).
+    pub const fn native_id(&self) -> u64 {
+        self.hwnd
+    }
+
     /// Canonical string form: `win:<hwnd_hex>:<pid>:<start_time_100ns>`.
+    /// Preserved across platforms for backward-compatible wire & Lean 4 kernel IDs.
     pub fn canonical(&self) -> String {
+        self.canonical_with_prefix("win")
+    }
+
+    /// Formats the window identifier with an explicit platform prefix (`win`, `x11`, `way`, `mac`).
+    pub fn canonical_with_prefix(&self, prefix: &str) -> String {
         format!(
-            "win:{:x}:{}:{}",
+            "{prefix}:{:x}:{}:{}",
             self.hwnd, self.pid, self.process_start_time_100ns
         )
     }
@@ -52,7 +71,11 @@ impl FromStr for WindowId {
         let hwnd_hex = parts.next();
         let pid_str = parts.next();
         let start_str = parts.next();
-        if prefix != Some("win") || parts.next().is_some() {
+        let valid_prefix = matches!(
+            prefix,
+            Some("win" | "x11" | "way" | "wayland" | "mac" | "macos" | "native")
+        );
+        if !valid_prefix || parts.next().is_some() {
             return Err(CoreError::InvalidWindowId { raw: s.to_string() });
         }
         let hwnd = hwnd_hex
@@ -94,4 +117,11 @@ pub struct WindowInfo {
     pub owner_agent: Option<String>,
     pub available_backends: Vec<BackendKind>,
     pub is_elevated: Option<bool>,
+}
+
+impl WindowInfo {
+    /// OS-agnostic accessor for the native window handle.
+    pub const fn native_id(&self) -> u64 {
+        self.hwnd
+    }
 }

@@ -4,10 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "MCP Server (stdio JSON-RPC 2.0 and optional loopback HTTP) for crunch-mouse"
+description = "OS-independent MCP Server (stdio JSON-RPC 2.0 and optional loopback HTTP) for crunch-mouse"
 
 [dependencies]
 base64.workspace = true
 crunch-mouse-core.workspace = true
-crunch-mouse-win32.workspace = true
+crunch-mouse-runtime.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+crunch-mouse-win32.workspace = true

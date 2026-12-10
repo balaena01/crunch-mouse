@@ -1,0 +1,15 @@
+[package]
+name = "crunch-mouse-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "OS-independent runtime orchestration, PlatformBackend trait, Lean 4 kernel bridge, CDP, AppAdapter, and image encoding for crunch-mouse"
+
+[dependencies]
+base64.workspace = true
+crunch-mouse-core.workspace = true
+jpeg-encoder.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -8,20 +8,60 @@ use crate::permissions::AllowedOp;
 use crate::ui::UiSnapshotDigest;
 use crate::window::WindowInfo;
 
-/// Pluggable input backend identifiers (FR-005).
+/// Pluggable input backend identifiers across Windows, Linux, and macOS (FR-005).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackendKind {
+    // Windows native
     Win32Message,
     UiAutomation,
+    // Cross-platform IPC / protocol backends
     Cdp,
     AppAdapter,
+    // Windows physical input (interfering)
     SendInput,
+    // Linux backends
+    AtSpi2,
+    X11SendEvent,
+    VirtualDisplayInput,
+    WaylandEi,
+    // macOS backends
+    MacAx,
+    QuartzEvent,
 }
 
 impl BackendKind {
+    /// Returns true when the backend does not move the human's physical cursor or
+    /// steal global foreground focus on a shared desktop.
     pub const fn is_non_interfering(self) -> bool {
-        !matches!(self, Self::SendInput)
+        !matches!(self, Self::SendInput | Self::WaylandEi | Self::QuartzEvent)
+    }
+
+    /// Returns true when the backend is permitted in `STRICT_ISOLATED` mode on a shared desktop.
+    pub const fn supports_strict_isolated(self) -> bool {
+        matches!(
+            self,
+            Self::Win32Message
+                | Self::UiAutomation
+                | Self::Cdp
+                | Self::AppAdapter
+                | Self::AtSpi2
+                | Self::MacAx
+                | Self::VirtualDisplayInput
+        )
+    }
+
+    /// Returns true when the backend operates inside or seamlessly alongside an isolated
+    /// virtual display (e.g. Linux Xvfb / Xephyr / headless Wayland).
+    pub const fn supports_virtual_display(self) -> bool {
+        matches!(
+            self,
+            Self::VirtualDisplayInput
+                | Self::Cdp
+                | Self::AppAdapter
+                | Self::AtSpi2
+                | Self::X11SendEvent
+        )
     }
 }
 
@@ -152,6 +192,18 @@ pub struct BackendCapabilities {
     pub notes: Vec<String>,
 }
 
+impl BackendCapabilities {
+    /// Whether this capability descriptor is eligible under `STRICT_ISOLATED`.
+    pub const fn supports_strict_isolated(&self) -> bool {
+        self.non_interfering && self.kind.supports_strict_isolated()
+    }
+
+    /// Whether this capability descriptor supports isolated virtual display execution.
+    pub const fn supports_virtual_display(&self) -> bool {
+        self.kind.supports_virtual_display()
+    }
+}
+
 /// Side-effect report produced after an attempted execution (FR-005 / FR-006).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SideEffectReport {
@@ -276,18 +328,21 @@ impl BackendSelector {
     fn priority(kind: BackendKind, action: &InputAction) -> u8 {
         match action {
             InputAction::InvokeElement { .. } => match kind {
-                BackendKind::UiAutomation => 0,
+                BackendKind::UiAutomation | BackendKind::AtSpi2 | BackendKind::MacAx => 0,
                 BackendKind::Cdp => 1,
                 BackendKind::AppAdapter => 2,
-                BackendKind::Win32Message => 3,
-                BackendKind::SendInput => 99,
+                BackendKind::Win32Message
+                | BackendKind::X11SendEvent
+                | BackendKind::VirtualDisplayInput => 3,
+                BackendKind::SendInput | BackendKind::WaylandEi | BackendKind::QuartzEvent => 99,
             },
             _ => match kind {
                 BackendKind::AppAdapter => 0,
                 BackendKind::Cdp => 1,
-                BackendKind::Win32Message => 2,
-                BackendKind::UiAutomation => 3,
-                BackendKind::SendInput => 99,
+                BackendKind::VirtualDisplayInput => 2,
+                BackendKind::Win32Message | BackendKind::X11SendEvent => 3,
+                BackendKind::UiAutomation | BackendKind::AtSpi2 | BackendKind::MacAx => 4,
+                BackendKind::SendInput | BackendKind::WaylandEi | BackendKind::QuartzEvent => 99,
             },
         }
     }

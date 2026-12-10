@@ -147,6 +147,7 @@ dependencies = [
  "clap",
  "crunch-mouse-core",
  "crunch-mouse-mcp",
+ "crunch-mouse-runtime",
  "crunch-mouse-win32",
  "png",
  "serde",
@@ -168,7 +169,20 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "crunch-mouse-core",
+ "crunch-mouse-runtime",
  "crunch-mouse-win32",
+ "serde_json",
+]
+
+[[package]]
+name = "crunch-mouse-runtime"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "crunch-mouse-core",
+ "jpeg-encoder",
+ "png",
+ "serde",
  "serde_json",
 ]
 
@@ -178,7 +192,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "crunch-mouse-core",
- "jpeg-encoder",
+ "crunch-mouse-runtime",
  "png",
  "serde",
  "serde_json",

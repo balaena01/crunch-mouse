@@ -1,4 +1,6 @@
+#[cfg(windows)]
 mod demo;
+#[cfg(windows)]
 mod probe;
 
 use std::io;
@@ -8,14 +10,21 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 use crunch_mouse_core::{OperationMode, ReplayMode};
 use crunch_mouse_mcp::{serve_stdio, spawn_loopback_http};
-use crunch_mouse_win32::{RuntimeConfig, Win32Runtime};
+use crunch_mouse_runtime::RuntimeConfig;
 use tracing_subscriber::EnvFilter;
+
+#[cfg(windows)]
+type PlatformRuntime = crunch_mouse_win32::Win32Runtime;
+
+#[cfg(not(windows))]
+type PlatformRuntime =
+    crunch_mouse_runtime::MouseRuntime<crunch_mouse_runtime::StubPlatformBackend>;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "crunch-mouse",
     version,
-    about = "Windows-native Multi-Agent Computer Use Engine with non-interfering virtual cursors"
+    about = "Multi-Agent Computer Use Engine with non-interfering virtual cursors"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -121,7 +130,7 @@ fn main() {
             http_port,
             auth_token,
         } => {
-            let runtime = Arc::new(Win32Runtime::new(RuntimeConfig {
+            let runtime = Arc::new(PlatformRuntime::new(RuntimeConfig {
                 mode: OperationMode::StrictIsolated,
                 enable_overlay: !no_overlay,
                 enable_hotkey: !no_hotkey,
@@ -163,34 +172,56 @@ fn main() {
             json,
             save_artifacts_dir,
             kernel,
-        } => match probe::run_phase0_probe(save_artifacts_dir, kernel) {
-            Ok(report) => {
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&report).unwrap_or_default()
-                    );
-                } else {
-                    print_human_probe_report(&report);
+        } => {
+            #[cfg(windows)]
+            match probe::run_phase0_probe(save_artifacts_dir, kernel) {
+                Ok(report) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report).unwrap_or_default()
+                        );
+                    } else {
+                        print_human_probe_report(&report);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("probe failed: {e}");
+                    std::process::exit(1);
                 }
             }
-            Err(e) => {
-                eprintln!("probe failed: {e}");
-                std::process::exit(1);
+            #[cfg(not(windows))]
+            {
+                let _ = (json, save_artifacts_dir, kernel);
+                eprintln!(
+                    "probe is not yet implemented on '{}' (Phase 1 cross-platform stub; native Linux/macOS probe lands in Phase 2/3)",
+                    std::env::consts::OS
+                );
+                std::process::exit(2);
             }
-        },
+        }
         Commands::Demo {
             seconds,
             agents,
             no_mcp_check,
         } => {
+            #[cfg(windows)]
             if let Err(e) = demo::run_live_demo(seconds, agents, !no_mcp_check) {
                 eprintln!("demo failed: {e}");
                 std::process::exit(1);
             }
+            #[cfg(not(windows))]
+            {
+                let _ = (seconds, agents, no_mcp_check);
+                eprintln!(
+                    "demo is not yet implemented on '{}' (Phase 1 cross-platform stub; native Linux/macOS demo lands in Phase 2/3)",
+                    std::env::consts::OS
+                );
+                std::process::exit(2);
+            }
         }
         Commands::Windows { all, json } => {
-            let runtime = Win32Runtime::new(RuntimeConfig {
+            let runtime = PlatformRuntime::new(RuntimeConfig {
                 mode: OperationMode::StrictIsolated,
                 enable_overlay: false,
                 enable_hotkey: false,
@@ -231,7 +262,7 @@ fn main() {
             no_overlay,
             json,
         } => {
-            let runtime = Win32Runtime::new(RuntimeConfig {
+            let runtime = PlatformRuntime::new(RuntimeConfig {
                 mode: OperationMode::StrictIsolated,
                 enable_overlay: !no_overlay,
                 enable_hotkey: false,
@@ -279,6 +310,7 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+#[cfg(windows)]
 fn print_human_probe_report(r: &probe::ProbeReport) {
     println!("=== crunch-mouse Phase 0 Empirical Probe ===");
     println!(

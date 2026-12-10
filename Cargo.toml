@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/crunch-mouse-core",
+    "crates/crunch-mouse-runtime",
     "crates/crunch-mouse-win32",
     "crates/crunch-mouse-mcp",
     "crates/crunch-mouse-cli",
@@ -15,6 +16,7 @@ repository = "https://github.com/balaena01/crunch-mouse"
 
 [workspace.dependencies]
 crunch-mouse-core = { path = "crates/crunch-mouse-core" }
+crunch-mouse-runtime = { path = "crates/crunch-mouse-runtime" }
 crunch-mouse-win32 = { path = "crates/crunch-mouse-win32" }
 crunch-mouse-mcp = { path = "crates/crunch-mouse-mcp" }
 serde = { version = "1.0", features = ["derive"] }

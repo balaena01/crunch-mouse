@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
 
-use crunch_mouse_win32::Win32Runtime;
+use crunch_mouse_runtime::{MouseRuntime, PlatformBackend};
 use serde_json::{json, Value};
 
 use crate::tools::{call_tool, tool_definitions};
@@ -13,7 +13,10 @@ pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
 /// Handles a single JSON-RPC 2.0 request object and returns an optional response object
 /// (`None` for notifications that carry no `id`).
-pub fn handle_jsonrpc_message(runtime: &Win32Runtime, msg: &Value) -> Option<Value> {
+pub fn handle_jsonrpc_message<B: PlatformBackend>(
+    runtime: &MouseRuntime<B>,
+    msg: &Value,
+) -> Option<Value> {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(Value::as_str);
 
@@ -83,8 +86,8 @@ fn jsonrpc_error(id: Value, code: i32, message: &str) -> Value {
 /// Tracks every `agent_id` created/used during this stdio session and automatically invokes
 /// `runtime.cleanup_agent(..., "mcp_stdio_disconnect")` on EOF or disconnect so no locks,
 /// cursors, or held mouse/key states ever leak (FR-019).
-pub fn serve_stdio<R: BufRead, W: Write>(
-    runtime: &Win32Runtime,
+pub fn serve_stdio<B: PlatformBackend, R: BufRead, W: Write>(
+    runtime: &MouseRuntime<B>,
     mut reader: R,
     mut writer: W,
 ) -> std::io::Result<()> {
@@ -141,8 +144,8 @@ pub fn serve_stdio<R: BufRead, W: Write>(
 /// Loopback-only (`127.0.0.1`) HTTP JSON-RPC 2.0 listener with mandatory Bearer auth (FR-028).
 ///
 /// Never binds `0.0.0.0` or external interfaces.
-pub fn spawn_loopback_http(
-    runtime: Arc<Win32Runtime>,
+pub fn spawn_loopback_http<B: PlatformBackend>(
+    runtime: Arc<MouseRuntime<B>>,
     port: u16,
     bearer_token: String,
 ) -> std::io::Result<SocketAddr> {
@@ -171,9 +174,9 @@ pub fn spawn_loopback_http(
     Ok(local_addr)
 }
 
-fn handle_http_connection(
+fn handle_http_connection<B: PlatformBackend>(
     mut stream: TcpStream,
-    runtime: &Win32Runtime,
+    runtime: &MouseRuntime<B>,
     expected_token: &str,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);

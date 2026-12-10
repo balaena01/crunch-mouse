@@ -82,15 +82,37 @@ pub struct AgentPermissions {
     pub allow_physical_input: bool,
 }
 
+/// Default sensitive / privileged / authentication processes always denied by default
+/// across Windows, Linux, and macOS (FR-024).
+pub fn default_denied_apps() -> Vec<String> {
+    vec![
+        // Windows UAC / credentials / LSA
+        "consent.exe".to_string(),
+        "credentialuibroker.exe".to_string(),
+        "lsass.exe".to_string(),
+        // Linux PolicyKit / privilege elevation / keyring prompts
+        "pkexec".to_string(),
+        "polkit-gnome-authentication-agent-1".to_string(),
+        "polkit-kde-authentication-agent-1".to_string(),
+        "lxpolkit".to_string(),
+        "mate-polkit".to_string(),
+        "xfce-polkit".to_string(),
+        "gcr-prompter".to_string(),
+        "sudo".to_string(),
+        // macOS TCC / authentication / login window
+        "SecurityAgent".to_string(),
+        "loginwindow".to_string(),
+        "CoreServicesUIAgent".to_string(),
+        "UserNotificationCenter".to_string(),
+        "authorizationhost".to_string(),
+    ]
+}
+
 impl Default for AgentPermissions {
     fn default() -> Self {
         Self {
             allowed_apps: None,
-            denied_apps: vec![
-                "consent.exe".to_string(),
-                "credentialuibroker.exe".to_string(),
-                "lsass.exe".to_string(),
-            ],
+            denied_apps: default_denied_apps(),
             allowed_windows: None,
             allowed_ops: AllowedOp::default_isolated_set(),
             allow_capture_desktop: false,

@@ -182,13 +182,37 @@ pub fn default_formal_guarantee_boundary() -> Vec<String> {
     ]
 }
 
+pub fn os_runtime_boundary_for_platform(platform: &str) -> Vec<String> {
+    match platform {
+        "windows" => vec![
+            "Win32 PostMessageW / UI Automation delivery inside target processes".into(),
+            "UIPI elevation boundaries and UAC secure desktop restrictions".into(),
+            "DWM / Windows Graphics Capture surface availability and DRM affinity".into(),
+            "External application rendering, custom UI frameworks, and IME behavior".into(),
+        ],
+        "linux" => vec![
+            "AT-SPI2 D-Bus accessibility delivery and X11/Wayland compositor event routing".into(),
+            "PolicyKit / root elevation boundaries and Wayland portal consent prompts".into(),
+            "XComposite / PipeWire ScreenCast capture surface availability and DRM protection".into(),
+            "External application rendering, custom UI frameworks, and IME behavior".into(),
+        ],
+        "macos" => vec![
+            "AXUIElement Accessibility / Quartz event delivery inside target processes".into(),
+            "TCC Accessibility & Screen Recording permissions, sandboxing, and code signing".into(),
+            "ScreenCaptureKit surface availability across Spaces and DRM-protected content".into(),
+            "External application rendering, custom UI frameworks, and IME behavior".into(),
+        ],
+        _ => vec![
+            "OS-native input and accessibility delivery inside target processes".into(),
+            "OS privilege elevation, sandbox, and consent boundaries (UAC / PolicyKit / TCC)".into(),
+            "Compositor window capture surface availability and DRM protection".into(),
+            "External application rendering, custom UI frameworks, and IME behavior".into(),
+        ],
+    }
+}
+
 pub fn default_os_runtime_boundary() -> Vec<String> {
-    vec![
-        "Win32 PostMessageW / UI Automation delivery inside target processes".into(),
-        "UIPI elevation boundaries and UAC secure desktop restrictions".into(),
-        "DWM / Windows Graphics Capture surface availability and DRM affinity".into(),
-        "External application rendering, custom UI frameworks, and IME behavior".into(),
-    ]
+    os_runtime_boundary_for_platform(std::env::consts::OS)
 }
 
 /// Gate invoked before every state-mutating GUI operation or lock change (FR-020).

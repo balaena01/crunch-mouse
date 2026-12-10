@@ -1253,3 +1253,72 @@ fn strict_isolated_mouse_move_on_other_window_ignores_foreground_target_while_ke
         "mouse movement directly on target window must pause agent"
     );
 }
+
+#[test]
+fn cross_platform_core_window_id_backends_permissions_human_and_boundary() {
+    use crunch_mouse_core::{
+        default_denied_apps, os_runtime_boundary_for_platform, HumanPreemptionTracker,
+        UNKNOWN_CURSOR_POS,
+    };
+
+    // 1. WindowId supports cross-platform prefixes while keeping canonical win: compatibility.
+    let wid = WindowId::from_native(0x2a0_0005, 9001, 42_000_000);
+    assert_eq!(wid.native_id(), 0x2a0_0005);
+    assert_eq!(wid.canonical(), "win:2a00005:9001:42000000");
+    assert_eq!(wid.canonical_with_prefix("x11"), "x11:2a00005:9001:42000000");
+    assert_eq!(wid.canonical_with_prefix("mac"), "mac:2a00005:9001:42000000");
+    assert_eq!("x11:2a00005:9001:42000000".parse::<WindowId>().unwrap(), wid);
+    assert_eq!("mac:2a00005:9001:42000000".parse::<WindowId>().unwrap(), wid);
+    assert_eq!("way:2a00005:9001:42000000".parse::<WindowId>().unwrap(), wid);
+    assert!("bogus:2a00005:9001:42000000".parse::<WindowId>().is_err());
+
+    // 2. BackendKind non-interfering & isolation capabilities across OSes.
+    assert!(BackendKind::AtSpi2.is_non_interfering());
+    assert!(BackendKind::AtSpi2.supports_strict_isolated());
+    assert!(BackendKind::VirtualDisplayInput.supports_virtual_display());
+    assert!(BackendKind::MacAx.supports_strict_isolated());
+    assert!(!BackendKind::WaylandEi.is_non_interfering());
+    assert!(!BackendKind::WaylandEi.supports_strict_isolated());
+    assert!(!BackendKind::QuartzEvent.is_non_interfering());
+    assert!(!BackendKind::QuartzEvent.supports_strict_isolated());
+
+    // 3. Default denied apps include Windows, Linux, and macOS privilege/auth processes.
+    let perms = AgentPermissions::default();
+    assert!(!default_denied_apps().is_empty());
+    assert!(!perms.allows_app("consent.exe"));
+    assert!(!perms.allows_app("pkexec"));
+    assert!(!perms.allows_app("polkit-gnome-authentication-agent-1"));
+    assert!(!perms.allows_app("SecurityAgent"));
+    assert!(!perms.allows_app("loginwindow"));
+    assert!(perms.allows_app("firefox"));
+
+    // 4. HumanActivitySample handles Wayland / headless samples with unknown focus & pointer.
+    let sample = HumanActivitySample::from_platform(100, None, None, None, 1_000);
+    assert_eq!(sample.foreground_window(), None);
+    assert_eq!(sample.cursor_root_window(), None);
+    assert_eq!(sample.cursor_position(), None);
+    assert_eq!(sample.cursor_pos, UNKNOWN_CURSOR_POS);
+    assert!(!sample.has_window_context());
+
+    let mut tracker = HumanPreemptionTracker::new(ResumePolicy::default());
+    let target = AcquiredWindowTarget {
+        window_id: wid,
+        window_rect: RectI32::new(0, 0, 800, 600),
+        visible: true,
+        minimized: false,
+    };
+    let t0 = tracker.evaluate_sample(sample, &[("a1".into(), target)]);
+    assert!(t0.is_empty());
+    let sample2 = HumanActivitySample::from_platform(200, None, None, None, 1_050);
+    let t1 = tracker.evaluate_sample(sample2, &[("a1".into(), target)]);
+    assert!(
+        t1.is_empty(),
+        "unknown pointer/focus context (e.g. Wayland) must not falsely pause agents"
+    );
+
+    // 5. OS runtime boundary text adapts per platform.
+    let linux_b = os_runtime_boundary_for_platform("linux");
+    assert!(linux_b.iter().any(|s| s.contains("AT-SPI2")));
+    let mac_b = os_runtime_boundary_for_platform("macos");
+    assert!(mac_b.iter().any(|s| s.contains("ScreenCaptureKit")));
+}

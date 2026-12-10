@@ -1,3 +1,5 @@
+#![cfg(windows)]
+
 pub mod app_adapter;
 pub mod capture;
 pub mod capture_pool;
@@ -14,19 +16,20 @@ pub mod uia;
 pub mod win32_input;
 pub mod window_discovery;
 
-pub use app_adapter::{JsonRpcAppAdapter, JsonRpcAppAdapterConfig};
-pub use capture::{capture_target, CaptureOptions};
+pub use crunch_mouse_runtime::{
+    build_kernel_gate, discover_kernel_binary, validate_loopback_host, CaptureOptions, CdpBackend,
+    CdpEndpointConfig, HotkeyConfig, JsonRpcAppAdapter, JsonRpcAppAdapterConfig, LeanKernelGate,
+    MouseRuntime, OverlayStats, PlatformBackend, PlatformCapabilities, RuntimeConfig,
+};
+
+pub use capture::capture_target;
 pub use capture_pool::WgcSessionPool;
-pub use cdp::{validate_loopback_host, CdpBackend, CdpEndpointConfig};
 pub use dialog::discover_owned_dialogs;
 pub use dpi::{init_dpi_awareness, list_monitors, monitor_for_window, window_dpi};
-pub use hotkey::{
-    clear_ctrl_c_handler, install_ctrl_c_handler, EmergencyStopHotkey, HotkeyConfig,
-};
+pub use hotkey::{clear_ctrl_c_handler, install_ctrl_c_handler, EmergencyStopHotkey};
 pub use human_monitor::{sample_human_activity, HumanPriorityMonitor};
-pub use lean_kernel::{build_kernel_gate, discover_kernel_binary, LeanKernelGate};
-pub use overlay::{OverlayManager, OverlayStats};
-pub use runtime::{RuntimeConfig, Win32Runtime};
+pub use overlay::OverlayManager;
+pub use runtime::{Win32Backend, Win32Runtime, Win32SideEffectProbe};
 pub use test_app::{TestAppSnapshot, TestOccluderWindow, TestOwnedDialog, TestWin32App};
 pub use uia::UiAutomationBackend;
 pub use win32_input::Win32MessageBackend;

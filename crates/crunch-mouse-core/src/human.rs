@@ -34,21 +34,90 @@ impl fmt::Display for ResumePolicy {
     }
 }
 
-/// Snapshot of live human input state sampled non-blockingly (e.g. `GetLastInputInfo`).
+/// Sentinel coordinate representing an unavailable physical pointer position
+/// (e.g. standard Wayland sessions or headless environments).
+pub const UNKNOWN_CURSOR_POS: PointI32 = PointI32::new(i32::MIN, i32::MIN);
+
+/// Snapshot of live human input state sampled non-blockingly (e.g. `GetLastInputInfo`,
+/// X11 `XScreenSaverQueryInfo` / `XQueryPointer`, or macOS `CGEventSourceSecondsSinceLastEventType`).
+///
+/// On platforms that restrict global foreground/cursor queries (such as Wayland compositors),
+/// `foreground_hwnd` / `cursor_root_hwnd` are `0` and `cursor_pos` may be `UNKNOWN_CURSOR_POS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HumanActivitySample {
-    /// OS tick counter from `GetLastInputInfo::dwTime` (wrapping u32 milliseconds).
+    /// OS idle/input tick counter (wrapping u32 milliseconds).
     pub last_input_tick_ms: u32,
-    /// Current OS foreground HWND.
+    /// Current OS foreground native window handle (`0` when unavailable).
     pub foreground_hwnd: u64,
-    /// Current physical cursor position in desktop pixels.
+    /// Current physical cursor position in desktop pixels (`UNKNOWN_CURSOR_POS` when unavailable).
     pub cursor_pos: PointI32,
-    /// Root top-level HWND directly beneath `cursor_pos` (`WindowFromPoint` -> `GetAncestor(GA_ROOT)`).
-    /// `0` when unavailable (e.g. desktop background or legacy synthetic sample).
+    /// Root top-level native window handle directly beneath `cursor_pos`.
+    /// `0` when unavailable (e.g. desktop background, Wayland, or legacy synthetic sample).
     #[serde(default)]
     pub cursor_root_hwnd: u64,
     /// Monotonic/wall timestamp when this sample was collected.
     pub sampled_at_ms: u64,
+}
+
+impl HumanActivitySample {
+    /// OS-agnostic constructor that safely normalizes `Option` fields for environments
+    /// (like Wayland or headless virtual displays) where foreground/pointer queries are unavailable.
+    pub const fn from_platform(
+        last_input_tick_ms: u32,
+        foreground_window: Option<u64>,
+        cursor_pos: Option<PointI32>,
+        cursor_root_window: Option<u64>,
+        sampled_at_ms: u64,
+    ) -> Self {
+        Self {
+            last_input_tick_ms,
+            foreground_hwnd: match foreground_window {
+                Some(id) => id,
+                None => 0,
+            },
+            cursor_pos: match cursor_pos {
+                Some(pt) => pt,
+                None => UNKNOWN_CURSOR_POS,
+            },
+            cursor_root_hwnd: match cursor_root_window {
+                Some(id) => id,
+                None => 0,
+            },
+            sampled_at_ms,
+        }
+    }
+
+    /// Returns the active foreground native window ID if reported by the OS.
+    pub const fn foreground_window(&self) -> Option<u64> {
+        if self.foreground_hwnd == 0 {
+            None
+        } else {
+            Some(self.foreground_hwnd)
+        }
+    }
+
+    /// Returns the top-level native window ID directly under the physical pointer if available.
+    pub const fn cursor_root_window(&self) -> Option<u64> {
+        if self.cursor_root_hwnd == 0 {
+            None
+        } else {
+            Some(self.cursor_root_hwnd)
+        }
+    }
+
+    /// Returns the physical cursor position if reported by the OS.
+    pub const fn cursor_position(&self) -> Option<PointI32> {
+        if self.cursor_pos.x == UNKNOWN_CURSOR_POS.x && self.cursor_pos.y == UNKNOWN_CURSOR_POS.y {
+            None
+        } else {
+            Some(self.cursor_pos)
+        }
+    }
+
+    /// Returns true if the OS provided either foreground or pointer-window context.
+    pub const fn has_window_context(&self) -> bool {
+        self.foreground_hwnd != 0 || self.cursor_root_hwnd != 0
+    }
 }
 
 /// Target window descriptor passed into the preemption evaluator.
@@ -161,13 +230,17 @@ impl HumanPreemptionTracker {
         let input_changed = self
             .last_seen_input_tick
             .is_some_and(|prev| prev != sample.last_input_tick_ms);
-        let cursor_moved = self
-            .last_seen_cursor_pos
-            .is_some_and(|prev| prev != sample.cursor_pos);
+        let cursor_pos_known = sample.cursor_position().is_some();
+        let cursor_moved = cursor_pos_known
+            && self
+                .last_seen_cursor_pos
+                .is_some_and(|prev| prev != sample.cursor_pos);
         let first_sample = self.last_seen_input_tick.is_none();
 
         self.last_seen_input_tick = Some(sample.last_input_tick_ms);
-        self.last_seen_cursor_pos = Some(sample.cursor_pos);
+        if cursor_pos_known {
+            self.last_seen_cursor_pos = Some(sample.cursor_pos);
+        }
 
         let human_active_now = input_changed || cursor_moved;
         let mut transitions = Vec::new();
@@ -211,6 +284,9 @@ impl HumanPreemptionTracker {
                     target.visible
                         && !target.minimized
                         && sample.cursor_root_hwnd == target.window_id.hwnd
+                } else if !cursor_pos_known {
+                    // Platform did not report global cursor coordinates (e.g. Wayland/headless).
+                    false
                 } else if mode == OperationMode::StrictIsolated
                     && sample.foreground_hwnd != 0
                     && !fg_match

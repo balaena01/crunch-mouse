@@ -8,8 +8,9 @@ use crunch_mouse_core::{
     CursorColor, ElementAction, ImageFormat, InputAction, LockMode, LockWaitPolicy, MouseButton,
     PointF64, RectI32, ReplayMode, ResourceKind, ResumePolicy, UiElementNode, WindowId,
 };
-use crunch_mouse_win32::{
-    CaptureOptions, CdpEndpointConfig, JsonRpcAppAdapter, JsonRpcAppAdapterConfig, Win32Runtime,
+use crunch_mouse_runtime::{
+    CaptureOptions, CdpEndpointConfig, JsonRpcAppAdapter, JsonRpcAppAdapterConfig, MouseRuntime,
+    PlatformBackend,
 };
 use serde_json::{json, Value};
 
@@ -584,8 +585,12 @@ fn base_tool_definitions() -> Value {
     ])
 }
 
-/// Dispatches an MCP `tools/call` invocation to `Win32Runtime`.
-pub fn call_tool(runtime: &Win32Runtime, name: &str, args: &Value) -> Value {
+/// Dispatches an MCP `tools/call` invocation to `MouseRuntime<B>`.
+pub fn call_tool<B: PlatformBackend>(
+    runtime: &MouseRuntime<B>,
+    name: &str,
+    args: &Value,
+) -> Value {
     match dispatch_inner(runtime, name, args) {
         Ok(val) => val,
         Err(msg) => json!({
@@ -595,7 +600,11 @@ pub fn call_tool(runtime: &Win32Runtime, name: &str, args: &Value) -> Value {
     }
 }
 
-fn dispatch_inner(runtime: &Win32Runtime, name: &str, args: &Value) -> Result<Value, String> {
+fn dispatch_inner<B: PlatformBackend>(
+    runtime: &MouseRuntime<B>,
+    name: &str,
+    args: &Value,
+) -> Result<Value, String> {
     match name {
         "list_windows" => {
             let include_invisible = args
@@ -642,6 +651,7 @@ fn dispatch_inner(runtime: &Win32Runtime, name: &str, args: &Value) -> Result<Va
             let state = runtime.get_state();
             let payload = json!({
                 "mode": state.mode,
+                "platform": runtime.platform_capabilities(),
                 "hotkey_registered": runtime.is_hotkey_registered(),
                 "backends": caps,
             });

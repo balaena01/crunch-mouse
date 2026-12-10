@@ -1,3 +1,5 @@
+#![cfg(windows)]
+
 use std::io::{BufReader, Cursor, Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};

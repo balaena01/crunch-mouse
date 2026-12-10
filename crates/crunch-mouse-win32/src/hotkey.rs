@@ -2,33 +2,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
+use crunch_mouse_runtime::{HotkeyConfig, HotkeyHost};
 use windows::Win32::Foundation::{BOOL, HWND};
 use windows::Win32::System::Console::{SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, VK_ESCAPE,
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, PostThreadMessageW, MSG, WM_HOTKEY, WM_QUIT,
 };
 
 const EMERGENCY_HOTKEY_ID: i32 = 0x434D; // 'CM'
-
-#[derive(Debug, Clone, Copy)]
-pub struct HotkeyConfig {
-    pub modifiers: u32,
-    pub vk: u32,
-}
-
-impl Default for HotkeyConfig {
-    fn default() -> Self {
-        Self {
-            modifiers: (MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT).0,
-            vk: u32::from(VK_ESCAPE.0),
-        }
-    }
-}
 
 /// Global emergency-stop hotkey listener (FR-027).
 ///
@@ -83,6 +68,12 @@ impl EmergencyStopHotkey {
     }
 
     pub fn is_registered(&self) -> bool {
+        self.registered
+    }
+}
+
+impl HotkeyHost for EmergencyStopHotkey {
+    fn is_registered(&self) -> bool {
         self.registered
     }
 }

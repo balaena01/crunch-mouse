@@ -1,3 +1,5 @@
+#![cfg(windows)]
+
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};

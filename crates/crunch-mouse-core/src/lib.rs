@@ -37,15 +37,17 @@ pub use engine::{
 pub use error::CoreError;
 pub use human::{
     AcquiredWindowTarget, HumanActivitySample, HumanPauseRecord, HumanPreemptionTracker,
-    PreemptionTransition, ResumePolicy,
+    PreemptionTransition, ResumePolicy, UNKNOWN_CURSOR_POS,
 };
 pub use kernel::{
     compute_avg_p95, default_formal_guarantee_boundary, default_os_runtime_boundary,
-    default_proven_theorems, KernelAgentStatus, KernelDecision, KernelGate, KernelMode,
-    KernelRequest, KernelResource, KernelStatus, RustMirrorGate,
+    default_proven_theorems, os_runtime_boundary_for_platform, KernelAgentStatus, KernelDecision,
+    KernelGate, KernelMode, KernelRequest, KernelResource, KernelStatus, RustMirrorGate,
 };
 pub use mode::OperationMode;
-pub use permissions::{AgentPermissions, AllowedOp, SensitiveActionCategory, UntrustedData};
+pub use permissions::{
+    default_denied_apps, AgentPermissions, AllowedOp, SensitiveActionCategory, UntrustedData,
+};
 pub use replay::{
     is_entry_redacted, ReplayMode, ReplayStepResult, ReplayStepStatus, ReplaySummary,
 };
