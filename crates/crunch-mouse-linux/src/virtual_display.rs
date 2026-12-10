@@ -421,10 +421,9 @@ impl InputBackend for VirtualDisplayInputBackend {
             // Safe because `verified_isolated_display` guarantees this is an isolated virtual X server,
             // never the human's shared desktop. Required on WM-less servers like bare Xvfb.
             let _ = client.conn.set_input_focus(InputFocus::PARENT, xwin, 0u32);
-            let _ = client.conn.get_input_focus().and_then(|c| {
+            if let Ok(c) = client.conn.get_input_focus() {
                 let _ = c.reply();
-                Ok(())
-            });
+            }
             Ok(())
         };
 
