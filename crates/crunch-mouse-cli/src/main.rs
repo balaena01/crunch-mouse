@@ -19,7 +19,10 @@ type PlatformRuntime = crunch_mouse_win32::Win32Runtime;
 #[cfg(target_os = "linux")]
 type PlatformRuntime = crunch_mouse_linux::LinuxRuntime;
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+type PlatformRuntime = crunch_mouse_macos::MacosRuntime;
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 type PlatformRuntime =
     crunch_mouse_runtime::MouseRuntime<crunch_mouse_runtime::StubPlatformBackend>;
 

@@ -61,6 +61,28 @@ jobs:
       - name: Test
         run: cargo test --locked --workspace
 
+  rust-macos:
+    name: Rust Clippy & Test (macOS)
+    runs-on: macos-14
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --locked --workspace
+
   lean-proofs:
     name: Lean 4 Formal Kernel Proofs
     runs-on: ubuntu-latest

@@ -330,6 +330,7 @@ dependencies = [
  "clap",
  "crunch-mouse-core",
  "crunch-mouse-linux",
+ "crunch-mouse-macos",
  "crunch-mouse-mcp",
  "crunch-mouse-runtime",
  "crunch-mouse-win32",
@@ -357,6 +358,16 @@ dependencies = [
  "serde_json",
  "x11rb",
  "zbus",
+]
+
+[[package]]
+name = "crunch-mouse-macos"
+version = "0.1.0"
+dependencies = [
+ "crunch-mouse-core",
+ "crunch-mouse-runtime",
+ "png",
+ "serde",
 ]
 
 [[package]]

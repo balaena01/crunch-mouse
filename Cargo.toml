@@ -5,6 +5,7 @@ members = [
     "crates/crunch-mouse-runtime",
     "crates/crunch-mouse-win32",
     "crates/crunch-mouse-linux",
+    "crates/crunch-mouse-macos",
     "crates/crunch-mouse-mcp",
     "crates/crunch-mouse-cli",
 ]
@@ -20,6 +21,7 @@ crunch-mouse-core = { path = "crates/crunch-mouse-core" }
 crunch-mouse-runtime = { path = "crates/crunch-mouse-runtime" }
 crunch-mouse-win32 = { path = "crates/crunch-mouse-win32" }
 crunch-mouse-linux = { path = "crates/crunch-mouse-linux" }
+crunch-mouse-macos = { path = "crates/crunch-mouse-macos" }
 crunch-mouse-mcp = { path = "crates/crunch-mouse-mcp" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

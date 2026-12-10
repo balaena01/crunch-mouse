@@ -1,0 +1,13 @@
+[package]
+name = "crunch-mouse-macos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "macOS native CoreGraphics, AXUIElement Accessibility, and ScreenCaptureKit-backed PlatformBackend for crunch-mouse"
+
+[dependencies]
+crunch-mouse-core.workspace = true
+crunch-mouse-runtime.workspace = true
+png.workspace = true
+serde.workspace = true
