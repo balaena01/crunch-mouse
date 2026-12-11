@@ -4,18 +4,44 @@ on:
   push:
     tags:
       - 'mouse-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. mouse-v0.2.0)'
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 jobs:
-  release-windows:
-    name: Build & Publish Windows x64 Release
-    runs-on: windows-latest
-    timeout-minutes: 20
-    defaults:
-      run:
-        shell: pwsh
+  build:
+    name: Build & Test (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin_name: crunch-mouse.exe
+            asset_name: crunch-mouse-win32-x64.exe
+            artifact_name: binary-win32-x64
+          - label: Linux x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin_name: crunch-mouse
+            asset_name: crunch-mouse-linux-x64
+            artifact_name: binary-linux-x64
+          - label: macOS arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            bin_name: crunch-mouse
+            asset_name: crunch-mouse-darwin-arm64
+            artifact_name: binary-darwin-arm64
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -37,71 +63,116 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked -p crunch-mouse-cli
 
-      - name: Stage release artifacts and SHA256SUMS
+      - name: Stage platform binary
+        shell: bash
         run: |
-          $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          set -euo pipefail
+          mkdir -p dist
+          cp "target/release/${{ matrix.bin_name }}" "dist/${{ matrix.asset_name }}"
+          if [[ "${{ matrix.bin_name }}" != *.exe ]]; then
+            chmod +x "dist/${{ matrix.asset_name }}"
+          fi
+          printf '%s\n' "$(rustc --version)" > "dist/.rustc-${{ matrix.artifact_name }}.txt"
+          ls -lh "dist/${{ matrix.asset_name }}"
 
-          Copy-Item target/release/crunch-mouse.exe dist/crunch-mouse-win32-x64.exe -Force
-          Copy-Item LICENSE dist/LICENSE -Force
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: dist/
+          include-hidden-files: true
+          retention-days: 7
 
-          $rustcVersion = (rustc --version).Trim()
-          $sourceLines = @(
-            "repository=https://github.com/balaena01/crunch-mouse"
-            "tag=$($env:GITHUB_REF_NAME)"
-            "commit=$($env:GITHUB_SHA)"
-            "target=x86_64-pc-windows-msvc"
-            "rustc=$rustcVersion"
-          )
-          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-          [System.IO.File]::WriteAllText(
-            (Join-Path (Resolve-Path dist) "SOURCE"),
-            (($sourceLines -join "`n") + "`n"),
-            $utf8NoBom
-          )
+  publish:
+    name: Assemble Checksums & Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
-          $files = @(
+      - name: Download all platform binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: binary-*
+          merge-multiple: true
+
+      - name: Stage LICENSE, SOURCE, and SHA256SUMS
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          BINARIES=(
             "crunch-mouse-win32-x64.exe"
-            "LICENSE"
-            "SOURCE"
-          )
-          $checksumLines = foreach ($name in $files) {
-            $hash = (Get-FileHash -Path (Join-Path dist $name) -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$hash  $name"
-          }
-          [System.IO.File]::WriteAllText(
-            (Join-Path (Resolve-Path dist) "SHA256SUMS"),
-            (($checksumLines -join "`n") + "`n"),
-            $utf8NoBom
+            "crunch-mouse-linux-x64"
+            "crunch-mouse-darwin-arm64"
           )
 
-          $exeSize = (Get-Item dist/crunch-mouse-win32-x64.exe).Length
-          Write-Host "Built crunch-mouse-win32-x64.exe: $exeSize bytes"
-          Write-Host "--- SHA256SUMS ---"
-          Get-Content dist/SHA256SUMS
+          for bin in "${BINARIES[@]}"; do
+            if [[ ! -f "dist/$bin" ]]; then
+              echo "error: missing expected binary dist/$bin" >&2
+              exit 1
+            fi
+          done
+
+          chmod +x dist/crunch-mouse-linux-x64 dist/crunch-mouse-darwin-arm64
+          cp LICENSE dist/LICENSE
+
+          RUSTC_VERSION="unknown"
+          for meta in dist/.rustc-*.txt; do
+            if [[ -f "$meta" ]]; then
+              RUSTC_VERSION="$(tr -d '\r\n' < "$meta")"
+              break
+            fi
+          done
+          rm -f dist/.rustc-*.txt
+
+          printf '%s\n' \
+            "repository=https://github.com/${GITHUB_REPOSITORY}" \
+            "tag=${RELEASE_TAG}" \
+            "commit=${GITHUB_SHA}" \
+            "targets=x86_64-pc-windows-msvc,x86_64-unknown-linux-gnu,aarch64-apple-darwin" \
+            "rustc=${RUSTC_VERSION}" > dist/SOURCE
+
+          (
+            cd dist
+            sha256sum \
+              crunch-mouse-win32-x64.exe \
+              crunch-mouse-linux-x64 \
+              crunch-mouse-darwin-arm64 \
+              LICENSE \
+              SOURCE > SHA256SUMS
+          )
+
+          echo "--- SOURCE ---"
+          cat dist/SOURCE
+          echo "--- SHA256SUMS ---"
+          cat dist/SHA256SUMS
 
       - name: Publish GitHub Release
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $tag = $env:GITHUB_REF_NAME
-          $assets = @(
+          set -euo pipefail
+          ASSETS=(
             "dist/crunch-mouse-win32-x64.exe"
+            "dist/crunch-mouse-linux-x64"
+            "dist/crunch-mouse-darwin-arm64"
             "dist/SHA256SUMS"
             "dist/SOURCE"
             "dist/LICENSE"
           )
 
-          $prevNative = $PSNativeCommandUseErrorActionPreference
-          $PSNativeCommandUseErrorActionPreference = $false
-          gh release view $tag *> $null
-          $releaseExists = ($LASTEXITCODE -eq 0)
-          $PSNativeCommandUseErrorActionPreference = $prevNative
-
-          if ($releaseExists) {
-            gh release upload $tag @assets --clobber
-          } else {
-            gh release create $tag @assets --title $tag --generate-notes
-          }
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$RELEASE_TAG" "${ASSETS[@]}" \
+              --target "$GITHUB_SHA" \
+              --title "$RELEASE_TAG" \
+              --generate-notes
+          fi

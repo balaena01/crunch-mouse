@@ -193,7 +193,12 @@ impl MacAxBackend {
         let mut count = 0usize;
 
         let root = if let Some(windows_arr) = copy_ax_attr(app.as_ptr(), "AXWindows") {
-            let arr_len = unsafe { CFArrayGetCount(windows_arr.as_ptr()) };
+            let is_arr = unsafe { CFGetTypeID(windows_arr.as_ptr()) == CFArrayGetTypeID() };
+            let arr_len = if is_arr {
+                unsafe { CFArrayGetCount(windows_arr.as_ptr()) }
+            } else {
+                0
+            };
             if arr_len > 0 && (win_idx as isize) < arr_len {
                 let win_ref = unsafe { CFArrayGetValueAtIndex(windows_arr.as_ptr(), win_idx as isize) };
                 let mut path = vec![win_idx];
