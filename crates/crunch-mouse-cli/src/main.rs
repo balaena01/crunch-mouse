@@ -114,6 +114,19 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Internal hidden helper for macOS transparent click-through NSPanel virtual cursor overlay
+    #[cfg(target_os = "macos")]
+    #[command(name = "macos-overlay-helper", hide = true)]
+    MacosOverlayHelper,
+    /// Internal hidden helper for macOS Carbon RegisterEventHotKey emergency-stop listener
+    #[cfg(target_os = "macos")]
+    #[command(name = "macos-hotkey-helper", hide = true)]
+    MacosHotkeyHelper {
+        #[arg(long)]
+        modifiers: u32,
+        #[arg(long)]
+        vk: u32,
+    },
 }
 
 fn main() {
@@ -304,6 +317,18 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+        }
+        #[cfg(target_os = "macos")]
+        Commands::MacosOverlayHelper => {
+            let code = crunch_mouse_macos::run_macos_overlay_helper();
+            std::process::exit(code);
+        }
+        #[cfg(target_os = "macos")]
+        Commands::MacosHotkeyHelper { modifiers, vk } => {
+            let code = crunch_mouse_macos::run_macos_hotkey_helper(
+                crunch_mouse_runtime::HotkeyConfig { modifiers, vk },
+            );
+            std::process::exit(code);
         }
     }
 }

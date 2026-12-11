@@ -1,6 +1,8 @@
 #![cfg(target_os = "linux")]
 
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -9,7 +11,8 @@ use crunch_mouse_core::{
     MouseButton, OperationMode, PointI32, VirtualCursor, WindowId,
 };
 use crunch_mouse_linux::{
-    LinuxBackend, MouseRuntime, OverlayHost, RuntimeConfig, VirtualDisplayConfig,
+    find_keycode_in_mapping, HotkeyConfig, HotkeyHost, LinuxBackend, LinuxHotkeyManager,
+    MouseRuntime, OverlayHost, PlatformBackend, RuntimeConfig, VirtualDisplayConfig,
     VirtualDisplayKind, X11OverlayManager,
 };
 use crunch_mouse_runtime::CaptureOptions;
@@ -17,6 +20,7 @@ use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     AtomEnum, ConnectionExt, CreateWindowAux, EventMask, PropMode, WindowClass,
 };
+use x11rb::protocol::xtest::ConnectionExt as XTestExt;
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::COPY_DEPTH_FROM_PARENT;
@@ -330,5 +334,126 @@ fn xvfb_isolated_virtual_display_window_capture_overlay_and_xtest_e2e() {
     runtime.unassign_window("linux-ai", parsed_wid).unwrap();
     drop(test_conn);
     drop(runtime);
+    drop(session);
+}
+
+#[test]
+fn xvfb_x11_global_hotkey_grabs_triggers_and_ungrabs_cleanly() {
+    let has_xvfb = Command::new("Xvfb").arg("-help").output().is_ok();
+    if !has_xvfb {
+        eprintln!("skipping live Xvfb hotkey test: Xvfb binary not installed in PATH");
+        return;
+    }
+
+    let backend = LinuxBackend::with_display(None);
+    let session = backend
+        .start_virtual_display(VirtualDisplayConfig {
+            kind: VirtualDisplayKind::Xvfb,
+            width: 640,
+            height: 480,
+            depth: 24,
+            display_num: None,
+            title: None,
+        })
+        .expect("start Xvfb for hotkey test");
+    let display_name = session.display_name().to_string();
+
+    let caps = backend.platform_capabilities();
+    assert!(
+        caps.supports_global_hotkey,
+        "X11 display must report supports_global_hotkey=true"
+    );
+
+    let emergency_flag = Arc::new(AtomicBool::new(false));
+    let reasons: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let reasons_cb = Arc::clone(&reasons);
+    let hotkey = LinuxHotkeyManager::start(
+        Some(&display_name),
+        HotkeyConfig::default(),
+        Arc::clone(&emergency_flag),
+        Arc::new(move |reason| {
+            reasons_cb.lock().unwrap().push(reason.to_string());
+        }),
+    )
+    .expect("X11 global hotkey grab must succeed on Xvfb");
+    assert!(hotkey.is_registered());
+
+    // A second grab of the same key on the same display must fail cleanly (BadAccess).
+    let duplicate = LinuxHotkeyManager::start(
+        Some(&display_name),
+        HotkeyConfig::default(),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(|_| {}),
+    );
+    assert!(
+        duplicate.is_none(),
+        "duplicate grab of already-grabbed hotkey must fail cleanly"
+    );
+
+    // Synthesize Ctrl+Alt+Shift+Escape via XTest inside this isolated Xvfb display.
+    let (conn, screen_num) =
+        RustConnection::connect(Some(display_name.as_str())).expect("connect to Xvfb");
+    let root = conn.setup().roots[screen_num].root;
+    let min_kc = conn.setup().min_keycode;
+    let max_kc = conn.setup().max_keycode;
+    let kb = conn
+        .get_keyboard_mapping(min_kc, max_kc.saturating_sub(min_kc).saturating_add(1))
+        .unwrap()
+        .reply()
+        .unwrap();
+    let per = usize::from(kb.keysyms_per_keycode);
+    let ctrl_kc = find_keycode_in_mapping(min_kc, per, &kb.keysyms, 0xFFE3).expect("Control_L");
+    let alt_kc = find_keycode_in_mapping(min_kc, per, &kb.keysyms, 0xFFE9).expect("Alt_L");
+    let shift_kc = find_keycode_in_mapping(min_kc, per, &kb.keysyms, 0xFFE1).expect("Shift_L");
+    let esc_kc = find_keycode_in_mapping(min_kc, per, &kb.keysyms, 0xFF1B).expect("Escape");
+
+    // KeyPress = 2, KeyRelease = 3 in X11 core protocol.
+    for kc in [ctrl_kc, alt_kc, shift_kc, esc_kc] {
+        conn.xtest_fake_input(2, kc, 0, root, 0, 0, 0).unwrap();
+    }
+    for kc in [esc_kc, shift_kc, alt_kc, ctrl_kc] {
+        conn.xtest_fake_input(3, kc, 0, root, 0, 0, 0).unwrap();
+    }
+    conn.flush().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !emergency_flag.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        emergency_flag.load(Ordering::SeqCst),
+        "Ctrl+Alt+Shift+Escape must trigger emergency_flag on Xvfb"
+    );
+    assert!(
+        reasons
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.contains("Ctrl+Alt+Shift+Escape")),
+        "on_trigger must receive the hotkey label"
+    );
+
+    // Dropping the hotkey must ungrab cleanly so a subsequent grab succeeds.
+    drop(hotkey);
+    let regrab = LinuxHotkeyManager::start(
+        Some(&display_name),
+        HotkeyConfig::default(),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(|_| {}),
+    )
+    .expect("re-grabbing after Drop must succeed because ungrab_key ran");
+    assert!(regrab.is_registered());
+    drop(regrab);
+
+    // Without DISPLAY, headless/Wayland probe must never panic.
+    let headless = LinuxHotkeyManager::start(
+        None,
+        HotkeyConfig::default(),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(|_| {}),
+    );
+    drop(headless);
+
+    drop(conn);
     drop(session);
 }

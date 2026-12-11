@@ -1,8 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,7 +19,7 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::x11_window::X11Client;
 
-static NEXT_DISPLAY_HINT: AtomicU32 = AtomicU32::new(99);
+static NEXT_DISPLAY_HINT: OnceLock<Mutex<u32>> = OnceLock::new();
 
 /// Virtual X11 display server kind for Linux isolation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,12 +70,15 @@ pub fn find_free_display_number(start: u32, end: u32) -> Option<u32> {
         return None;
     }
     let span = end - start + 1;
-    let hint = NEXT_DISPLAY_HINT.fetch_add(1, Ordering::Relaxed);
+    let lock = NEXT_DISPLAY_HINT.get_or_init(|| Mutex::new(start));
+    let mut hint = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let base = (*hint).clamp(start, end);
     for offset in 0..span {
-        let candidate = start + ((hint.saturating_sub(start) + offset) % span);
+        let candidate = start + ((base - start + offset) % span);
         let lock_path = format!("/tmp/.X{candidate}-lock");
         let sock_path = format!("/tmp/.X11-unix/X{candidate}");
         if !Path::new(&lock_path).exists() && !Path::new(&sock_path).exists() {
+            *hint = if candidate >= end { start } else { candidate + 1 };
             return Some(candidate);
         }
     }

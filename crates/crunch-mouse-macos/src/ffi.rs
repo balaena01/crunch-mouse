@@ -16,6 +16,7 @@ pub type CFIndex = isize;
 pub type CFTypeID = usize;
 pub type CFStringEncoding = u32;
 pub type CFNumberType = isize;
+pub type CFRunLoopRef = *mut c_void;
 
 pub type CGWindowID = u32;
 pub type CGWindowListOption = u32;
@@ -23,11 +24,26 @@ pub type CGDirectDisplayID = u32;
 pub type CGError = i32;
 pub type CGEventSourceStateID = i32;
 pub type CGEventType = u32;
+pub type CGColorSpaceRef = *mut c_void;
+pub type CGContextRef = *mut c_void;
+pub type CGImageRef = *mut c_void;
 
 pub type AXUIElementRef = CFTypeRef;
 pub type AXValueRef = CFTypeRef;
 pub type AXError = i32;
 pub type AXValueType = u32;
+
+pub type OSStatus = i32;
+pub type EventTargetRef = *mut c_void;
+pub type EventHandlerCallRef = *mut c_void;
+pub type EventRef = *mut c_void;
+pub type EventHandlerRef = *mut c_void;
+pub type EventHotKeyRef = *mut c_void;
+pub type EventHandlerUPP =
+    unsafe extern "C" fn(EventHandlerCallRef, EventRef, *mut c_void) -> OSStatus;
+
+pub type ObjcId = *mut c_void;
+pub type ObjcSel = *mut c_void;
 
 pub const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
 pub const K_CF_NUMBER_SINT64_TYPE: CFNumberType = 4;
@@ -40,10 +56,33 @@ pub const K_CG_NULL_WINDOW_ID: CGWindowID = 0;
 pub const K_CG_ERROR_SUCCESS: CGError = 0;
 pub const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION: CGEventSourceStateID = 0;
 pub const K_CG_ANY_INPUT_EVENT_TYPE: CGEventType = !0u32;
+/// `kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast` -> `[R, G, B, A]` byte order.
+pub const K_CG_BITMAP_RGBA_PREMULTIPLIED: u32 = (4u32 << 12) | 1u32;
 
 pub const K_AX_ERROR_SUCCESS: AXError = 0;
 pub const K_AX_VALUE_TYPE_CGPOINT: AXValueType = 1;
 pub const K_AX_VALUE_TYPE_CGSIZE: AXValueType = 2;
+
+/// Carbon `kEventClassKeyboard` (`'keyb'`), `kEventHotKeyPressed` (`5`), and parameter tags.
+pub const K_EVENT_CLASS_KEYBOARD: u32 = u32::from_be_bytes(*b"keyb");
+pub const K_EVENT_HOT_KEY_PRESSED: u32 = 5;
+pub const K_EVENT_PARAM_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
+pub const TYPE_EVENT_HOT_KEY_ID: u32 = u32::from_be_bytes(*b"hkid");
+pub const EVENT_NOT_HANDLED_ERR: OSStatus = -9874;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct EventTypeSpec {
+    pub event_class: u32,
+    pub event_kind: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EventHotKeyID {
+    pub signature: u32,
+    pub id: u32,
+}
 
 pub const PROC_PIDTBSDINFO: c_int = 3;
 
@@ -140,6 +179,9 @@ extern "C" {
     pub fn CFNumberGetTypeID() -> CFTypeID;
     pub fn CFBooleanGetValue(boolean: CFBooleanRef) -> u8;
     pub fn CFBooleanGetTypeID() -> CFTypeID;
+    pub fn CFRunLoopGetMain() -> CFRunLoopRef;
+    pub fn CFRunLoopStop(rl: CFRunLoopRef);
+    pub static kCFRunLoopDefaultMode: CFStringRef;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -150,6 +192,7 @@ extern "C" {
     ) -> CFArrayRef;
     pub fn CGRectMakeWithDictionaryRepresentation(dict: CFDictionaryRef, rect: *mut CGRect) -> u8;
     pub fn CGPreflightScreenCaptureAccess() -> u8;
+    pub fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
     pub fn CGGetActiveDisplayList(
         max_displays: u32,
         active_displays: *mut CGDirectDisplayID,
@@ -163,6 +206,67 @@ extern "C" {
     ) -> f64;
     pub fn CGEventCreate(source: *const c_void) -> CFTypeRef;
     pub fn CGEventGetLocation(event: CFTypeRef) -> CGPoint;
+    pub fn CGColorSpaceCreateDeviceRGB() -> CGColorSpaceRef;
+    pub fn CGColorSpaceRelease(space: CGColorSpaceRef);
+    pub fn CGBitmapContextCreate(
+        data: *mut c_void,
+        width: usize,
+        height: usize,
+        bits_per_component: usize,
+        bytes_per_row: usize,
+        space: CGColorSpaceRef,
+        bitmap_info: u32,
+    ) -> CGContextRef;
+    pub fn CGBitmapContextCreateImage(context: CGContextRef) -> CGImageRef;
+    pub fn CGContextRelease(c: CGContextRef);
+    pub fn CGImageRelease(image: CGImageRef);
+}
+
+#[link(name = "Carbon", kind = "framework")]
+extern "C" {
+    pub fn GetEventDispatcherTarget() -> EventTargetRef;
+    pub fn InstallEventHandler(
+        in_target: EventTargetRef,
+        in_handler: EventHandlerUPP,
+        in_num_types: usize,
+        in_list: *const EventTypeSpec,
+        in_user_data: *mut c_void,
+        out_ref: *mut EventHandlerRef,
+    ) -> OSStatus;
+    pub fn RemoveEventHandler(in_handler_ref: EventHandlerRef) -> OSStatus;
+    pub fn RegisterEventHotKey(
+        in_hot_key_code: u32,
+        in_hot_key_modifiers: u32,
+        in_hot_key_id: EventHotKeyID,
+        in_target: EventTargetRef,
+        in_options: u32,
+        out_ref: *mut EventHotKeyRef,
+    ) -> OSStatus;
+    pub fn UnregisterEventHotKey(in_hot_key: EventHotKeyRef) -> OSStatus;
+    pub fn GetEventParameter(
+        in_event: EventRef,
+        in_name: u32,
+        in_desired_type: u32,
+        out_actual_type: *mut u32,
+        in_buffer_size: usize,
+        out_actual_size: *mut usize,
+        out_data: *mut c_void,
+    ) -> OSStatus;
+}
+
+#[link(name = "Foundation", kind = "framework")]
+extern "C" {}
+
+#[link(name = "AppKit", kind = "framework")]
+extern "C" {}
+
+#[link(name = "objc")]
+extern "C" {
+    pub fn objc_getClass(name: *const c_char) -> ObjcId;
+    pub fn sel_registerName(name: *const c_char) -> ObjcSel;
+    pub fn objc_msgSend();
+    pub fn objc_autoreleasePoolPush() -> *mut c_void;
+    pub fn objc_autoreleasePoolPop(pool: *mut c_void);
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -369,6 +473,202 @@ pub fn query_proc_bsdinfo(pid: u32) -> Option<ProcBsdInfo> {
     } else {
         None
     }
+}
+
+/// Returns `true` when this process is attached to an active macOS WindowServer GUI session.
+/// Returns `false` safely on headless SSH/CI runners or when `CRUNCH_MOUSE_HEADLESS=1` is set.
+pub fn has_gui_window_server_session() -> bool {
+    if std::env::var("CRUNCH_MOUSE_HEADLESS").ok().as_deref() == Some("1") {
+        return false;
+    }
+    let Some(dict) = CfOwned::from_owned(unsafe { CGSessionCopyCurrentDictionary() }) else {
+        return false;
+    };
+    if unsafe { CFGetTypeID(dict.as_ptr()) != CFDictionaryGetTypeID() } {
+        return false;
+    }
+    let on_console = cf_dict_get_bool(dict.as_ptr(), "kCGSSessionOnConsoleKey").unwrap_or(false);
+    let login_done = cf_dict_get_bool(dict.as_ptr(), "kCGSessionLoginDoneKey").unwrap_or(true);
+    let has_display = unsafe { CGMainDisplayID() != 0 };
+    on_console && login_done && has_display
+}
+
+/// Creates a `CGImageRef` from a premultiplied `[R, G, B, A]` byte buffer.
+/// Caller owns the returned non-null `CGImageRef` and must release it with `CGImageRelease`.
+pub fn create_cg_image_from_premultiplied_rgba(
+    width: usize,
+    height: usize,
+    rgba: &[u8],
+) -> Option<CGImageRef> {
+    if width == 0 || height == 0 || rgba.len() != width * height * 4 {
+        return None;
+    }
+    let mut copy = rgba.to_vec();
+    let color_space = unsafe { CGColorSpaceCreateDeviceRGB() };
+    if color_space.is_null() {
+        return None;
+    }
+    let ctx = unsafe {
+        CGBitmapContextCreate(
+            copy.as_mut_ptr().cast::<c_void>(),
+            width,
+            height,
+            8,
+            width * 4,
+            color_space,
+            K_CG_BITMAP_RGBA_PREMULTIPLIED,
+        )
+    };
+    if ctx.is_null() {
+        unsafe { CGColorSpaceRelease(color_space) };
+        return None;
+    }
+    let img = unsafe { CGBitmapContextCreateImage(ctx) };
+    unsafe {
+        CGContextRelease(ctx);
+        CGColorSpaceRelease(color_space);
+    }
+    if img.is_null() {
+        None
+    } else {
+        Some(img)
+    }
+}
+
+/// Looks up an Objective-C class by NUL-terminated ASCII name.
+pub unsafe fn objc_class(name: &CStr) -> ObjcId {
+    objc_getClass(name.as_ptr())
+}
+
+/// Registers an Objective-C selector by NUL-terminated ASCII name.
+pub unsafe fn objc_sel(name: &CStr) -> ObjcSel {
+    sel_registerName(name.as_ptr())
+}
+
+pub unsafe fn msg_send_id(obj: ObjcId, sel: ObjcSel) -> ObjcId {
+    let f = std::mem::transmute::<*const (), unsafe extern "C" fn(ObjcId, ObjcSel) -> ObjcId>(
+        objc_msgSend as *const (),
+    );
+    f(obj, sel)
+}
+
+pub unsafe fn msg_send_void(obj: ObjcId, sel: ObjcSel) {
+    let f = std::mem::transmute::<*const (), unsafe extern "C" fn(ObjcId, ObjcSel)>(
+        objc_msgSend as *const (),
+    );
+    f(obj, sel);
+}
+
+pub unsafe fn msg_send_isize(obj: ObjcId, sel: ObjcSel) -> isize {
+    let f = std::mem::transmute::<*const (), unsafe extern "C" fn(ObjcId, ObjcSel) -> isize>(
+        objc_msgSend as *const (),
+    );
+    f(obj, sel)
+}
+
+pub unsafe fn msg_send_void_u8(obj: ObjcId, sel: ObjcSel, arg: u8) {
+    let f = std::mem::transmute::<*const (), unsafe extern "C" fn(ObjcId, ObjcSel, u8)>(
+        objc_msgSend as *const (),
+    );
+    f(obj, sel, arg);
+}
+
+pub unsafe fn msg_send_void_isize(obj: ObjcId, sel: ObjcSel, arg: isize) {
+    let f = std::mem::transmute::<*const (), unsafe extern "C" fn(ObjcId, ObjcSel, isize)>(
+        objc_msgSend as *const (),
+    );
+    f(obj, sel, arg);
+}
+
+pub unsafe fn msg_send_void_usize(obj: ObjcId, sel: ObjcSel, arg: usize) {
+    let f = std::mem::transmute::<*const (), unsafe extern "C" fn(ObjcId, ObjcSel, usize)>(
+        objc_msgSend as *const (),
+    );
+    f(obj, sel, arg);
+}
+
+pub unsafe fn msg_send_void_ptr(obj: ObjcId, sel: ObjcSel, arg: *const c_void) {
+    let f = std::mem::transmute::<
+        *const (),
+        unsafe extern "C" fn(ObjcId, ObjcSel, *const c_void),
+    >(objc_msgSend as *const ());
+    f(obj, sel, arg);
+}
+
+pub unsafe fn msg_send_u8_isize(obj: ObjcId, sel: ObjcSel, arg: isize) -> u8 {
+    let f = std::mem::transmute::<*const (), unsafe extern "C" fn(ObjcId, ObjcSel, isize) -> u8>(
+        objc_msgSend as *const (),
+    );
+    f(obj, sel, arg)
+}
+
+pub unsafe fn msg_send_id_f64(obj: ObjcId, sel: ObjcSel, arg: f64) -> ObjcId {
+    let f = std::mem::transmute::<*const (), unsafe extern "C" fn(ObjcId, ObjcSel, f64) -> ObjcId>(
+        objc_msgSend as *const (),
+    );
+    f(obj, sel, arg)
+}
+
+pub unsafe fn msg_send_init_panel(
+    obj: ObjcId,
+    sel: ObjcSel,
+    rect: CGRect,
+    style_mask: usize,
+    backing: usize,
+    defer: u8,
+) -> ObjcId {
+    let f = std::mem::transmute::<
+        *const (),
+        unsafe extern "C" fn(ObjcId, ObjcSel, CGRect, usize, usize, u8) -> ObjcId,
+    >(objc_msgSend as *const ());
+    f(obj, sel, rect, style_mask, backing, defer)
+}
+
+pub unsafe fn msg_send_set_frame_display(obj: ObjcId, sel: ObjcSel, rect: CGRect, display: u8) {
+    let f = std::mem::transmute::<
+        *const (),
+        unsafe extern "C" fn(ObjcId, ObjcSel, CGRect, u8),
+    >(objc_msgSend as *const ());
+    f(obj, sel, rect, display);
+}
+
+pub unsafe fn msg_send_next_event(
+    app: ObjcId,
+    sel: ObjcSel,
+    mask: u64,
+    until_date: ObjcId,
+    mode: ObjcId,
+    dequeue: u8,
+) -> ObjcId {
+    let f = std::mem::transmute::<
+        *const (),
+        unsafe extern "C" fn(ObjcId, ObjcSel, u64, ObjcId, ObjcId, u8) -> ObjcId,
+    >(objc_msgSend as *const ());
+    f(app, sel, mask, until_date, mode, dequeue)
+}
+
+/// Pumps AppKit/Carbon events once up to `timeout_secs` seconds on the main thread.
+pub unsafe fn pump_nsapp_once(app: ObjcId, timeout_secs: f64) {
+    let pool = objc_autoreleasePoolPush();
+    let date_cls = objc_class(c"NSDate");
+    let date = if timeout_secs <= 0.0 {
+        msg_send_id(date_cls, objc_sel(c"distantPast"))
+    } else {
+        msg_send_id_f64(date_cls, objc_sel(c"dateWithTimeIntervalSinceNow:"), timeout_secs)
+    };
+    let mode = kCFRunLoopDefaultMode.cast_mut();
+    let ev = msg_send_next_event(
+        app,
+        objc_sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"),
+        u64::MAX,
+        date,
+        mode,
+        1,
+    );
+    if !ev.is_null() {
+        msg_send_void_ptr(app, objc_sel(c"sendEvent:"), ev.cast::<c_void>());
+    }
+    objc_autoreleasePoolPop(pool);
 }
 
 #[cfg(test)]

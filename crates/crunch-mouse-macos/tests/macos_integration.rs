@@ -5,7 +5,8 @@ use crunch_mouse_core::{
     OperationMode, RectI32, WindowId, WindowInfo,
 };
 use crunch_mouse_macos::{
-    MacAxBackend, MacosBackend, MacosRuntime, PlatformBackend, RuntimeConfig,
+    has_gui_window_server_session, MacAxBackend, MacosBackend, MacosRuntime, PlatformBackend,
+    RuntimeConfig,
 };
 use crunch_mouse_runtime::CaptureOptions;
 
@@ -14,17 +15,23 @@ fn macos_runtime_degrades_safely_on_headless_ci_without_tcc() {
     let runtime = MacosRuntime::new(RuntimeConfig {
         mode: OperationMode::StrictIsolated,
         enable_overlay: true,
-        enable_hotkey: false,
+        enable_hotkey: true,
         enable_human_monitor: false,
         disable_lean_kernel: true,
         ..Default::default()
     });
 
     let caps = runtime.platform_capabilities();
+    let gui_session = has_gui_window_server_session();
     assert_eq!(caps.platform_name, "macos");
     assert!(caps.supports_native_strict_isolated);
     assert!(!caps.supports_virtual_display_isolation);
-    assert!(!caps.supports_overlay);
+    assert_eq!(caps.supports_overlay, gui_session);
+    assert_eq!(caps.supports_global_hotkey, gui_session);
+    assert!(
+        caps.notes.iter().any(|n| n.contains("without requiring an .app bundle")),
+        "notes should document standalone helper overlay/hotkey without .app bundle"
+    );
 
     // Must not panic even when running headless on macos-latest without TCC grants.
     let _windows = runtime.list_windows(false);

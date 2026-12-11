@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 
 use crunch_mouse_core::{
@@ -8,10 +9,12 @@ use crunch_mouse_core::{
 };
 pub use crunch_mouse_runtime::{ConfigurableBackend, MouseRuntime, RuntimeConfig};
 use crunch_mouse_runtime::{
-    CaptureOptions, OverlayHost, PlatformBackend, PlatformCapabilities, SideEffectProbe,
+    CaptureOptions, HotkeyConfig, HotkeyHost, OverlayHost, PlatformBackend, PlatformCapabilities,
+    SideEffectProbe,
 };
 
 use crate::atspi::AtSpi2Backend;
+use crate::hotkey::LinuxHotkeyManager;
 use crate::virtual_display::{
     VirtualDisplayConfig, VirtualDisplayInputBackend, VirtualDisplayRegistry, VirtualDisplaySession,
 };
@@ -141,6 +144,8 @@ impl PlatformBackend for LinuxBackend {
         let x11_connected = self.connect_x11().is_some();
         let isolated = self.is_active_display_isolated();
         let atspi_ok = AtSpi2Backend::is_available();
+        let wayland_portal_hotkey =
+            !x11_connected && LinuxHotkeyManager::is_wayland_global_shortcuts_available();
         let mut notes = vec![
             "Non-interfering STRICT_ISOLATED on shared desktops uses AT-SPI2, loopback CDP, and AppAdapter (XTest is strictly forbidden on shared desktops).".into(),
             "Coordinate-based XTest automation is permitted only inside managed or explicitly registered Xvfb/Xephyr isolated virtual displays.".into(),
@@ -148,6 +153,11 @@ impl PlatformBackend for LinuxBackend {
         if !x11_connected {
             notes.push(
                 "No X11 DISPLAY reachable in this session (pure Wayland or headless); degraded safely with CDP, AppAdapter, and on-demand Xvfb/Xephyr virtual display support.".into(),
+            );
+        }
+        if wayland_portal_hotkey {
+            notes.push(
+                "Global emergency-stop hotkey uses org.freedesktop.portal.GlobalShortcuts on Wayland.".into(),
             );
         }
         if !atspi_ok {
@@ -165,7 +175,7 @@ impl PlatformBackend for LinuxBackend {
             supports_native_strict_isolated: true,
             supports_virtual_display_isolation: true,
             supports_overlay: x11_connected && !isolated,
-            supports_global_hotkey: false,
+            supports_global_hotkey: x11_connected || wayland_portal_hotkey,
             supports_human_monitor: x11_connected && !isolated,
             notes,
         }
@@ -311,6 +321,17 @@ impl PlatformBackend for LinuxBackend {
         }
         let disp = self.active_display.read().unwrap().clone()?;
         X11OverlayManager::start(disp).map(|ov| Arc::new(ov) as Arc<dyn OverlayHost>)
+    }
+
+    fn start_hotkey(
+        &self,
+        config: HotkeyConfig,
+        emergency_flag: Arc<AtomicBool>,
+        on_trigger: Arc<dyn Fn(&str) + Send + Sync>,
+    ) -> Option<Box<dyn HotkeyHost>> {
+        let disp = self.active_display.read().unwrap().clone();
+        LinuxHotkeyManager::start(disp.as_deref(), config, emergency_flag, on_trigger)
+            .map(|h| Box::new(h) as Box<dyn HotkeyHost>)
     }
 
     fn sample_human_activity(&self) -> HumanActivitySample {
