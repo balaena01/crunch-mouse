@@ -31,6 +31,42 @@ const ID_ACTION_BUTTON: usize = 1001;
 const ID_CHECK_BUTTON: usize = 1002;
 const ID_EDIT_CONTROL: usize = 1003;
 const WM_SPAWN_OWNED_DIALOG: u32 = WM_USER + 0x42;
+const WM_INPUT_BARRIER: u32 = WM_USER + 0x43;
+
+// Count observations, never key values, coordinates, text or user input outside this test thread.
+fn counted_input(message: u32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WM_CHAR, WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_XBUTTONDOWN,
+    };
+    matches!(
+        message,
+        WM_LBUTTONDOWN
+            | WM_LBUTTONDBLCLK
+            | WM_RBUTTONDOWN
+            | WM_MBUTTONDOWN
+            | WM_XBUTTONDOWN
+            | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL
+            | WM_KEYDOWN
+            | WM_SYSKEYDOWN
+            | WM_CHAR
+    )
+}
+
+#[test]
+fn sentinel_counts_input_messages_without_hover_or_barriers() {
+    let messages = [
+        WM_MOUSEMOVE,
+        WM_KEYDOWN,
+        WM_MOUSEWHEEL,
+        WM_LBUTTONDOWN,
+        WM_INPUT_BARRIER,
+    ];
+    assert_eq!(
+        messages.into_iter().filter(|m| counted_input(*m)).count(),
+        3
+    );
+}
 
 type DoneSignal = Arc<(Mutex<bool>, Condvar)>;
 
@@ -112,6 +148,8 @@ pub struct TestAppSnapshot {
 
 #[derive(Default)]
 struct SharedState {
+    input_count: u64,
+    barrier: u64,
     mouse_moves: u32,
     left_clicks: u32,
     right_clicks: u32,
@@ -142,7 +180,12 @@ pub struct TestWin32App {
 
 impl TestWin32App {
     pub fn spawn(title: &str, x: i32, y: i32, width: i32, height: i32) -> Result<Self, String> {
-        Self::spawn_inner(title, x, y, width, height, false)
+        Self::spawn_inner(title, x, y, width, height, false, false)
+    }
+
+    /// An unassigned, non-activating message sink for a controlled non-interference probe.
+    pub fn spawn_input_sentinel() -> Result<Self, String> {
+        Self::spawn_inner("Input observer / 入力観測", 0, 0, 400, 300, false, true)
     }
 
     /// Spawns a non-activating floating (`HWND_TOPMOST`) test window so live visual demos
@@ -154,7 +197,7 @@ impl TestWin32App {
         width: i32,
         height: i32,
     ) -> Result<Self, String> {
-        Self::spawn_inner(title, x, y, width, height, true)
+        Self::spawn_inner(title, x, y, width, height, true, false)
     }
 
     fn spawn_inner(
@@ -164,6 +207,7 @@ impl TestWin32App {
         width: i32,
         height: i32,
         topmost: bool,
+        hidden: bool,
     ) -> Result<Self, String> {
         let title_owned = title.to_string();
         let state = Arc::new(Mutex::new(SharedState::default()));
@@ -299,7 +343,7 @@ impl TestWin32App {
                 .unwrap_or_default();
 
                 let user_data = Box::new(WindowUserData {
-                    state: state_thread,
+                    state: Arc::clone(&state_thread),
                 });
                 let user_ptr = Box::into_raw(user_data);
                 unsafe {
@@ -314,7 +358,7 @@ impl TestWin32App {
                             height,
                             SWP_NOACTIVATE | SWP_SHOWWINDOW,
                         );
-                    } else {
+                    } else if !hidden {
                         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                     }
                 }
@@ -323,6 +367,16 @@ impl TestWin32App {
 
                 let mut msg = MSG::default();
                 while unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) }.as_bool() {
+                    if hidden {
+                        if msg.message == WM_INPUT_BARRIER {
+                            state_thread.lock().unwrap().barrier += 1;
+                            continue;
+                        }
+                        if counted_input(msg.message) {
+                            state_thread.lock().unwrap().input_count += 1;
+                            continue;
+                        }
+                    }
                     let _ = unsafe { TranslateMessage(&msg) };
                     unsafe { DispatchMessageW(&msg) };
                 }
@@ -401,6 +455,29 @@ impl TestWin32App {
             )
         };
         (start, end)
+    }
+
+    pub fn observed_input_count(&self) -> Option<u64> {
+        let before = self.state.lock().ok()?.barrier;
+        unsafe {
+            PostMessageW(
+                u64_to_hwnd(self.hwnd),
+                WM_INPUT_BARRIER,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        }
+        .ok()?;
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_millis(200) {
+            let state = self.state.lock().ok()?;
+            if state.barrier != before {
+                return Some(state.input_count);
+            }
+            drop(state);
+            thread::sleep(Duration::from_millis(2));
+        }
+        None
     }
 
     pub fn snapshot(&self) -> TestAppSnapshot {
@@ -644,6 +721,12 @@ unsafe extern "system" fn test_app_wnd_proc(
             if !ptr.is_null() {
                 let ctrl_id = wparam.0 & 0xffff;
                 if let Ok(mut st) = (*ptr).state.lock() {
+                    let notification = wparam.0 >> 16;
+                    if (matches!(ctrl_id, ID_ACTION_BUTTON | ID_CHECK_BUTTON) && notification == 0)
+                        || (ctrl_id == ID_EDIT_CONTROL && notification == 0x0300)
+                    {
+                        st.input_count += 1;
+                    }
                     if ctrl_id == ID_ACTION_BUTTON {
                         st.button_invokes += 1;
                     } else if ctrl_id == ID_CHECK_BUTTON {

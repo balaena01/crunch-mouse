@@ -5,6 +5,7 @@ use std::time::Duration;
 use crunch_mouse_core::{
     CaptureResult, CaptureStatus, CaptureTarget, RectI32, WindowId, WindowInfo,
 };
+use crunch_mouse_runtime::{client_bounds, crop_to_bounds, invalid_crop, FrameCache, FrameRequest};
 pub use crunch_mouse_runtime::{
     crop_rgba, draw_coordinate_grid_rgba, finalize_capture, finalize_capture_with_prev, fnv1a_64,
     CaptureOptions, RgbaImage,
@@ -77,10 +78,21 @@ pub fn capture_target(
     target: &CaptureTarget,
     options: &CaptureOptions,
 ) -> CaptureResult {
+    capture_target_for_delivery(window, target, options, &FrameRequest::full(target))
+}
+
+pub(crate) fn capture_target_for_delivery(
+    window: Option<&WindowInfo>,
+    target: &CaptureTarget,
+    options: &CaptureOptions,
+    request: &FrameRequest,
+) -> CaptureResult {
     init_dpi_awareness();
     match target {
-        CaptureTarget::Desktop => capture_desktop(options),
-        CaptureTarget::Monitor { monitor_id } => capture_monitor(monitor_id.as_deref(), options),
+        CaptureTarget::Desktop => capture_desktop(options, request),
+        CaptureTarget::Monitor { monitor_id } => {
+            capture_monitor(monitor_id.as_deref(), options, request)
+        }
         CaptureTarget::Window
         | CaptureTarget::Client
         | CaptureTarget::SubRect { .. }
@@ -88,7 +100,7 @@ pub fn capture_target(
             let Some(win) = window else {
                 return CaptureResult::failed(CaptureStatus::WindowNotFound);
             };
-            capture_window_target(win, target, options)
+            capture_window_target(win, target, options, request)
         }
     }
 }
@@ -97,6 +109,7 @@ fn capture_window_target(
     window: &WindowInfo,
     target: &CaptureTarget,
     options: &CaptureOptions,
+    request: &FrameRequest,
 ) -> CaptureResult {
     let hwnd = u64_to_hwnd(window.hwnd);
     if hwnd.0.is_null() || !unsafe { IsWindow(hwnd) }.as_bool() {
@@ -122,9 +135,12 @@ fn capture_window_target(
         });
     }
 
+    let Some(desired) = desired_bounds(window, target, options) else {
+        return invalid_crop();
+    };
     // Capture full window surface using WGC first (captures occluded DWM windows!),
     // falling back to PrintWindow(PW_RENDERFULLCONTENT).
-    let (mut img, method) = if !options.force_print_window {
+    let (img, method) = if !options.force_print_window {
         match capture_hwnd_wgc(hwnd) {
             Ok((image, driver)) => (image, format!("wgc_{driver}")),
             Err(wgc_err) => match capture_hwnd_print_window(hwnd, window.window_rect) {
@@ -150,83 +166,58 @@ fn capture_window_target(
         }
     };
 
-    // Determine desired desktop-absolute crop rect relative to `window.window_rect`.
-    let desired_abs_rect = if let Some(crop) = options.crop_rect {
-        RectI32::new(
-            window.client_rect.left + crop.left,
-            window.client_rect.top + crop.top,
-            window.client_rect.left + crop.right,
-            window.client_rect.top + crop.bottom,
-        )
-    } else {
-        match target {
-            CaptureTarget::Window => window.window_rect,
-            CaptureTarget::Client => {
-                if window.client_rect.is_empty() {
-                    window.window_rect
-                } else {
-                    window.client_rect
-                }
-            }
-            CaptureTarget::SubRect { rect } => {
-                // `rect` is in client coordinates when targeting a window.
-                RectI32::new(
-                    window.client_rect.left + rect.left,
-                    window.client_rect.top + rect.top,
-                    window.client_rect.left + rect.right,
-                    window.client_rect.top + rect.bottom,
-                )
-            }
-            CaptureTarget::UiElement { element_id } => {
-                match UiAutomationBackend::get_element_rect(window, element_id) {
-                    Ok(r) if !r.is_empty() => r,
-                    Ok(_) => {
-                        return CaptureResult::failed(CaptureStatus::Unavailable {
-                            reason: format!("UI element '{element_id}' has empty bounding rect"),
-                        });
-                    }
-                    Err(e) => {
-                        return CaptureResult::failed(CaptureStatus::Unavailable {
-                            reason: format!("failed to locate UI element '{element_id}': {e}"),
-                        });
-                    }
-                }
-            }
-            CaptureTarget::Desktop | CaptureTarget::Monitor { .. } => unreachable!(),
-        }
+    if matches!(target, CaptureTarget::UiElement { .. })
+        && desired_bounds(window, target, options) != Some(desired)
+    {
+        return invalid_crop();
+    }
+    let Some(img) = crop_to_bounds(img, window.window_rect, desired) else {
+        return invalid_crop();
     };
-
-    let capture_rect = if desired_abs_rect != window.window_rect {
-        let crop_x = (desired_abs_rect.left - window.window_rect.left).max(0) as u32;
-        let crop_y = (desired_abs_rect.top - window.window_rect.top).max(0) as u32;
-        let crop_w = desired_abs_rect.width().max(1) as u32;
-        let crop_h = desired_abs_rect.height().max(1) as u32;
-        if let Some(cropped) = crop_rgba(&img, crop_x, crop_y, crop_w, crop_h) {
-            img = cropped;
-            RectI32::new(
-                window.window_rect.left + crop_x as i32,
-                window.window_rect.top + crop_y as i32,
-                window.window_rect.left + crop_x as i32 + img.width as i32,
-                window.window_rect.top + crop_y as i32 + img.height as i32,
-            )
-        } else {
-            window.window_rect
-        }
-    } else {
-        window.window_rect
-    };
-
-    finalize_capture(img, method, window.window_id, window.window_rect, window.client_rect, capture_rect, window.dpi, options)
+    FrameCache::default().render(
+        request,
+        img,
+        method,
+        window.window_id,
+        window.window_rect,
+        window.client_rect,
+        desired,
+        window.dpi,
+        options,
+    )
 }
 
-fn capture_desktop(options: &CaptureOptions) -> CaptureResult {
+pub(crate) fn desired_bounds(
+    window: &WindowInfo,
+    target: &CaptureTarget,
+    options: &CaptureOptions,
+) -> Option<RectI32> {
+    match target {
+        CaptureTarget::UiElement { element_id } => {
+            let rect = UiAutomationBackend::get_element_rect(window, element_id).ok()?;
+            if rect.is_empty() || window.window_rect.intersect(&rect) != Some(rect) {
+                return None;
+            }
+            Some(rect)
+        }
+        CaptureTarget::SubRect { rect } => client_bounds(window, *rect),
+        _ if options.crop_rect.is_some() => client_bounds(window, options.crop_rect.unwrap()),
+        CaptureTarget::Client => (!window.client_rect.is_empty()
+            && window.window_rect.intersect(&window.client_rect) == Some(window.client_rect))
+        .then_some(window.client_rect),
+        _ => Some(window.window_rect),
+    }
+}
+
+fn capture_desktop(options: &CaptureOptions, request: &FrameRequest) -> CaptureResult {
     let x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
     let y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
     let w = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
     let h = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
     let rect = RectI32::new(x, y, x + w, y + h);
     match capture_screen_rect_gdi(rect) {
-        Ok(img) => finalize_capture(
+        Ok(img) => FrameCache::default().render(
+            request,
             img,
             "gdi_desktop".into(),
             WindowId::new(0, 0, 0),
@@ -240,7 +231,11 @@ fn capture_desktop(options: &CaptureOptions) -> CaptureResult {
     }
 }
 
-fn capture_monitor(monitor_id: Option<&str>, options: &CaptureOptions) -> CaptureResult {
+fn capture_monitor(
+    monitor_id: Option<&str>,
+    options: &CaptureOptions,
+    request: &FrameRequest,
+) -> CaptureResult {
     let monitors = list_monitors();
     let mon = match monitor_id {
         Some(id) => monitors.into_iter().find(|m| m.id == id),
@@ -252,7 +247,8 @@ fn capture_monitor(monitor_id: Option<&str>, options: &CaptureOptions) -> Captur
         });
     };
     match capture_screen_rect_gdi(mon.rect) {
-        Ok(img) => finalize_capture(
+        Ok(img) => FrameCache::default().render(
+            request,
             img,
             "gdi_monitor".into(),
             WindowId::new(0, 0, 0),
@@ -400,6 +396,17 @@ pub(crate) fn readback_d3d11_texture(
     ctx: &ID3D11DeviceContext,
     src: &ID3D11Texture2D,
 ) -> Result<RgbaImage, String> {
+    readback_with_staging(device, ctx, src, &mut None)
+}
+
+/// Each pooled capture session owns one staging texture and one immediate context.
+/// The callback serializes both and replaces the texture when the surface changes.
+pub(crate) fn readback_with_staging(
+    device: &ID3D11Device,
+    ctx: &ID3D11DeviceContext,
+    src: &ID3D11Texture2D,
+    slot: &mut Option<ID3D11Texture2D>,
+) -> Result<RgbaImage, String> {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { src.GetDesc(&mut desc) };
     let width = desc.Width;
@@ -421,20 +428,44 @@ pub(crate) fn readback_d3d11_texture(
         MiscFlags: 0,
     };
 
-    let mut staging = None;
-    unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }
-        .map_err(|e| format!("CreateTexture2D(staging) failed: {e}"))?;
-    let staging = staging.ok_or_else(|| "staging texture was None".to_string())?;
+    let reusable = slot.as_ref().is_some_and(|tex| {
+        let mut current = D3D11_TEXTURE2D_DESC::default();
+        unsafe { tex.GetDesc(&mut current) };
+        current.Width == width
+            && current.Height == height
+            && current.Format == desc.Format
+            && current.SampleDesc.Count == desc.SampleDesc.Count
+            && current.SampleDesc.Quality == desc.SampleDesc.Quality
+    });
+    if !reusable {
+        let mut staging = None;
+        unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }
+            .map_err(|e| format!("CreateTexture2D(staging) failed: {e}"))?;
+        *slot = staging;
+    }
+    let staging = slot
+        .as_ref()
+        .ok_or_else(|| "staging texture was None".to_string())?;
 
     unsafe {
-        ctx.CopyResource(&staging, src);
+        ctx.CopyResource(staging, src);
     }
 
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-    unsafe { ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
+    unsafe { ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
         .map_err(|e| format!("ID3D11DeviceContext::Map failed: {e}"))?;
 
     let row_pitch = mapped.RowPitch as usize;
+    if mapped.pData.is_null()
+        || row_pitch < width as usize * 4
+        || width
+            .checked_mul(height)
+            .and_then(|n| n.checked_mul(4))
+            .is_none()
+    {
+        unsafe { ctx.Unmap(staging, 0) };
+        return Err("Invalid mapped surface / 読み取り領域が無効です".into());
+    }
     let mut rgba = vec![0u8; (width * height * 4) as usize];
     let src_base = mapped.pData as *const u8;
 
@@ -451,7 +482,7 @@ pub(crate) fn readback_d3d11_texture(
     }
 
     unsafe {
-        ctx.Unmap(&staging, 0);
+        ctx.Unmap(staging, 0);
     }
 
     Ok(RgbaImage {

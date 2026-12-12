@@ -11,6 +11,8 @@ pub mod procfs;
 #[cfg(target_os = "linux")]
 pub mod virtual_display;
 #[cfg(target_os = "linux")]
+mod wayland;
+#[cfg(target_os = "linux")]
 pub mod x11_capture;
 #[cfg(target_os = "linux")]
 pub mod x11_human;

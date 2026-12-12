@@ -235,6 +235,10 @@ pub fn get_frontmost_window_id() -> Option<u64> {
 
 /// Non-blockingly samples live human activity using `CGEventSourceSecondsSinceLastEventType` (FR-018).
 pub fn sample_macos_human_activity() -> HumanActivitySample {
+    sample_with_foreground(get_frontmost_window_id())
+}
+
+pub(crate) fn sample_with_foreground(fg: Option<u64>) -> HumanActivitySample {
     let now_ms = EngineState::now_ms();
     let idle_secs = unsafe {
         CGEventSourceSecondsSinceLastEventType(
@@ -248,7 +252,6 @@ pub fn sample_macos_human_activity() -> HumanActivitySample {
     } else {
         0
     };
-    let fg = get_frontmost_window_id();
     let cursor_pos = get_physical_cursor_pos();
     HumanActivitySample::from_platform(last_input_tick_ms, fg, cursor_pos, None, now_ms)
 }

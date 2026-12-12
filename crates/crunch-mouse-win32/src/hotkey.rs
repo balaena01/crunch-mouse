@@ -68,13 +68,13 @@ impl EmergencyStopHotkey {
     }
 
     pub fn is_registered(&self) -> bool {
-        self.registered
+        self.registered && self.handle.as_ref().is_some_and(|h| !h.is_finished())
     }
 }
 
 impl HotkeyHost for EmergencyStopHotkey {
     fn is_registered(&self) -> bool {
-        self.registered
+        EmergencyStopHotkey::is_registered(self)
     }
 }
 

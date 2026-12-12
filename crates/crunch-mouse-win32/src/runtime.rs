@@ -81,6 +81,13 @@ impl PlatformBackend for Win32Backend {
         "windows"
     }
 
+    fn environment_report(&self) -> crunch_mouse_runtime::EnvironmentReport {
+        let mut report = crunch_mouse_runtime::EnvironmentReport::new("windows");
+        report.session = "win32".into();
+        report.guidance.push("Check UI Automation, integrity level and protected content per target. / UI Automation・権限レベル・保護状態は対象ごとに確認してください。".into());
+        report
+    }
+
     fn platform_capabilities(&self) -> PlatformCapabilities {
         PlatformCapabilities {
             platform_name: "windows".into(),
@@ -156,10 +163,11 @@ impl PlatformBackend for Win32Backend {
             let Some(live) = resolve_window_id(win_id, &|_| None) else {
                 continue;
             };
-            let client_x = (rel.position.x - live.client_rect.left).max(0);
-            let client_y = (rel.position.y - live.client_rect.top).max(0);
-            Win32MessageBackend::release_held_inputs(
+            let client_x = rel.position.x.saturating_sub(live.client_rect.left).max(0);
+            let client_y = rel.position.y.saturating_sub(live.client_rect.top).max(0);
+            Win32MessageBackend::release_checked(
                 live.hwnd,
+                live.pid,
                 client_x,
                 client_y,
                 &rel.pressed_buttons,
@@ -195,7 +203,23 @@ impl PlatformBackend for Win32Backend {
         target: &CaptureTarget,
         options: &CaptureOptions,
     ) -> CaptureResult {
-        self.capture_pool.capture(window, target, options)
+        self.capture_for_delivery(
+            window,
+            target,
+            options,
+            &crunch_mouse_runtime::FrameRequest::full(target),
+        )
+    }
+
+    fn capture_for_delivery(
+        &self,
+        window: Option<&WindowInfo>,
+        target: &CaptureTarget,
+        options: &CaptureOptions,
+        request: &crunch_mouse_runtime::FrameRequest,
+    ) -> CaptureResult {
+        self.capture_pool
+            .capture_for_delivery(window, target, options, request)
     }
 
     fn capture_raw_rgba(

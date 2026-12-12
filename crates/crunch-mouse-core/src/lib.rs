@@ -17,8 +17,8 @@ pub mod window;
 
 pub use adapter::{AdapterInfo, AdapterRegistry, AppAdapter, AppAdapterBackend};
 pub use backend::{
-    BackendCapabilities, BackendKind, BackendSelector, ElementAction, ExecutionOutcome,
-    InputAction, InputBackend, SideEffectReport, VerificationStatus,
+    BackendCapabilities, BackendKind, BackendSelector, DispatchCheck, ElementAction,
+    ExecutionOutcome, InputAction, InputBackend, SideEffectReport, VerificationStatus,
 };
 pub use coords::{
     CoordinateContext, CoordinateSpace, MonitorInfo, PointF64, PointI32, RectI32, SizeU32,

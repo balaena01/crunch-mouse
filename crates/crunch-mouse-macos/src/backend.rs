@@ -44,7 +44,7 @@ impl SideEffectProbe for MacosSideEffectProbe {
 /// Native macOS `PlatformBackend` supporting:
 /// - `CGWindowListCopyWindowInfo` + `proc_pidinfo(PROC_PIDTBSDINFO)` window discovery & reuse guard
 /// - `AXUIElement` non-interfering UI tree, `AXSecureTextField` redaction, and `AXPress`/`AXSetValue`
-/// - macOS 12–15+ ScreenCaptureKit-backed window capture via `/usr/sbin/screencapture`
+/// - One-shot `screencapture` and optional window-only ScreenCaptureKit streams
 /// - `CGEventSourceSecondsSinceLastEventType` non-blocking human activity sampling
 /// - Transparent click-through `NSPanel` overlay & Carbon `RegisterEventHotKey` via helper subprocesses (no `.app` bundle required)
 pub struct MacosBackend {
@@ -81,6 +81,32 @@ impl PlatformBackend for MacosBackend {
         "macos"
     }
 
+    fn environment_report(&self) -> crunch_mouse_runtime::EnvironmentReport {
+        let mut report = crunch_mouse_runtime::EnvironmentReport::new("macos");
+        let permissions = query_tcc_permissions();
+        let gui = has_gui_window_server_session();
+        report.session = if gui { "window_server" } else { "headless" }.into();
+        report.window_discovery = Some(gui);
+        report.native_tree = Some(gui && permissions.accessibility_trusted);
+        report.native_capture = Some(gui && permissions.screen_recording_granted);
+        report.native_element_actions = report.native_tree;
+        report.native_coordinates = Some(false);
+        if MacosCaptureCache::stream_selected() {
+            report.guidance.push("Requested window streaming. Single captures are used when unavailable. / 窓の連続取得を指定中です。利用できない場合は単発取得を使います。".into());
+        } else {
+            report
+                .guidance
+                .push("Using single captures. / 単発取得を使います。".into());
+        }
+        if !permissions.accessibility_trusted {
+            report.guidance.push("Accessibility permission needed for AX actions. / AX操作にはアクセシビリティ権限が必要です。".into());
+        }
+        if !permissions.screen_recording_granted {
+            report.guidance.push("Screen Recording permission needed for images. / 画像取得には画面収録の権限が必要です。".into());
+        }
+        report
+    }
+
     fn platform_capabilities(&self) -> PlatformCapabilities {
         let perms = query_tcc_permissions();
         let gui_session = has_gui_window_server_session();
@@ -98,11 +124,12 @@ impl PlatformBackend for MacosBackend {
 
         PlatformCapabilities {
             platform_name: "macos".into(),
+            // Static implementation support. EnvironmentReport describes live permissions.
             supports_native_strict_isolated: true,
             supports_virtual_display_isolation: false,
             supports_overlay: gui_session,
             supports_global_hotkey: gui_session,
-            supports_human_monitor: true,
+            supports_human_monitor: gui_session,
             notes,
         }
     }
@@ -165,8 +192,8 @@ impl PlatformBackend for MacosBackend {
         MacAxBackend::window_has_password_edit(window)
     }
 
-    fn is_password_element(&self, _window: &WindowInfo, element_id: &str) -> bool {
-        MacAxBackend::is_password_element(element_id)
+    fn is_password_element(&self, window: &WindowInfo, element_id: &str) -> bool {
+        MacAxBackend::is_password_in_window(window, element_id)
     }
 
     fn compute_ui_tree_digest(&self, window: &WindowInfo) -> Option<u64> {
@@ -179,7 +206,39 @@ impl PlatformBackend for MacosBackend {
         target: &CaptureTarget,
         options: &CaptureOptions,
     ) -> CaptureResult {
-        self.capture_cache.capture_target(window, target, options)
+        self.capture_for_delivery(
+            window,
+            target,
+            options,
+            &crunch_mouse_runtime::FrameRequest::full(target),
+        )
+    }
+
+    fn capture_for_delivery(
+        &self,
+        window: Option<&WindowInfo>,
+        target: &CaptureTarget,
+        options: &CaptureOptions,
+        request: &crunch_mouse_runtime::FrameRequest,
+    ) -> CaptureResult {
+        self.capture_cache
+            .capture_for_delivery(window, target, options, request)
+    }
+
+    fn capture_acquired_window(
+        &self,
+        window: &WindowInfo,
+        target: &CaptureTarget,
+        options: &CaptureOptions,
+        request: &crunch_mouse_runtime::FrameRequest,
+        lease: &dyn Fn() -> bool,
+    ) -> CaptureResult {
+        self.capture_cache
+            .capture_checked(Some(window), target, options, request, Some(lease))
+    }
+
+    fn stop_capture_streams(&self, agent: Option<&str>) {
+        self.capture_cache.stop_streams(agent);
     }
 
     fn capture_raw_rgba(
@@ -212,12 +271,35 @@ impl PlatformBackend for MacosBackend {
             .map(|h| Box::new(h) as Box<dyn HotkeyHost>)
     }
 
+    fn poll_human_targets(
+        &self,
+        windows: &[WindowId],
+    ) -> (HumanActivitySample, Vec<Option<WindowInfo>>) {
+        let records = crate::window::list_raw_window_records(true);
+        let fg = records
+            .iter()
+            .find(|rec| crate::model::is_operable_mac_window(rec, false))
+            .map(|rec| u64::from(rec.cg_window_id));
+        let sample = crate::window::sample_with_foreground(fg);
+        let resolved = windows
+            .iter()
+            .map(|id| {
+                records
+                    .iter()
+                    .find(|r| u64::from(r.cg_window_id) == id.native_id())
+                    .map(|rec| crate::model::window_info_from_record(rec, None))
+                    .filter(|info| info.window_id == *id)
+            })
+            .collect();
+        (sample, resolved)
+    }
+
     fn sample_human_activity(&self) -> HumanActivitySample {
         sample_macos_human_activity()
     }
 
     fn supports_human_monitor(&self) -> bool {
-        true
+        has_gui_window_server_session()
     }
 }
 

@@ -328,6 +328,107 @@ fn backend_selector_forbids_sendinput_in_strict_isolated_and_prevents_double_exe
 }
 
 #[test]
+fn interrupted_chord_unwinds_pressed_modifiers_only() {
+    let remaining = std::cell::Cell::new(2);
+    let mut events = Vec::new();
+    let result = crunch_mouse_core::backend::dispatch_chord(
+        &[1, 2],
+        3,
+        &|| {
+            let n = remaining.get();
+            remaining.set(n - 1);
+            if n == 0 {
+                Err(CoreError::TargetMismatch)
+            } else {
+                Ok(())
+            }
+        },
+        |down, key| {
+            events.push((down, key));
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(events, [(true, 1), (true, 2), (false, 2), (false, 1)]);
+}
+
+#[test]
+fn dispatch_fallback_only_after_confirmed_non_delivery() {
+    struct Failing(CoreError);
+    impl InputBackend for Failing {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Cdp
+        }
+        fn capabilities(&self, _: &WindowInfo) -> BackendCapabilities {
+            BackendCapabilities {
+                kind: self.kind(),
+                supported_ops: vec![AllowedOp::Click],
+                non_interfering: true,
+                supports_unicode_text: false,
+                supports_background_window: true,
+                notes: vec![],
+            }
+        }
+        fn execute(&self, _: &WindowInfo, _: &InputAction) -> Result<ExecutionOutcome, CoreError> {
+            Err(self.0.clone())
+        }
+    }
+    let win = sample_window(1, 2, 3, "app.exe");
+    let click = InputAction::Click {
+        x: 10,
+        y: 10,
+        button: MouseButton::Left,
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let attempt = |error| {
+        let pair: Vec<Box<dyn InputBackend>> = vec![
+            Box::new(Failing(error)),
+            Box::new(MockBackend {
+                kind: BackendKind::Win32Message,
+                non_interfering: true,
+                succeeds: true,
+                may_have_executed: true,
+                calls: Arc::clone(&calls),
+            }),
+        ];
+        BackendSelector::execute_with_fallback(&pair, OperationMode::StrictIsolated, &win, &click)
+    };
+    for err in [
+        CoreError::IoError {
+            reason: "partial write".into(),
+        },
+        CoreError::BackendExecutionFailed {
+            backend: "mock".into(),
+            message: "lost reply".into(),
+        },
+    ] {
+        assert!(matches!(
+            attempt(err),
+            Err(CoreError::DeliveryUncertain { .. })
+        ));
+    }
+    for err in [
+        CoreError::PermissionDenied {
+            agent_id: "a".into(),
+            operation: "click".into(),
+            reason: "denied".into(),
+        },
+        CoreError::TargetMismatch,
+        CoreError::EmergencyStopActive {
+            reason: "test".into(),
+        },
+    ] {
+        assert_eq!(attempt(err.clone()), Err(err));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(attempt(CoreError::NoCompatibleBackend {
+        reason: "unsupported".into()
+    })
+    .is_ok());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn engine_state_enforces_ownership_permissions_pause_emergency_stop_and_redaction() {
     let mut engine = EngineState::new(OperationMode::StrictIsolated);
     let win = sample_window(0x200, 42, 777, "notepad.exe");

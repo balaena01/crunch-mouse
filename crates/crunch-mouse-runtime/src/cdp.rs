@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -10,7 +10,7 @@ use crunch_mouse_core::{
     AllowedOp, BackendCapabilities, BackendKind, CaptureResult, CaptureStatus, CoreError,
     ElementAction, EngineState, ExecutionOutcome, ImageFormat, InputAction, InputBackend,
     MouseButton, RectI32, SideEffectReport, SizeU32, SnapshotMeta, UiElementNode, UiTreeSnapshot,
-    VerificationStatus, WindowInfo,
+    VerificationStatus, WindowId, WindowInfo,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -25,7 +25,7 @@ fn cdp_err(message: impl Into<String>) -> CoreError {
     }
 }
 
-const IO_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Configuration for a local loopback Chrome DevTools Protocol (CDP) endpoint (FR-005 / FR-028).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +129,11 @@ pub fn validate_loopback_host(host: &str) -> Result<String, CoreError> {
 #[derive(Clone)]
 pub struct CdpBackend {
     endpoints: Arc<RwLock<Vec<CdpEndpointConfig>>>,
+    bindings: Arc<Mutex<HashMap<WindowId, (String, String)>>>,
+    idle: Arc<Mutex<HashMap<WindowId, (Instant, WsClient)>>>,
+    viewports: Arc<Mutex<HashMap<WindowId, Viewport>>>,
+    nodes: Arc<Mutex<HashMap<WindowId, HashSet<u64>>>>,
+    frames: Arc<crate::FrameCache>,
     next_id: Arc<AtomicU64>,
     probe: Arc<dyn SideEffectProbe>,
 }
@@ -147,6 +152,11 @@ impl CdpBackend {
     pub fn with_probe(probe: Arc<dyn SideEffectProbe>) -> Self {
         Self {
             endpoints: Arc::new(RwLock::new(Vec::new())),
+            bindings: Arc::new(Mutex::new(HashMap::new())),
+            idle: Arc::new(Mutex::new(HashMap::new())),
+            viewports: Arc::new(Mutex::new(HashMap::new())),
+            nodes: Arc::new(Mutex::new(HashMap::new())),
+            frames: Arc::new(crate::FrameCache::default()),
             next_id: Arc::new(AtomicU64::new(0)),
             probe,
         }
@@ -155,6 +165,16 @@ impl CdpBackend {
     pub fn register_endpoint(&self, cfg: CdpEndpointConfig) -> Result<CdpEndpointConfig, CoreError> {
         let cfg = cfg.normalized()?;
         let mut guard = self.endpoints.write().unwrap();
+        if self
+            .bindings
+            .lock()
+            .unwrap()
+            .values()
+            .any(|(id, _)| id == &cfg.endpoint_id)
+            && !guard.iter().any(|e| e == &cfg)
+        {
+            return Err(CoreError::TargetMismatch);
+        }
         guard.retain(|e| e.endpoint_id != cfg.endpoint_id);
         guard.push(cfg.clone());
         Ok(cfg)
@@ -172,12 +192,75 @@ impl CdpBackend {
     }
 
     pub fn match_endpoint(&self, window: &WindowInfo) -> Option<CdpEndpointConfig> {
-        self.endpoints
-            .read()
-            .unwrap()
-            .iter()
-            .find(|e| e.matches_window(window))
-            .cloned()
+        self.resolve_endpoint(window).ok().flatten()
+    }
+
+    pub fn resolve_endpoint(
+        &self,
+        window: &WindowInfo,
+    ) -> Result<Option<CdpEndpointConfig>, CoreError> {
+        let endpoints = self.endpoints.read().unwrap();
+        let mut candidates = endpoints.iter().filter(|e| e.matches_window(window));
+        let result = candidates.next().cloned();
+        if candidates.next().is_some()
+            || self
+                .bindings
+                .lock()
+                .unwrap()
+                .get(&window.window_id)
+                .is_some_and(|(id, _)| result.as_ref().map(|ep| &ep.endpoint_id) != Some(id))
+        {
+            return Err(CoreError::TargetMismatch);
+        }
+        Ok(result)
+    }
+
+    pub fn forget_window(&self, id: WindowId) {
+        self.idle.lock().unwrap().remove(&id);
+        self.viewports.lock().unwrap().remove(&id);
+        self.nodes.lock().unwrap().remove(&id);
+        self.frames.invalidate(id);
+        self.bindings.lock().unwrap().remove(&id);
+    }
+
+    /// A stop must never redirect releases to a different page or a native input backend.
+    pub(crate) fn release_held(
+        &self,
+        window: &WindowInfo,
+        release: &crunch_mouse_core::HeldInputRelease,
+    ) {
+        let id = window.window_id;
+        let Some((_, pinned)) = self.bindings.lock().unwrap().get(&id).cloned() else {
+            return;
+        };
+        let idle = self.idle.lock().unwrap().remove(&id);
+        let mut ws = match idle {
+            Some((_, ws)) if ws.url == pinned => ws,
+            _ => match self.connect_for_window(window) {
+                Ok(ws) if ws.url == pinned => ws,
+                _ => return,
+            },
+        };
+        let x = release.position.x.saturating_sub(window.client_rect.left);
+        let y = release.position.y.saturating_sub(window.client_rect.top);
+        let viewport = self.viewports.lock().unwrap().get(&id).copied();
+        let point = viewport.map_or(Ok((f64::from(x), f64::from(y))), |v| {
+            v.map_point(window, x, y)
+        });
+        if let Ok((x, y)) = point {
+            for &button in release.pressed_buttons.iter().rev() {
+                let _ = self.send_cdp(&mut ws, "Input.dispatchMouseEvent", json!({
+                    "type": "mouseReleased", "x": x, "y": y, "button": cdp_button(button), "clickCount": 1
+                }));
+            }
+        }
+        for key in release.held_keys.iter().rev() {
+            let _ = self.send_cdp(
+                &mut ws,
+                "Input.dispatchKeyEvent",
+                json!({ "type": "keyUp", "key": key }),
+            );
+        }
     }
 
     fn next_msg_id(&self) -> u64 {
@@ -186,19 +269,81 @@ impl CdpBackend {
 
     fn connect_for_window(&self, window: &WindowInfo) -> Result<WsClient, CoreError> {
         let ep = self
-            .match_endpoint(window)
+            .resolve_endpoint(window)?
             .ok_or_else(|| CoreError::NoCompatibleBackend {
                 reason: format!("no CDP endpoint registered for '{}'", window.app_name),
             })?;
+        let idle = self.idle.lock().unwrap().remove(&window.window_id);
+        if let Some((since, mut ws)) = idle {
+            if since.elapsed() < Duration::from_secs(5) {
+                // Only discovery is retried. Never reconnect and replay a command after writing it.
+                if let Ok(result) = self.send_cdp(&mut ws, "Target.getTargets", json!({})) {
+                    if let Some(infos) = result.get("targetInfos").and_then(Value::as_array) {
+                        let targets = infos
+                            .iter()
+                            .map(|info| CdpTargetInfo {
+                                title: info["title"].as_str().unwrap_or_default().into(),
+                                target_type: info["type"].as_str().unwrap_or_default().into(),
+                                web_socket_debugger_url: info["targetId"]
+                                    .as_str()
+                                    .map(str::to_owned),
+                            })
+                            .collect::<Vec<_>>();
+                        let selected =
+                            select_target_ws_url(&targets, window, ep.title_filter.as_deref())
+                                .ok_or(CoreError::TargetMismatch)?;
+                        if Some(selected.as_str()) != ws.url.rsplit('/').next() {
+                            return Err(CoreError::TargetMismatch);
+                        }
+                        return Ok(ws);
+                    }
+                }
+            }
+        }
         let targets = fetch_cdp_targets(&ep.host, ep.port)?;
         let ws_url = select_target_ws_url(&targets, window, ep.title_filter.as_deref())
-            .ok_or_else(|| {
-                cdp_err(format!(
-                    "no debuggable CDP page target found on {}:{}",
-                    ep.host, ep.port
-                ))
-            })?;
+            .ok_or(CoreError::TargetMismatch)?;
+        let authority = ws_url
+            .strip_prefix("ws://")
+            .and_then(|s| s.split_once('/'))
+            .map(|(host, _)| host)
+            .ok_or(CoreError::TargetMismatch)?;
+        let (host, port) = parse_host_port(authority, 9222)?;
+        if validate_loopback_host(&host).is_err()
+            || port != ep.port
+            || ws_url.contains(['\r', '\n'])
+        {
+            return Err(CoreError::TargetMismatch);
+        }
+        {
+            let mut pins = self.bindings.lock().unwrap();
+            if pins.iter().any(|(id, (bound, url))| {
+                if *id == window.window_id {
+                    bound != &ep.endpoint_id || url != &ws_url
+                } else {
+                    url == &ws_url
+                }
+            }) {
+                return Err(CoreError::TargetMismatch);
+            }
+            pins.insert(window.window_id, (ep.endpoint_id, ws_url.clone()));
+        }
         WsClient::connect(&ws_url)
+    }
+
+    fn recycle(&self, window: &WindowInfo, ws: WsClient) {
+        let mut idle = self.idle.lock().unwrap();
+        idle.retain(|_, (since, _)| since.elapsed() < Duration::from_secs(5));
+        if idle.len() >= 8 {
+            if let Some(old) = idle
+                .iter()
+                .min_by_key(|(_, (since, _))| since)
+                .map(|(id, _)| *id)
+            {
+                idle.remove(&old);
+            }
+        }
+        idle.insert(window.window_id, (Instant::now(), ws));
     }
 
     fn send_cdp(&self, ws: &mut WsClient, method: &str, params: Value) -> Result<Value, CoreError> {
@@ -212,18 +357,160 @@ impl CdpBackend {
         let deadline = Instant::now() + IO_TIMEOUT;
         while Instant::now() < deadline {
             let txt = ws.read_text()?;
-            let val: Value = serde_json::from_str(&txt)
+            let mut val: Value = serde_json::from_str(&txt)
                 .map_err(|e| cdp_err(format!("invalid CDP JSON response: {e}")))?;
             if val.get("id").and_then(Value::as_u64) == Some(id) {
-                if let Some(err) = val.get("error") {
-                    return Err(cdp_err(format!("CDP error on '{method}': {err}")));
+                if val.get("error").is_some() {
+                    return Err(cdp_err(format!("CDP error on '{method}'")));
                 }
-                return Ok(val.get("result").cloned().unwrap_or(Value::Null));
+                return val
+                    .get_mut("result")
+                    .filter(|r| r.is_object())
+                    .map(Value::take)
+                    .ok_or_else(|| {
+                        cdp_err("Missing CDP response. / CDP の応答を確認できません。")
+                    });
             }
         }
         Err(cdp_err(format!(
             "timed out waiting for CDP response to '{method}'"
         )))
+    }
+
+    pub(crate) fn has_viewport(&self, id: WindowId) -> bool {
+        self.viewports.lock().unwrap().contains_key(&id)
+    }
+
+    /// Observe the same pinned page without issuing a public snapshot or replacing its base.
+    pub(crate) fn verification_pixels(
+        &self,
+        win: &WindowInfo,
+        roi: Option<RectI32>,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let capture = match roi {
+            Some(rect) => crate::client_bounds(win, rect)?,
+            None => win.client_rect,
+        };
+        let mut ws = self.connect_for_window(win).ok()?;
+        let view = Viewport::parse(
+            &self
+                .send_cdp(&mut ws, "Page.getLayoutMetrics", json!({}))
+                .ok()?,
+        )?;
+        if self
+            .viewports
+            .lock()
+            .unwrap()
+            .get(&win.window_id)
+            .is_some_and(|v| *v != view)
+        {
+            return None;
+        }
+        let clip = view.clip(win, capture, Some(1024), Some(1024))?;
+        let data = self
+            .send_cdp(
+                &mut ws,
+                "Page.captureScreenshot",
+                json!({"format":"png", "captureBeyondViewport":false, "clip":clip}),
+            )
+            .ok()?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data["data"].as_str()?)
+            .ok()?;
+        let image = crate::image_ops::decode_png_to_rgba(&bytes).ok()?;
+        self.viewports.lock().unwrap().insert(win.window_id, view);
+        self.recycle(win, ws);
+        Some((image.width, image.height, image.data))
+    }
+
+    pub(crate) fn capture_for_delivery(
+        &self,
+        win: &WindowInfo,
+        target: &crunch_mouse_core::CaptureTarget,
+        options: &crate::CaptureOptions,
+        request: &crate::FrameRequest,
+    ) -> Result<CaptureResult, CoreError> {
+        let rect = match target {
+            crunch_mouse_core::CaptureTarget::SubRect { rect } => Some(*rect),
+            _ => options.crop_rect,
+        };
+        let capture = match rect {
+            Some(r) => crate::client_bounds(win, r).ok_or(CoreError::TargetMismatch)?,
+            None => win.client_rect,
+        };
+        let mut ws = self.connect_for_window(win)?;
+        let metrics = self.send_cdp(&mut ws, "Page.getLayoutMetrics", json!({}))?;
+        let view = Viewport::parse(&metrics).ok_or(CoreError::TargetMismatch)?;
+        if capture.is_empty() || win.client_rect.is_empty() {
+            return Err(CoreError::TargetMismatch);
+        }
+        let direct_jpeg =
+            request.direct_encoded_image(options) && options.format == ImageFormat::Jpeg;
+        let mut params = if direct_jpeg {
+            json!({"format":"jpeg", "quality":options.quality.clamp(10, 100), "captureBeyondViewport":false})
+        } else {
+            json!({"format":"png","captureBeyondViewport":false})
+        };
+        if rect.is_some() || options.max_width.is_some() || options.max_height.is_some() {
+            params["clip"] = view
+                .clip(win, capture, options.max_width, options.max_height)
+                .ok_or(CoreError::TargetMismatch)?;
+        }
+        let res = self.send_cdp(&mut ws, "Page.captureScreenshot", params)?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(res["data"].as_str().ok_or(CoreError::TargetMismatch)?)
+            .map_err(|_| CoreError::TargetMismatch)?;
+        if direct_jpeg {
+            let (w, h) = parse_image_dimensions(&bytes, ImageFormat::Jpeg)
+                .filter(|(w, h)| *w > 0 && *h > 0 && bytes.ends_with(&[0xff, 0xd9]))
+                .ok_or(CoreError::TargetMismatch)?;
+            self.frames.invalidate(win.window_id);
+            self.viewports.lock().unwrap().insert(win.window_id, view);
+            self.recycle(win, ws);
+            return Ok(CaptureResult {
+                status: CaptureStatus::Captured {
+                    method: "cdp_page_capture".into(),
+                },
+                meta: Some(SnapshotMeta {
+                    snapshot_id: String::new(),
+                    window_id: win.window_id,
+                    window_rect: win.window_rect,
+                    client_rect: win.client_rect,
+                    capture_rect: capture,
+                    image_size: SizeU32::new(w, h),
+                    dpi: win.dpi,
+                    generation: 0,
+                    captured_at_ms: EngineState::now_ms(),
+                }),
+                pixel_digest: Some(fnv1a_64(&bytes)),
+                png_bytes: bytes,
+                mime_type: options.format.mime_type().into(),
+                diff: None,
+            });
+        }
+        let image = crate::image_ops::decode_png_to_rgba(&bytes).map_err(cdp_err)?;
+        if self
+            .viewports
+            .lock()
+            .unwrap()
+            .insert(win.window_id, view)
+            .is_some_and(|old| old != view)
+        {
+            self.frames.invalidate(win.window_id);
+        }
+        self.recycle(win, ws);
+        Ok(self.frames.render_with_png(
+            request,
+            image,
+            "cdp_page_capture".into(),
+            win.window_id,
+            win.window_rect,
+            win.client_rect,
+            capture,
+            win.dpi,
+            options,
+            Some(bytes),
+        ))
     }
 
     /// Captures a window via CDP `Page.captureScreenshot` without stealing focus (FR-009 / Phase 4).
@@ -234,6 +521,11 @@ impl CdpBackend {
         quality: u8,
     ) -> Result<CaptureResult, CoreError> {
         let mut ws = self.connect_for_window(window)?;
+        let viewport = self
+            .send_cdp(&mut ws, "Page.getLayoutMetrics", json!({}))
+            .ok()
+            .as_ref()
+            .and_then(Viewport::parse);
         let params = match format {
             ImageFormat::Png => json!({ "format": "png" }),
             ImageFormat::Jpeg => json!({ "format": "jpeg", "quality": quality.clamp(10, 100) }),
@@ -252,10 +544,18 @@ impl CdpBackend {
         } else {
             window.client_rect
         };
-        let (img_w, img_h) = parse_image_dimensions(&bytes, format).unwrap_or((
-            capture_rect.width().max(1) as u32,
-            capture_rect.height().max(1) as u32,
-        ));
+        let (img_w, img_h) = parse_image_dimensions(&bytes, format)
+            .filter(|(w, h)| *w > 0 && *h > 0)
+            .ok_or_else(|| cdp_err("Invalid CDP dimensions / CDP の画像サイズが不正です"))?;
+        if let Some(view) = viewport {
+            self.viewports
+                .lock()
+                .unwrap()
+                .insert(window.window_id, view);
+        } else {
+            self.viewports.lock().unwrap().remove(&window.window_id);
+        }
+        self.recycle(window, ws);
         let meta = SnapshotMeta {
             snapshot_id: String::new(),
             window_id: window.window_id,
@@ -290,10 +590,16 @@ impl CdpBackend {
         let max_depth = max_depth.clamp(1, 32);
         let max_elements = max_elements.clamp(1, 2000);
 
-        let (root, count) = match self.send_cdp(&mut ws, "Accessibility.getFullAXTree", json!({})) {
-            Ok(val) if val.get("nodes").and_then(Value::as_array).is_some() => {
-                build_ax_tree(val.get("nodes").unwrap().as_array().unwrap(), max_depth, max_elements)
-            }
+        let (root, count) = match self.send_cdp(
+            &mut ws,
+            "Accessibility.getFullAXTree",
+            json!({ "depth": max_depth }),
+        ) {
+            Ok(val) if val.get("nodes").and_then(Value::as_array).is_some() => build_ax_tree(
+                val.get("nodes").unwrap().as_array().unwrap(),
+                max_depth,
+                max_elements,
+            ),
             _ => {
                 let dom = self.send_cdp(
                     &mut ws,
@@ -307,6 +613,20 @@ impl CdpBackend {
             }
         };
 
+        let mut nodes = HashSet::new();
+        let mut pending = vec![&root];
+        while let Some(node) = pending.pop() {
+            if let Some(id) = node
+                .element_id
+                .strip_prefix("cdp:")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                nodes.insert(id);
+            }
+            pending.extend(&node.children);
+        }
+        self.nodes.lock().unwrap().insert(window.window_id, nodes);
+        self.recycle(window, ws);
         Ok(UiTreeSnapshot {
             window_id: window.window_id,
             captured_at_ms: EngineState::now_ms(),
@@ -363,75 +683,99 @@ impl InputBackend for CdpBackend {
         window: &WindowInfo,
         action: &InputAction,
     ) -> Result<ExecutionOutcome, CoreError> {
+        self.execute_checked(window, action, &|| Ok(()))
+    }
+
+    fn execute_checked(
+        &self,
+        window: &WindowInfo,
+        action: &InputAction,
+        check: &crunch_mouse_core::DispatchCheck<'_>,
+    ) -> Result<ExecutionOutcome, CoreError> {
+        check()?;
         let start = Instant::now();
         let before_cursor = self.probe.physical_cursor_pos();
         let before_fg = self.probe.foreground_window();
 
         let mut ws = self.connect_for_window(window)?;
-        let evidence = match action {
-            InputAction::Move { x, y } => {
-                self.send_cdp(
-                    &mut ws,
-                    "Input.dispatchMouseEvent",
-                    json!({ "type": "mouseMoved", "x": x, "y": y }),
-                )?;
-                "cdp_mouse_moved".to_string()
+        let mut viewport = self
+            .viewports
+            .lock()
+            .unwrap()
+            .get(&window.window_id)
+            .copied();
+        if viewport.is_some()
+            || matches!(
+                action,
+                InputAction::Move { .. }
+                    | InputAction::Click { .. }
+                    | InputAction::DoubleClick { .. }
+                    | InputAction::Drag { .. }
+                    | InputAction::MouseDown { .. }
+                    | InputAction::MouseUp { .. }
+                    | InputAction::Scroll { .. }
+            )
+        {
+            check()?;
+            let metrics = self.send_cdp(&mut ws, "Page.getLayoutMetrics", json!({}))?;
+            let current = Viewport::parse(&metrics);
+            if viewport.is_some() && current != viewport {
+                return Err(CoreError::TargetMismatch);
             }
-            InputAction::Click { x, y, button } => {
-                let btn = cdp_button(*button);
-                self.send_cdp(
-                    &mut ws,
-                    "Input.dispatchMouseEvent",
-                    json!({ "type": "mouseMoved", "x": x, "y": y }),
-                )?;
-                self.send_cdp(
-                    &mut ws,
-                    "Input.dispatchMouseEvent",
-                    json!({ "type": "mousePressed", "x": x, "y": y, "button": btn, "clickCount": 1 }),
-                )?;
-                self.send_cdp(
-                    &mut ws,
-                    "Input.dispatchMouseEvent",
-                    json!({ "type": "mouseReleased", "x": x, "y": y, "button": btn, "clickCount": 1 }),
-                )?;
-                "cdp_click_dispatched".to_string()
+            viewport = current;
+            if let Some(view) = current {
+                self.viewports
+                    .lock()
+                    .unwrap()
+                    .insert(window.window_id, view);
+            } else if window.dpi != 96 {
+                return Err(CoreError::TargetMismatch);
             }
-            InputAction::DoubleClick { x, y, button } => {
-                let btn = cdp_button(*button);
-                self.send_cdp(
-                    &mut ws,
-                    "Input.dispatchMouseEvent",
-                    json!({ "type": "mouseMoved", "x": x, "y": y }),
-                )?;
-                for click_count in [1, 2] {
-                    self.send_cdp(
-                        &mut ws,
-                        "Input.dispatchMouseEvent",
-                        json!({ "type": "mousePressed", "x": x, "y": y, "button": btn, "clickCount": click_count }),
-                    )?;
-                    self.send_cdp(
-                        &mut ws,
-                        "Input.dispatchMouseEvent",
-                        json!({ "type": "mouseReleased", "x": x, "y": y, "button": btn, "clickCount": click_count }),
-                    )?;
+        }
+        let mouse = |ws: &mut WsClient, event: &str, x: i32, y: i32, extra: Value| {
+            if event != "mouseReleased" {
+                check()?;
+            }
+            let (x, y) = match viewport {
+                Some(view) => view.map_point(window, x, y)?,
+                None => (f64::from(x), f64::from(y)),
+            };
+            let mut params = extra;
+            params["type"] = json!(event);
+            params["x"] = json!(x);
+            params["y"] = json!(y);
+            self.send_cdp(ws, "Input.dispatchMouseEvent", params)
+                .map(|_| ())
+        };
+        check()?;
+        match action {
+            InputAction::Move { x, y } => mouse(&mut ws, "mouseMoved", *x, *y, json!({}))?,
+            InputAction::Click { x, y, button } | InputAction::DoubleClick { x, y, button } => {
+                mouse(&mut ws, "mouseMoved", *x, *y, json!({}))?;
+                let count = if matches!(action, InputAction::DoubleClick { .. }) {
+                    2
+                } else {
+                    1
+                };
+                for click in 1..=count {
+                    let params = json!({ "button": cdp_button(*button), "clickCount": click });
+                    mouse(&mut ws, "mousePressed", *x, *y, params.clone())?;
+                    mouse(&mut ws, "mouseReleased", *x, *y, params)?;
                 }
-                "cdp_double_click_dispatched".to_string()
             }
-            InputAction::MouseDown { x, y, button } => {
-                self.send_cdp(
+            InputAction::MouseDown { x, y, button } | InputAction::MouseUp { x, y, button } => {
+                let event = if matches!(action, InputAction::MouseDown { .. }) {
+                    "mousePressed"
+                } else {
+                    "mouseReleased"
+                };
+                mouse(
                     &mut ws,
-                    "Input.dispatchMouseEvent",
-                    json!({ "type": "mousePressed", "x": x, "y": y, "button": cdp_button(*button), "clickCount": 1 }),
+                    event,
+                    *x,
+                    *y,
+                    json!({ "button": cdp_button(*button), "clickCount": 1 }),
                 )?;
-                "cdp_mouse_down".to_string()
-            }
-            InputAction::MouseUp { x, y, button } => {
-                self.send_cdp(
-                    &mut ws,
-                    "Input.dispatchMouseEvent",
-                    json!({ "type": "mouseReleased", "x": x, "y": y, "button": cdp_button(*button), "clickCount": 1 }),
-                )?;
-                "cdp_mouse_up".to_string()
             }
             InputAction::Drag {
                 from_x,
@@ -441,34 +785,29 @@ impl InputBackend for CdpBackend {
                 button,
                 steps,
             } => {
-                let btn = cdp_button(*button);
                 let n = (*steps).clamp(1, 32);
-                self.send_cdp(
-                    &mut ws,
-                    "Input.dispatchMouseEvent",
-                    json!({ "type": "mouseMoved", "x": from_x, "y": from_y }),
-                )?;
-                self.send_cdp(
-                    &mut ws,
-                    "Input.dispatchMouseEvent",
-                    json!({ "type": "mousePressed", "x": from_x, "y": from_y, "button": btn, "clickCount": 1 }),
-                )?;
-                for s in 1..=n {
-                    let t = f64::from(s) / f64::from(n);
-                    let ix = f64::from(*from_x) + f64::from(to_x - from_x) * t;
-                    let iy = f64::from(*from_y) + f64::from(to_y - from_y) * t;
-                    self.send_cdp(
+                let params = json!({ "button": cdp_button(*button), "clickCount": 1 });
+                mouse(&mut ws, "mouseMoved", *from_x, *from_y, json!({}))?;
+                mouse(&mut ws, "mousePressed", *from_x, *from_y, params.clone())?;
+                let mut last = (*from_x, *from_y);
+                let motion = (1..=n).try_for_each(|step| {
+                    let t = f64::from(step) / f64::from(n);
+                    let interpolate = |a: i32, b: i32| {
+                        (f64::from(a) * (1.0 - t) + f64::from(b) * t).round() as i32
+                    };
+                    let x = interpolate(*from_x, *to_x);
+                    let y = interpolate(*from_y, *to_y);
+                    mouse(
                         &mut ws,
-                        "Input.dispatchMouseEvent",
-                        json!({ "type": "mouseMoved", "x": ix.round() as i32, "y": iy.round() as i32, "button": btn }),
+                        "mouseMoved",
+                        x,
+                        y,
+                        json!({ "button": cdp_button(*button) }),
                     )?;
-                }
-                self.send_cdp(
-                    &mut ws,
-                    "Input.dispatchMouseEvent",
-                    json!({ "type": "mouseReleased", "x": to_x, "y": to_y, "button": btn, "clickCount": 1 }),
-                )?;
-                "cdp_drag_dispatched".to_string()
+                    last = (x, y);
+                    Ok(())
+                });
+                motion.and(mouse(&mut ws, "mouseReleased", last.0, last.1, params))?;
             }
             InputAction::Scroll {
                 x,
@@ -476,22 +815,16 @@ impl InputBackend for CdpBackend {
                 delta_x,
                 delta_y,
             } => {
-                self.send_cdp(
+                mouse(
                     &mut ws,
-                    "Input.dispatchMouseEvent",
-                    json!({
-                        "type": "mouseWheel",
-                        "x": x,
-                        "y": y,
-                        "deltaX": delta_x,
-                        "deltaY": delta_y
-                    }),
+                    "mouseWheel",
+                    *x,
+                    *y,
+                    json!({ "deltaX": delta_x, "deltaY": delta_y }),
                 )?;
-                "cdp_scroll_dispatched".to_string()
             }
             InputAction::TypeText { text, .. } => {
                 self.send_cdp(&mut ws, "Input.insertText", json!({ "text": text }))?;
-                "cdp_insert_text".to_string()
             }
             InputAction::PressKey { key, modifiers } => {
                 let mods = cdp_modifier_bits(modifiers);
@@ -505,51 +838,82 @@ impl InputBackend for CdpBackend {
                     "Input.dispatchKeyEvent",
                     json!({ "type": "keyUp", "key": key, "modifiers": mods }),
                 )?;
-                "cdp_press_key".to_string()
             }
-            InputAction::KeyDown { key } => {
+            InputAction::KeyDown { key } | InputAction::KeyUp { key } => {
+                let event = if matches!(action, InputAction::KeyDown { .. }) {
+                    "rawKeyDown"
+                } else {
+                    "keyUp"
+                };
                 self.send_cdp(
                     &mut ws,
                     "Input.dispatchKeyEvent",
-                    json!({ "type": "rawKeyDown", "key": key }),
+                    json!({ "type": event, "key": key }),
                 )?;
-                "cdp_key_down".to_string()
-            }
-            InputAction::KeyUp { key } => {
-                self.send_cdp(
-                    &mut ws,
-                    "Input.dispatchKeyEvent",
-                    json!({ "type": "keyUp", "key": key }),
-                )?;
-                "cdp_key_up".to_string()
             }
             InputAction::InvokeElement {
                 element_id,
                 element_action,
             } => {
-                let expr = build_cdp_element_js(element_id, element_action);
-                let eval_res = self.send_cdp(
-                    &mut ws,
-                    "Runtime.evaluate",
-                    json!({ "expression": expr, "returnByValue": true }),
-                )?;
-                let ok = eval_res
-                    .pointer("/result/value/ok")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                if !ok {
-                    let msg = eval_res
-                        .pointer("/result/value/error")
+                let eval_res = if let Some(id) = element_id.strip_prefix("cdp:") {
+                    let node = id
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or(CoreError::TargetMismatch)?;
+                    if !self
+                        .nodes
+                        .lock()
+                        .unwrap()
+                        .get(&window.window_id)
+                        .is_some_and(|ids| ids.contains(&node))
+                    {
+                        return Err(CoreError::TargetMismatch);
+                    }
+                    let obj =
+                        self.send_cdp(&mut ws, "DOM.resolveNode", json!({"backendNodeId":node}))?;
+                    let object_id = obj
+                        .pointer("/object/objectId")
                         .and_then(Value::as_str)
-                        .unwrap_or("element not found");
-                    return Err(cdp_err(format!(
-                        "CDP invoke_element '{element_id}' failed: {msg}"
-                    )));
+                        .ok_or(CoreError::TargetMismatch)?;
+                    let function = format!(
+                        "function() {{ const el = this; {} }}",
+                        element_operation_js(element_action)
+                    );
+                    check()?;
+                    let result = self.send_cdp(&mut ws, "Runtime.callFunctionOn",
+                        json!({"objectId":object_id, "functionDeclaration":function, "returnByValue":true}))?;
+                    let _ = self.send_cdp(
+                        &mut ws,
+                        "Runtime.releaseObject",
+                        json!({"objectId":object_id}),
+                    );
+                    result
+                } else {
+                    if element_id.starts_with("ax:") || element_id.starts_with("dom:") {
+                        return Err(CoreError::TargetMismatch);
+                    }
+                    let expr = build_cdp_element_js(element_id, element_action);
+                    check()?;
+                    self.send_cdp(
+                        &mut ws,
+                        "Runtime.evaluate",
+                        json!({"expression":expr, "returnByValue":true}),
+                    )?
+                };
+                if eval_res.get("exceptionDetails").is_some()
+                    || eval_res
+                        .pointer("/result/value/ok")
+                        .and_then(Value::as_bool)
+                        != Some(true)
+                {
+                    return Err(cdp_err(
+                        "No positive CDP receipt / CDP の操作応答を確認できません",
+                    ));
                 }
-                format!("cdp_invoke_element:{element_id}")
             }
-        };
-
+        }
+        self.recycle(window, ws);
         let after_cursor = self.probe.physical_cursor_pos();
         let after_fg = self.probe.foreground_window();
         let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -557,7 +921,9 @@ impl InputBackend for CdpBackend {
         Ok(ExecutionOutcome {
             backend: BackendKind::Cdp,
             dispatched: true,
-            verification: VerificationStatus::Verified { evidence },
+            verification: VerificationStatus::Unverified {
+                reason: "CDP accepted input. Result not checked. / CDP が入力を受け付けました。結果は未確認です。".into(),
+            },
             side_effects: SideEffectReport {
                 moved_physical_cursor: before_cursor.is_some() && before_cursor != after_cursor,
                 changed_foreground_window: before_fg.is_some() && before_fg != after_fg,
@@ -583,10 +949,10 @@ fn cdp_button(btn: MouseButton) -> &'static str {
 fn cdp_modifier_bits(mods: &[String]) -> u32 {
     let mut bits = 0u32;
     for m in mods {
-        match m.to_ascii_lowercase().as_str() {
-            "alt" => bits |= 1,
+        match m.trim().to_ascii_lowercase().as_str() {
+            "alt" | "menu" | "option" => bits |= 1,
             "ctrl" | "control" => bits |= 2,
-            "meta" | "win" | "cmd" => bits |= 4,
+            "meta" | "win" | "cmd" | "command" | "super" => bits |= 4,
             "shift" => bits |= 8,
             _ => {}
         }
@@ -594,33 +960,104 @@ fn cdp_modifier_bits(mods: &[String]) -> u32 {
     bits
 }
 
-fn build_cdp_element_js(element_id: &str, action: &ElementAction) -> String {
-    let selector_json = serde_json::to_string(element_id).unwrap_or_else(|_| "\"\"".into());
-    let op_js = match action {
-        ElementAction::Invoke | ElementAction::Toggle => "el.click(); return { ok: true };".into(),
-        ElementAction::Select => "el.focus(); return { ok: true };".into(),
-        ElementAction::Expand => {
-            "el.setAttribute('aria-expanded','true'); el.click(); return { ok: true };".into()
-        }
-        ElementAction::Collapse => {
-            "el.setAttribute('aria-expanded','false'); el.click(); return { ok: true };".into()
+fn element_operation_js(action: &ElementAction) -> String {
+    let operation = match action {
+        ElementAction::Invoke => "el.click();".into(),
+        ElementAction::Toggle => "if (!el.matches('input[type=checkbox], [role=checkbox], [role=switch]')) return {ok:false}; el.click();".into(),
+        ElementAction::Select => "if (el.tagName !== 'OPTION') return {ok:false}; el.selected=true; el.closest('select')?.dispatchEvent(new Event('change',{bubbles:true}));".into(),
+        ElementAction::Expand | ElementAction::Collapse => {
+            let state = matches!(action, ElementAction::Expand);
+            format!("if (!el.hasAttribute('aria-expanded')) return {{ok:false}}; if (el.getAttribute('aria-expanded') !== '{state}') el.click();")
         }
         ElementAction::SetValue { value } => {
-            let v = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".into());
-            format!(
-                "el.value = {v}; el.dispatchEvent(new Event('input', {{bubbles:true}})); el.dispatchEvent(new Event('change', {{bubbles:true}})); return {{ ok: true }};"
-            )
+            let v = serde_json::to_string(value).unwrap_or_default();
+            format!("if (el.readOnly || !('value' in el)) return {{ok:false}}; el.value={v}; el.dispatchEvent(new Event('input',{{bubbles:true}})); el.dispatchEvent(new Event('change',{{bubbles:true}}));")
         }
-        ElementAction::Scroll {
-            vertical,
-            horizontal,
-        } => {
-            format!("el.scrollBy({horizontal}, {vertical}); return {{ ok: true }};")
-        }
+        ElementAction::Scroll { vertical, horizontal } => format!("el.scrollBy({horizontal}, {vertical});"),
     };
-    format!(
-        "(() => {{ const sel = {selector_json}; const el = document.getElementById(sel) || document.querySelector(sel); if (!el) return {{ ok: false, error: 'not_found' }}; {op_js} }})()"
-    )
+    format!("if (!el || !el.isConnected || el.disabled || el.matches?.(\":disabled\") || el.getAttribute?.(\"aria-disabled\") === \"true\") return {{ok:false}}; {operation} return {{ok:true}};")
+}
+
+fn build_cdp_element_js(element_id: &str, action: &ElementAction) -> String {
+    let selector = serde_json::to_string(element_id).unwrap_or_default();
+    let operation = element_operation_js(action);
+    format!("(() => {{ const s={selector}; const matches=document.querySelectorAll(document.getElementById(s) ? '#' + CSS.escape(s) : s); if (matches.length !== 1) return {{ok:false}}; const el=matches[0]; {operation} }})()")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Viewport {
+    width: f64,
+    height: f64,
+    scroll_x: f64,
+    scroll_y: f64,
+    scale: f64,
+    zoom: f64,
+}
+
+impl Viewport {
+    fn parse(metrics: &Value) -> Option<Self> {
+        let css = metrics
+            .get("cssVisualViewport")
+            .or_else(|| metrics.get("cssLayoutViewport"))?;
+        let width = css["clientWidth"].as_f64()?;
+        let height = css["clientHeight"].as_f64()?;
+        let scale = css["scale"].as_f64().unwrap_or(1.0);
+        let zoom = css["zoom"].as_f64().unwrap_or(1.0);
+        if [width, height, scale, zoom]
+            .iter()
+            .any(|x| !x.is_finite() || *x <= 0.0)
+        {
+            return None;
+        }
+        Some(Self {
+            width,
+            height,
+            scale,
+            zoom,
+            scroll_x: css["pageX"].as_f64().unwrap_or_default(),
+            scroll_y: css["pageY"].as_f64().unwrap_or_default(),
+        })
+    }
+
+    fn clip(
+        self,
+        window: &WindowInfo,
+        capture: RectI32,
+        max_w: Option<u32>,
+        max_h: Option<u32>,
+    ) -> Option<Value> {
+        let rect = window.client_rect;
+        if rect.is_empty() || capture.is_empty() || rect.intersect(&capture) != Some(capture) {
+            return None;
+        }
+        let sx = self.width / f64::from(rect.width());
+        let sy = self.height / f64::from(rect.height());
+        let width = f64::from(capture.width()) * sx;
+        let height = f64::from(capture.height()) * sy;
+        let scale = (f64::from(max_w.unwrap_or(u32::MAX)) / width)
+            .min(f64::from(max_h.unwrap_or(u32::MAX)) / height)
+            .min(1.0);
+        if scale <= 0.0 {
+            return None;
+        }
+        Some(json!({
+            "x": self.scroll_x + f64::from(capture.left.checked_sub(rect.left)?) * sx,
+            "y": self.scroll_y + f64::from(capture.top.checked_sub(rect.top)?) * sy,
+            "width":width, "height":height, "scale":scale,
+        }))
+    }
+
+    fn map_point(self, window: &WindowInfo, x: i32, y: i32) -> Result<(f64, f64), CoreError> {
+        let w = window.client_rect.width();
+        let h = window.client_rect.height();
+        if x < 0 || y < 0 || x >= w || y >= h {
+            return Err(CoreError::TargetMismatch);
+        }
+        Ok((
+            f64::from(x) * self.width / f64::from(w),
+            f64::from(y) * self.height / f64::from(h),
+        ))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -646,34 +1083,23 @@ fn select_target_ws_url(
     window: &WindowInfo,
     title_filter: Option<&str>,
 ) -> Option<String> {
-    let pages: Vec<&CdpTargetInfo> = targets
-        .iter()
-        .filter(|t| t.web_socket_debugger_url.is_some())
-        .collect();
-    if let Some(tf) = title_filter {
-        let low = tf.to_ascii_lowercase();
-        if let Some(hit) = pages
-            .iter()
-            .find(|t| t.title.to_ascii_lowercase().contains(&low))
-        {
-            return hit.web_socket_debugger_url.clone();
-        }
+    let title = window.title.trim().to_ascii_lowercase();
+    let filter = title_filter.unwrap_or_default().to_ascii_lowercase();
+    let mut matches = targets.iter().filter(|target| {
+        let page = target.title.trim().to_ascii_lowercase();
+        target.target_type == "page"
+            && !page.is_empty()
+            && page.contains(&filter)
+            && (title == page
+                || title.strip_prefix(&page).is_some_and(|tail| {
+                    tail.starts_with(" - ") || tail.starts_with(" — ") || tail.starts_with(" – ")
+                }))
+    });
+    let hit = matches.next()?;
+    if matches.next().is_some() {
+        return None;
     }
-    let win_low = window.title.to_ascii_lowercase();
-    if !win_low.is_empty() {
-        if let Some(hit) = pages.iter().find(|t| {
-            !t.title.is_empty()
-                && (win_low.contains(&t.title.to_ascii_lowercase())
-                    || t.title.to_ascii_lowercase().contains(&win_low))
-        }) {
-            return hit.web_socket_debugger_url.clone();
-        }
-    }
-    pages
-        .iter()
-        .find(|t| t.target_type == "page")
-        .or_else(|| pages.first())
-        .and_then(|t| t.web_socket_debugger_url.clone())
+    hit.web_socket_debugger_url.clone()
 }
 
 pub(crate) fn connect_loopback(host: &str, port: u16) -> Result<TcpStream, CoreError> {
@@ -695,6 +1121,7 @@ pub(crate) fn connect_loopback(host: &str, port: u16) -> Result<TcpStream, CoreE
     })?;
     let stream = TcpStream::connect_timeout(&addr, IO_TIMEOUT)
         .map_err(|e| cdp_err(format!("connect {addr}: {e}")))?;
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     Ok(stream)
@@ -708,44 +1135,21 @@ fn http_get_loopback(host: &str, port: u16, path: &str) -> Result<String, CoreEr
     stream
         .write_all(req.as_bytes())
         .map_err(|e| cdp_err(format!("HTTP GET write failed: {e}")))?;
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .map_err(|e| cdp_err(format!("HTTP GET read failed: {e}")))?;
-    let text = String::from_utf8_lossy(&raw);
-    let (headers, body) = text
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| cdp_err("malformed HTTP response from CDP endpoint"))?;
-    let status_line = headers.lines().next().unwrap_or("");
-    if !status_line.contains(" 200 ") && !status_line.ends_with(" 200") {
-        return Err(cdp_err(format!("CDP GET {path} returned '{status_line}'")));
+    let (code, body) = crate::loopback::read_response(stream, 4 * 1024 * 1024, IO_TIMEOUT)
+        .map_err(|_| {
+            cdp_err("Incomplete CDP discovery response / CDPの対象一覧を受信できませんでした")
+        })?;
+    if code != 200 {
+        return Err(cdp_err(
+            "CDP discovery failed / CDPの対象一覧を確認できませんでした",
+        ));
     }
-    if headers.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-        Ok(decode_chunked(body))
-    } else {
-        Ok(body.to_string())
-    }
-}
-
-pub(crate) fn decode_chunked(input: &str) -> String {
-    let mut out = String::new();
-    let mut rest = input;
-    while let Some((size_line, after_size)) = rest.split_once("\r\n") {
-        let hex = size_line.split(';').next().unwrap_or("").trim();
-        let Ok(len) = usize::from_str_radix(hex, 16) else {
-            break;
-        };
-        if len == 0 || after_size.len() < len {
-            break;
-        }
-        out.push_str(&after_size[..len]);
-        rest = after_size[len..].strip_prefix("\r\n").unwrap_or("");
-    }
-    out
+    String::from_utf8(body).map_err(|_| cdp_err("Invalid CDP response / CDPの応答が不正です"))
 }
 
 /// Minimal RFC 6455 loopback WebSocket client for CDP messaging.
 struct WsClient {
+    url: String,
     stream: TcpStream,
     mask_seed: u64,
 }
@@ -794,6 +1198,7 @@ impl WsClient {
         }
 
         Ok(Self {
+            url: ws_url.into(),
             stream,
             mask_seed: EngineState::now_ms().wrapping_add(0x9e37_79b9_7f4a_7c15),
         })
@@ -856,10 +1261,11 @@ impl WsClient {
                     self.stream
                         .read_exact(&mut b)
                         .map_err(|e| cdp_err(format!("WS 64-bit len read failed: {e}")))?;
-                    u64::from_be_bytes(b) as usize
+                    usize::try_from(u64::from_be_bytes(b))
+                        .map_err(|_| cdp_err("Invalid frame size / フレーム長が無効です"))?
                 }
             };
-            if payload_len > 32 * 1024 * 1024 {
+            if payload_len.saturating_add(assembled.len()) > 32 * 1024 * 1024 {
                 return Err(cdp_err("WS frame exceeds 32 MiB safety limit"));
             }
             let mask = if masked {
@@ -890,6 +1296,10 @@ impl WsClient {
                     return Err(cdp_err("CDP WebSocket closed by server"));
                 }
                 0x1 | 0x0 => {
+                    if fin && opcode == 0x1 && assembled.is_empty() {
+                        return String::from_utf8(payload)
+                            .map_err(|_| cdp_err("Invalid CDP text / CDPの応答が不正です"));
+                    }
                     assembled.extend_from_slice(&payload);
                     if fin {
                         return String::from_utf8(assembled)
@@ -931,6 +1341,27 @@ fn parse_image_dimensions(bytes: &[u8], format: ImageFormat) -> Option<(u32, u32
             let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
             let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
             Some((w, h))
+        }
+        ImageFormat::Jpeg if bytes.starts_with(&[0xff, 0xd8]) => {
+            let mut data = &bytes[2..];
+            while data.first() == Some(&0xff) {
+                while data.first() == Some(&0xff) {
+                    data = data.get(1..)?;
+                }
+                let marker = *data.first()?;
+                let size = usize::from(u16::from_be_bytes([*data.get(1)?, *data.get(2)?]));
+                if size < 2 || marker == 0xda || marker == 0xd9 {
+                    return None;
+                }
+                let segment = data.get(1..=size)?;
+                if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+                    let h = u16::from_be_bytes([*segment.get(3)?, *segment.get(4)?]);
+                    let w = u16::from_be_bytes([*segment.get(5)?, *segment.get(6)?]);
+                    return Some((u32::from(w), u32::from(h)));
+                }
+                data = data.get(1 + size..)?;
+            }
+            None
         }
         _ => None,
     }
@@ -998,7 +1429,35 @@ fn build_ax_node(
         .pointer("/value/value")
         .and_then(Value::as_str)
         .map(ToString::to_string);
-    let elem_id = format!("ax:{node_id}");
+    let backend = val
+        .get("backendDOMNodeId")
+        .and_then(Value::as_u64)
+        .filter(|n| *n != 0);
+    let elem_id = backend
+        .map(|id| format!("cdp:{id}"))
+        .unwrap_or_else(|| format!("ax:{node_id}"));
+    let properties = val.get("properties").and_then(Value::as_array);
+    let property = |name: &str| {
+        properties?
+            .iter()
+            .find(|p| p["name"] == name)?
+            .pointer("/value/value")
+    };
+    let value = if property("protected").and_then(Value::as_bool) == Some(true)
+        || role.eq_ignore_ascii_case("password")
+    {
+        None
+    } else {
+        value
+    };
+    let toggle = property("checked").and_then(|v| match v.as_str() {
+        _ if v.as_bool() == Some(true) => Some("on".to_string()),
+        _ if v.as_bool() == Some(false) => Some("off".to_string()),
+        Some("true") => Some("on".to_string()),
+        Some("false") => Some("off".to_string()),
+        Some("mixed") => Some("indeterminate".to_string()),
+        _ => None,
+    });
 
     let mut children = Vec::new();
     if depth < max_depth {
@@ -1029,11 +1488,15 @@ fn build_ax_node(
         automation_id: node_id.to_string(),
         class_name: "AXNode".into(),
         bounding_rect: RectI32::new(0, 0, 0, 0),
-        enabled: true,
+        enabled: property("disabled").and_then(Value::as_bool) != Some(true),
         offscreen: false,
         value,
-        toggle_state: None,
-        supported_patterns: vec!["CdpInvoke".into()],
+        toggle_state: toggle,
+        supported_patterns: if backend.is_some() {
+            vec!["CdpInvoke".into()]
+        } else {
+            Vec::new()
+        },
         parent_id,
         children,
     }
@@ -1058,12 +1521,30 @@ fn build_dom_tree(
         .and_then(Value::as_str)
         .unwrap_or("DOMNode")
         .to_string();
+    let attribute = |key: &str| {
+        val.get("attributes")?
+            .as_array()?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .find(|a| a[0].as_str().is_some_and(|s| s.eq_ignore_ascii_case(key)))?[1]
+            .as_str()
+    };
+    let enabled = attribute("disabled").is_none()
+        && !attribute("aria-disabled").is_some_and(|s| s.eq_ignore_ascii_case("true"));
+    let protected = attribute("type").is_some_and(|s| s.eq_ignore_ascii_case("password"));
     let value = val
         .get("nodeValue")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !protected)
         .map(ToString::to_string);
-    let elem_id = format!("dom:{node_id}");
+    let backend = val
+        .get("backendNodeId")
+        .and_then(Value::as_u64)
+        .filter(|n| *n != 0);
+    let elem_id = backend
+        .map(|id| format!("cdp:{id}"))
+        .unwrap_or_else(|| format!("dom:{node_id}"));
 
     let mut children = Vec::new();
     if depth < max_depth {
@@ -1091,12 +1572,48 @@ fn build_dom_tree(
         automation_id: node_id,
         class_name: "DOMNode".into(),
         bounding_rect: RectI32::new(0, 0, 0, 0),
-        enabled: true,
+        enabled,
         offscreen: false,
         value,
-        toggle_state: None,
-        supported_patterns: vec!["CdpInvoke".into()],
+        toggle_state: match attribute("aria-checked") {
+            Some("true") => Some("on".into()),
+            Some("false") => Some("off".into()),
+            Some("mixed") => Some("indeterminate".into()),
+            _ => None,
+        },
+        supported_patterns: if backend.is_some() {
+            vec!["CdpInvoke".into()]
+        } else {
+            Vec::new()
+        },
         parent_id,
         children,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cdp_tree_states_do_not_leak_protected_values_or_claim_disabled_targets() {
+        let dom = json!({
+            "nodeName":"INPUT","nodeValue":"fixture","backendNodeId":18,
+            "attributes":["type","password","disabled","","aria-checked","mixed"]
+        });
+        let node = build_dom_tree(&dom, 0, 2, 10, &mut 0, None);
+        assert!(!node.enabled);
+        assert_eq!(node.value, None);
+        assert_eq!(node.toggle_state.as_deref(), Some("indeterminate"));
+        let ax = json!({
+            "nodeId":"1","backendDOMNodeId":18,"value":{"value":"fixture"},
+            "properties":[{"name":"checked","value":{"value":true}},
+                {"name":"protected","value":{"value":true}}]
+        });
+        let (root, count) = build_ax_tree(&[ax], 2, 10);
+        assert_eq!(count, 1);
+        assert_eq!(root.element_id, node.element_id);
+        assert_eq!(root.value, None);
+        assert_eq!(root.toggle_state.as_deref(), Some("on"));
     }
 }

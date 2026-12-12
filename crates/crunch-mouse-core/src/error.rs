@@ -88,6 +88,13 @@ pub enum CoreError {
     #[error("backend execution failed ({backend}): {message}")]
     BackendExecutionFailed { backend: String, message: String },
 
+    /// The request might have reached the application. Never retry or replay it automatically.
+    #[error("Delivery uncertain ({backend}). Check the target before continuing. / 操作の結果が不明です。続ける前に対象を確認してください。")]
+    DeliveryUncertain { backend: String },
+
+    #[error("Target changed or is ambiguous. Refresh the target. / 操作対象を特定できません。対象を再取得してください。")]
+    TargetMismatch,
+
     #[error("invalid coordinate transform: {reason}")]
     InvalidCoordinate { reason: String },
 

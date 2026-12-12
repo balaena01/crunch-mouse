@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "macOS native CoreGraphics, AXUIElement Accessibility, and ScreenCaptureKit-backed PlatformBackend for crunch-mouse"
 
+[features]
+screen-capture-kit = []
+
 [dependencies]
 crunch-mouse-core.workspace = true
 crunch-mouse-runtime.workspace = true

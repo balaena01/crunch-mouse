@@ -134,6 +134,12 @@ impl MacosHotkeyManager {
 impl HotkeyHost for MacosHotkeyManager {
     fn is_registered(&self) -> bool {
         self.registered
+            && self.reader.as_ref().is_some_and(|h| !h.is_finished())
+            && self.child.lock().ok().is_some_and(|mut child| {
+                child
+                    .as_mut()
+                    .is_some_and(|process| matches!(process.try_wait(), Ok(None)))
+            })
     }
 }
 

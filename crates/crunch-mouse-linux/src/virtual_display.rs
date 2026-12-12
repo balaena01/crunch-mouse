@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -20,6 +21,137 @@ use x11rb::rust_connection::RustConnection;
 use crate::x11_window::X11Client;
 
 static NEXT_DISPLAY_HINT: OnceLock<Mutex<u32>> = OnceLock::new();
+
+#[cfg(test)]
+#[path = "../tests/fixtures/xvfb_delivery.rs"]
+mod xvfb_delivery;
+
+/// Verify the server on this connected Unix socket. DISPLAY, process titles, and the
+/// presence of an X lock file alone do not identify an isolated X server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ServerIdentity {
+    pid: u32,
+    start: u64,
+    kind: VirtualDisplayKind,
+}
+
+impl ServerIdentity {
+    fn from_executable(pid: u32, start: u64, executable: &Path) -> Option<Self> {
+        if pid == 0 || start == 0 {
+            return None;
+        }
+        let kind = match executable.file_name()?.to_str()? {
+            "Xvfb" => VirtualDisplayKind::Xvfb,
+            "Xephyr" => VirtualDisplayKind::Xephyr,
+            _ => return None,
+        };
+        Some(Self { pid, start, kind })
+    }
+
+    fn connected(conn: &RustConnection) -> Option<Self> {
+        #[repr(C)]
+        #[derive(Default)]
+        struct Credentials {
+            pid: i32,
+            uid: u32,
+            gid: u32,
+        }
+        unsafe extern "C" {
+            fn getsockopt(
+                fd: i32,
+                level: i32,
+                name: i32,
+                value: *mut Credentials,
+                len: *mut u32,
+            ) -> i32;
+        }
+        // Linux asm-generic socket ABI (including x86_64 and aarch64).
+        const SOL_SOCKET: i32 = 1;
+        const SO_PEERCRED: i32 = 17;
+        let mut peer = Credentials::default();
+        let size = std::mem::size_of::<Credentials>() as u32;
+        let mut len = size;
+        // SAFETY: the connection owns the live fd, and len bounds the writable C buffer.
+        let status = unsafe {
+            getsockopt(
+                conn.stream().as_raw_fd(),
+                SOL_SOCKET,
+                SO_PEERCRED,
+                &mut peer,
+                &mut len,
+            )
+        };
+        if status != 0 || len != size {
+            return None;
+        }
+        let pid = u32::try_from(peer.pid).ok().filter(|pid| *pid != 0)?;
+        let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        Self::from_executable(pid, crate::get_process_start_time_100ns(pid), &path)
+    }
+}
+
+fn root_point(window: &WindowInfo, x: i32, y: i32) -> Result<(i16, i16), CoreError> {
+    let coordinate = |origin: i32, relative: i32| {
+        origin
+            .checked_add(relative)
+            .and_then(|v| i16::try_from(v).ok())
+            .filter(|v| *v >= 0)
+            .ok_or(CoreError::TargetMismatch)
+    };
+    Ok((
+        coordinate(window.client_rect.left, x)?,
+        coordinate(window.client_rect.top, y)?,
+    ))
+}
+
+fn local_display(display: &str) -> bool {
+    let Some(number) = display.strip_prefix(':') else {
+        return false;
+    };
+    let number = number.strip_suffix(".0").unwrap_or(number);
+    !number.is_empty()
+        && number.len() <= 5
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && number.parse::<u16>().is_ok()
+}
+
+#[derive(Default)]
+struct HeldSeat {
+    target: Option<(String, crunch_mouse_core::WindowId)>,
+    buttons: HashSet<MouseButton>,
+    // Releasing a held key must not depend on a second keyboard mapping lookup.
+    keys: HashMap<String, u8>,
+}
+
+impl HeldSeat {
+    fn record(
+        &mut self,
+        display: &str,
+        window: &WindowInfo,
+        action: &InputAction,
+        pressed_code: Option<u8>,
+    ) {
+        match action {
+            InputAction::MouseDown { button, .. } => {
+                self.buttons.insert(*button);
+            }
+            InputAction::MouseUp { button, .. } => {
+                self.buttons.remove(button);
+            }
+            InputAction::KeyDown { key } => {
+                if let Some(code) = pressed_code {
+                    self.keys.insert(key.clone(), code);
+                }
+            }
+            InputAction::KeyUp { key } => {
+                self.keys.remove(key);
+            }
+            _ => return,
+        }
+        self.target = (!self.buttons.is_empty() || !self.keys.is_empty())
+            .then(|| (display.into(), window.window_id));
+    }
+}
 
 /// Virtual X11 display server kind for Linux isolation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +224,7 @@ pub fn find_free_display_number(start: u32, end: u32) -> Option<u32> {
 pub struct VirtualDisplaySession {
     kind: VirtualDisplayKind,
     display: String,
+    identity: ServerIdentity,
     child: Mutex<Option<Child>>,
 }
 
@@ -111,16 +244,14 @@ impl VirtualDisplaySession {
                     .arg("0")
                     .arg(format!("{}x{}x{}", config.width, config.height, config.depth))
                     .arg("-nolisten")
-                    .arg("tcp")
-                    .arg("-ac");
+                    .arg("tcp");
             }
             VirtualDisplayKind::Xephyr => {
                 cmd.arg(&display)
                     .arg("-screen")
                     .arg(format!("{}x{}", config.width, config.height))
                     .arg("-nolisten")
-                    .arg("tcp")
-                    .arg("-ac");
+                    .arg("tcp");
                 if let Some(ref title) = config.title {
                     cmd.arg("-title").arg(title);
                 }
@@ -140,7 +271,7 @@ impl VirtualDisplaySession {
 
         // Wait until the isolated X server accepts connections (up to 5s).
         let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
+        let identity = loop {
             if let Ok(Some(status)) = child.try_wait() {
                 return Err(format!(
                     "{} exited prematurely on '{}' with status {}",
@@ -149,8 +280,15 @@ impl VirtualDisplaySession {
                     status
                 ));
             }
-            if RustConnection::connect(Some(display.as_str())).is_ok() {
-                break;
+            if let Ok((conn, _)) = RustConnection::connect(Some(display.as_str())) {
+                if let Some(server) = ServerIdentity::connected(&conn)
+                    .filter(|s| s.pid == child.id() && s.kind == config.kind)
+                {
+                    break server;
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Unexpected X server. Input disabled. / Xサーバーを確認できず入力を無効にしました。".into());
             }
             if Instant::now() >= deadline {
                 let _ = child.kill();
@@ -162,11 +300,12 @@ impl VirtualDisplaySession {
                 ));
             }
             thread::sleep(Duration::from_millis(40));
-        }
+        };
 
         Ok(Self {
             kind: config.kind,
             display,
+            identity,
             child: Mutex::new(Some(child)),
         })
     }
@@ -185,6 +324,10 @@ impl VirtualDisplaySession {
             .args(args)
             .env("DISPLAY", &self.display)
             .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .env("XDG_SESSION_TYPE", "x11")
+            .env("GDK_BACKEND", "x11")
+            .env("QT_QPA_PLATFORM", "xcb")
             .spawn()
     }
 }
@@ -208,6 +351,9 @@ impl Drop for VirtualDisplaySession {
 pub struct VirtualDisplayRegistry {
     managed: RwLock<HashMap<String, Arc<VirtualDisplaySession>>>,
     external_isolated: RwLock<HashSet<String>>,
+    peers: Mutex<HashMap<String, ServerIdentity>>,
+    dispatch: Mutex<()>,
+    held: Mutex<HeldSeat>,
 }
 
 impl VirtualDisplayRegistry {
@@ -229,14 +375,21 @@ impl VirtualDisplayRegistry {
     ) -> Result<Arc<VirtualDisplaySession>, String> {
         let session = Arc::new(VirtualDisplaySession::start(config)?);
         let name = session.display_name().to_string();
-        self.managed.write().unwrap().insert(name, Arc::clone(&session));
+        self.peers
+            .lock()
+            .unwrap()
+            .insert(name.clone(), session.identity);
+        self.managed
+            .write()
+            .unwrap()
+            .insert(name, Arc::clone(&session));
         Ok(session)
     }
 
     /// Registers an already-running external isolated display (e.g. from `CRUNCH_MOUSE_ISOLATED_DISPLAY`).
     pub fn register_external_isolated(&self, display: &str) {
         let trimmed = display.trim();
-        if !trimmed.is_empty() {
+        if local_display(trimmed) {
             self.external_isolated
                 .write()
                 .unwrap()
@@ -246,7 +399,27 @@ impl VirtualDisplayRegistry {
 
     /// Stops and unregisters a managed virtual display.
     pub fn stop_display(&self, display: &str) -> bool {
-        self.managed.write().unwrap().remove(display).is_some()
+        let stopped = self.managed.write().unwrap().remove(display).is_some();
+        if stopped {
+            self.peers.lock().unwrap().remove(display);
+        }
+        stopped
+    }
+
+    pub(crate) fn verify(&self, client: &X11Client) -> bool {
+        let display = &client.display_name;
+        if !local_display(display) || !self.is_isolated(display) {
+            return false;
+        }
+        let Some(peer) = ServerIdentity::connected(&client.conn) else {
+            return false;
+        };
+        let mut pins = self.peers.lock().unwrap();
+        *pins.entry(display.clone()).or_insert(peer) == peer
+    }
+
+    pub(crate) fn is_verified(&self, display: &str) -> bool {
+        self.is_isolated(display) && self.peers.lock().unwrap().contains_key(display)
     }
 
     /// Returns true ONLY when `display` is a managed or explicitly registered isolated display.
@@ -316,13 +489,14 @@ impl VirtualDisplayInputBackend {
             message: e,
         })?;
 
-        let xwin = u32::try_from(window.native_id()).map_err(|_| CoreError::WindowNotFound {
-            window_id: window.window_id,
-        })?;
-        if !client.is_window_alive(xwin) {
-            return Err(CoreError::WindowNotFound {
-                window_id: window.window_id,
-            });
+        if !self.registry.verify(&client) {
+            return Err(CoreError::TargetMismatch);
+        }
+        let current = client
+            .resolve_window_id(window.window_id, true, &|_| None)
+            .ok_or(CoreError::TargetMismatch)?;
+        if current.client_rect != window.client_rect || current.minimized || !current.visible {
+            return Err(CoreError::TargetMismatch);
         }
 
         Ok((disp, client))
@@ -330,33 +504,53 @@ impl VirtualDisplayInputBackend {
 
     /// Safely releases held buttons/keys on an isolated virtual display during emergency stop.
     pub fn release_held_inputs(&self, buttons: &[MouseButton], keys: &[String]) {
-        let Some(disp) = self.active_display.read().unwrap().clone() else {
+        self.release_for_window(None, buttons, keys);
+    }
+
+    pub(crate) fn release_for_window(
+        &self,
+        window: Option<crunch_mouse_core::WindowId>,
+        buttons: &[MouseButton],
+        keys: &[String],
+    ) {
+        let mut held = self.registry.held.lock().unwrap();
+        let Some((disp, owner)) = held.target.clone() else {
             return;
         };
-        if !self.registry.is_isolated(&disp) {
+        if window.is_some_and(|wid| wid != owner) || !self.registry.is_verified(&disp) {
             return;
         }
         let Ok(client) = X11Client::connect(Some(&disp)) else {
             return;
         };
-        for &btn in buttons {
-            let code = x11_mouse_button(btn);
-            let _ = client
-                .conn
-                .xtest_fake_input(BUTTON_RELEASE_EVENT, code, 0, x11rb::NONE, 0, 0, 0);
+        if !self.registry.verify(&client) {
+            return;
         }
-        if !keys.is_empty() {
-            if let Ok(km) = X11Keymap::load(&client) {
-                for key in keys {
-                    if let Some((kc, _)) = km.resolve_key_name(key) {
-                        let _ = client
-                            .conn
-                            .xtest_fake_input(KEY_RELEASE_EVENT, kc, 0, x11rb::NONE, 0, 0, 0);
-                    }
-                }
+        // A flush alone does not establish that the server processed a release before
+        // this short-lived connection closes. Keep the seat reserved on uncertain delivery.
+        let release = |event, code| {
+            client
+                .conn
+                .xtest_fake_input(event, code, 0, x11rb::NONE, 0, 0, 0)
+                .is_ok_and(|cookie| cookie.check().is_ok())
+        };
+        for &btn in buttons {
+            if held.buttons.contains(&btn) && release(BUTTON_RELEASE_EVENT, x11_mouse_button(btn)) {
+                held.buttons.remove(&btn);
             }
         }
-        let _ = client.conn.flush();
+        for key in keys.iter().rev() {
+            if held
+                .keys
+                .get(key)
+                .is_some_and(|&kc| release(KEY_RELEASE_EVENT, kc))
+            {
+                held.keys.remove(key);
+            }
+        }
+        if held.keys.is_empty() && held.buttons.is_empty() {
+            held.target = None;
+        }
     }
 }
 
@@ -371,7 +565,7 @@ impl InputBackend for VirtualDisplayInputBackend {
             .read()
             .unwrap()
             .clone()
-            .filter(|d| self.registry.is_isolated(d));
+            .filter(|d| self.registry.is_verified(d));
         if let Some(disp) = isolated_disp {
             BackendCapabilities {
                 kind: BackendKind::VirtualDisplayInput,
@@ -390,7 +584,7 @@ impl InputBackend for VirtualDisplayInputBackend {
                 supports_unicode_text: false,
                 supports_background_window: true,
                 notes: vec![format!(
-                    "Isolated virtual display '{disp}' active: XTest input is 100% isolated from human physical mouse & focus"
+                    "Verified virtual server '{disp}'. XTest stays inside it. / 確認済みの仮想サーバー内だけに入力します。"
                 )],
             }
         } else {
@@ -412,8 +606,41 @@ impl InputBackend for VirtualDisplayInputBackend {
         window: &WindowInfo,
         action: &InputAction,
     ) -> Result<ExecutionOutcome, CoreError> {
+        self.execute_checked(window, action, &|| Ok(()))
+    }
+
+    fn execute_checked(
+        &self,
+        window: &WindowInfo,
+        action: &InputAction,
+        check: &crunch_mouse_core::DispatchCheck<'_>,
+    ) -> Result<ExecutionOutcome, CoreError> {
+        check()?;
         let start = Instant::now();
-        let (_disp, client) = self.verified_isolated_display(window)?;
+        let _seat = self.registry.dispatch.lock().unwrap();
+        check()?;
+        let (disp, client) = self.verified_isolated_display(window)?;
+        if self
+            .registry
+            .held
+            .lock()
+            .unwrap()
+            .target
+            .as_ref()
+            .is_some_and(|(display, id)| display != &disp || *id != window.window_id)
+        {
+            return Err(CoreError::TargetMismatch);
+        }
+        action.validate_client_points(window)?;
+        let check = || {
+            check()?;
+            if !self.registry.is_verified(&disp)
+                || self.active_display.read().unwrap().as_deref() != Some(disp.as_str())
+            {
+                return Err(CoreError::TargetMismatch);
+            }
+            Ok(())
+        };
         let root = client.root;
         let xwin = u32::try_from(window.native_id()).map_err(|_| CoreError::WindowNotFound {
             window_id: window.window_id,
@@ -422,27 +649,57 @@ impl InputBackend for VirtualDisplayInputBackend {
         let focus_isolated_window = || -> Result<(), CoreError> {
             // Safe because `verified_isolated_display` guarantees this is an isolated virtual X server,
             // never the human's shared desktop. Required on WM-less servers like bare Xvfb.
-            let _ = client.conn.set_input_focus(InputFocus::PARENT, xwin, 0u32);
-            if let Ok(c) = client.conn.get_input_focus() {
-                let _ = c.reply();
-            }
+            check()?;
+            client
+                .conn
+                .set_input_focus(InputFocus::PARENT, xwin, 0u32)
+                .map_err(|_| CoreError::TargetMismatch)?
+                .check()
+                .map_err(|_| CoreError::TargetMismatch)?;
             Ok(())
-        };
-
-        let to_root_xy = |cx: i32, cy: i32| -> (i16, i16) {
-            let rx = (window.client_rect.left + cx).clamp(i32::from(i16::MIN), i32::from(i16::MAX));
-            let ry = (window.client_rect.top + cy).clamp(i32::from(i16::MIN), i32::from(i16::MAX));
-            (rx as i16, ry as i16)
         };
 
         let send_motion = |x: i16, y: i16| -> Result<(), CoreError> {
-            client
+            check()?;
+            // Refuse a covered target even on an isolated X server.
+            let top = client
+                .conn
+                .translate_coordinates(root, root, x, y)
+                .map_err(|_| CoreError::TargetMismatch)?
+                .reply()
+                .map_err(|_| CoreError::TargetMismatch)?
+                .child;
+            if top != xwin {
+                return Err(CoreError::TargetMismatch);
+            }
+            let motion = client
                 .conn
                 .xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, x, y, 0)
                 .map_err(|e| xtest_err(format!("motion failed: {e}")))?;
+            // Compound gestures already have a following checked button event.
+            // A standalone move must be acknowledged before the connection closes.
+            if matches!(action, InputAction::Move { .. }) {
+                motion.check().map_err(|e| {
+                    xtest_err(format!(
+                        "Move unconfirmed / 移動の受信を確認できませんでした ({e})"
+                    ))
+                })?;
+            }
             Ok(())
         };
-        let send_btn = |press: bool, code: u8, _x: i16, _y: i16| -> Result<(), CoreError> {
+        let send_btn = |press: bool, code: u8, x: i16, y: i16| -> Result<(), CoreError> {
+            if press {
+                check()?;
+                let pointer = client
+                    .conn
+                    .query_pointer(root)
+                    .map_err(|_| CoreError::TargetMismatch)?
+                    .reply()
+                    .map_err(|_| CoreError::TargetMismatch)?;
+                if pointer.child != xwin || pointer.root_x != x || pointer.root_y != y {
+                    return Err(CoreError::TargetMismatch);
+                }
+            }
             let ev = if press {
                 BUTTON_PRESS_EVENT
             } else {
@@ -458,6 +715,19 @@ impl InputBackend for VirtualDisplayInputBackend {
             Ok(())
         };
         let send_key = |press: bool, kc: u8| -> Result<(), CoreError> {
+            if press {
+                check()?;
+                let focus = client
+                    .conn
+                    .get_input_focus()
+                    .map_err(|_| CoreError::TargetMismatch)?
+                    .reply()
+                    .map_err(|_| CoreError::TargetMismatch)?
+                    .focus;
+                if focus != xwin {
+                    return Err(CoreError::TargetMismatch);
+                }
+            }
             let ev = if press {
                 KEY_PRESS_EVENT
             } else {
@@ -472,14 +742,15 @@ impl InputBackend for VirtualDisplayInputBackend {
             Ok(())
         };
 
+        let mut pressed_code = None;
         let evidence = match action {
             InputAction::Move { x, y } => {
-                let (rx, ry) = to_root_xy(*x, *y);
+                let (rx, ry) = root_point(window, *x, *y)?;
                 send_motion(rx, ry)?;
                 "virtual_display_xtest_move".to_string()
             }
             InputAction::Click { x, y, button } => {
-                let (rx, ry) = to_root_xy(*x, *y);
+                let (rx, ry) = root_point(window, *x, *y)?;
                 let code = x11_mouse_button(*button);
                 send_motion(rx, ry)?;
                 send_btn(true, code, rx, ry)?;
@@ -487,7 +758,7 @@ impl InputBackend for VirtualDisplayInputBackend {
                 "virtual_display_xtest_click".to_string()
             }
             InputAction::DoubleClick { x, y, button } => {
-                let (rx, ry) = to_root_xy(*x, *y);
+                let (rx, ry) = root_point(window, *x, *y)?;
                 let code = x11_mouse_button(*button);
                 send_motion(rx, ry)?;
                 for _ in 0..2 {
@@ -497,14 +768,14 @@ impl InputBackend for VirtualDisplayInputBackend {
                 "virtual_display_xtest_double_click".to_string()
             }
             InputAction::MouseDown { x, y, button } => {
-                let (rx, ry) = to_root_xy(*x, *y);
+                let (rx, ry) = root_point(window, *x, *y)?;
                 let code = x11_mouse_button(*button);
                 send_motion(rx, ry)?;
                 send_btn(true, code, rx, ry)?;
                 "virtual_display_xtest_mouse_down".to_string()
             }
             InputAction::MouseUp { x, y, button } => {
-                let (rx, ry) = to_root_xy(*x, *y);
+                let (rx, ry) = root_point(window, *x, *y)?;
                 let code = x11_mouse_button(*button);
                 send_motion(rx, ry)?;
                 send_btn(false, code, rx, ry)?;
@@ -520,20 +791,21 @@ impl InputBackend for VirtualDisplayInputBackend {
             } => {
                 let n = (*steps).clamp(2, 60);
                 let code = x11_mouse_button(*button);
-                let (sx, sy) = to_root_xy(*from_x, *from_y);
+                let (sx, sy) = root_point(window, *from_x, *from_y)?;
+                let (ex, ey) = root_point(window, *to_x, *to_y)?;
                 send_motion(sx, sy)?;
                 send_btn(true, code, sx, sy)?;
-                for s in 1..=n {
+                let movement = (1..=n).try_for_each(|s| {
                     let t = f64::from(s) / f64::from(n);
                     let cx = *from_x + (f64::from(*to_x - *from_x) * t).round() as i32;
                     let cy = *from_y + (f64::from(*to_y - *from_y) * t).round() as i32;
-                    let (rx, ry) = to_root_xy(cx, cy);
+                    let (rx, ry) = root_point(window, cx, cy)?;
                     send_motion(rx, ry)?;
                     let _ = client.conn.flush();
                     thread::sleep(Duration::from_millis(2));
-                }
-                let (ex, ey) = to_root_xy(*to_x, *to_y);
-                send_btn(false, code, ex, ey)?;
+                    Ok(())
+                });
+                movement.and(send_btn(false, code, ex, ey))?;
                 "virtual_display_xtest_drag".to_string()
             }
             InputAction::Scroll {
@@ -542,9 +814,11 @@ impl InputBackend for VirtualDisplayInputBackend {
                 delta_x,
                 delta_y,
             } => {
-                let (rx, ry) = to_root_xy(*x, *y);
+                let (rx, ry) = root_point(window, *x, *y)?;
                 send_motion(rx, ry)?;
-                let v_notches = ((*delta_y).abs() / 120).max(if *delta_y != 0 { 1 } else { 0 }).min(20);
+                let v_notches = ((*delta_y).unsigned_abs() / 120)
+                    .max(if *delta_y != 0 { 1 } else { 0 })
+                    .min(20);
                 if *delta_y != 0 {
                     // X11 wheel: button 4 = scroll up (+delta_y), button 5 = scroll down (-delta_y)
                     let code = if *delta_y > 0 { 4 } else { 5 };
@@ -553,7 +827,9 @@ impl InputBackend for VirtualDisplayInputBackend {
                         send_btn(false, code, rx, ry)?;
                     }
                 }
-                let h_notches = ((*delta_x).abs() / 120).max(if *delta_x != 0 { 1 } else { 0 }).min(20);
+                let h_notches = ((*delta_x).unsigned_abs() / 120)
+                    .max(if *delta_x != 0 { 1 } else { 0 })
+                    .min(20);
                 if *delta_x != 0 {
                     let code = if *delta_x < 0 { 6 } else { 7 };
                     for _ in 0..h_notches {
@@ -564,32 +840,27 @@ impl InputBackend for VirtualDisplayInputBackend {
                 "virtual_display_xtest_scroll".to_string()
             }
             InputAction::TypeText { text, .. } => {
-                focus_isolated_window()?;
                 let km = X11Keymap::load(&client)?;
-                let shift_kc = km.resolve_key_name("SHIFT").map(|(kc, _)| kc);
-                for ch in text.chars() {
-                    let Some((kc, need_shift)) = km.resolve_char(ch) else {
-                        return Err(xtest_err(format!(
-                            "character '{ch}' has no X11 keymap entry on isolated display; use CDP/AT-SPI2 for non-ASCII Unicode text"
-                        )));
-                    };
-                    if need_shift {
-                        if let Some(skc) = shift_kc {
-                            send_key(true, skc)?;
-                        }
-                    }
-                    send_key(true, kc)?;
-                    send_key(false, kc)?;
-                    if need_shift {
-                        if let Some(skc) = shift_kc {
-                            send_key(false, skc)?;
-                        }
-                    }
+                let shift = km.resolve_key_name("SHIFT").map(|(kc, _)| kc);
+                let keys = text.chars().map(|ch| {
+                    km.resolve_char(ch).filter(|(_, need_shift)| !need_shift || shift.is_some())
+                        .ok_or_else(|| CoreError::NoCompatibleBackend {
+                            reason: "Text cannot be typed with this layout / この配列では入力できません".into(),
+                        })
+                }).collect::<Result<Vec<_>, _>>()?;
+                focus_isolated_window()?;
+                for (kc, need_shift) in keys {
+                    let modifier = shift.filter(|_| need_shift);
+                    crunch_mouse_core::backend::dispatch_chord(
+                        modifier.as_slice(),
+                        kc,
+                        &check,
+                        &send_key,
+                    )?;
                 }
                 "virtual_display_xtest_type_text".to_string()
             }
             InputAction::PressKey { key, modifiers } => {
-                focus_isolated_window()?;
                 let km = X11Keymap::load(&client)?;
                 let (main_kc, _) = km
                     .resolve_key_name(key)
@@ -601,31 +872,32 @@ impl InputBackend for VirtualDisplayInputBackend {
                         .ok_or_else(|| xtest_err(format!("unknown X11 modifier '{m}'")))?;
                     mod_kcs.push(mkc);
                 }
-                for &mkc in &mod_kcs {
-                    send_key(true, mkc)?;
-                }
-                send_key(true, main_kc)?;
-                send_key(false, main_kc)?;
-                for &mkc in mod_kcs.iter().rev() {
-                    send_key(false, mkc)?;
-                }
+                focus_isolated_window()?;
+                crunch_mouse_core::backend::dispatch_chord(&mod_kcs, main_kc, &check, &send_key)?;
                 "virtual_display_xtest_press_key".to_string()
             }
             InputAction::KeyDown { key } => {
-                focus_isolated_window()?;
                 let km = X11Keymap::load(&client)?;
                 let (kc, _) = km
                     .resolve_key_name(key)
                     .ok_or_else(|| xtest_err(format!("unknown X11 key '{key}'")))?;
+                focus_isolated_window()?;
                 send_key(true, kc)?;
+                pressed_code = Some(kc);
                 "virtual_display_xtest_key_down".to_string()
             }
             InputAction::KeyUp { key } => {
+                let code = self.registry.held.lock().unwrap().keys.get(key).copied();
+                let kc = match code {
+                    Some(code) => code,
+                    None => {
+                        X11Keymap::load(&client)?
+                            .resolve_key_name(key)
+                            .ok_or_else(|| xtest_err(format!("unknown X11 key '{key}'")))?
+                            .0
+                    }
+                };
                 focus_isolated_window()?;
-                let km = X11Keymap::load(&client)?;
-                let (kc, _) = km
-                    .resolve_key_name(key)
-                    .ok_or_else(|| xtest_err(format!("unknown X11 key '{key}'")))?;
                 send_key(false, kc)?;
                 "virtual_display_xtest_key_up".to_string()
             }
@@ -641,6 +913,11 @@ impl InputBackend for VirtualDisplayInputBackend {
             .flush()
             .map_err(|e| xtest_err(format!("X11 flush failed: {e}")))?;
 
+        self.registry
+            .held
+            .lock()
+            .unwrap()
+            .record(&disp, window, action, pressed_code);
         Ok(ExecutionOutcome {
             backend: BackendKind::VirtualDisplayInput,
             dispatched: true,
@@ -802,6 +1079,17 @@ mod tests {
     }
 
     #[test]
+    fn isolated_coordinates_cannot_clamp_into_other_pixels() {
+        let mut w = dummy_window();
+        w.client_rect = RectI32::new(-10, 0, 390, 300);
+        assert!(root_point(&w, 9, 20).is_err());
+        assert_eq!(root_point(&w, 10, 20).unwrap(), (0, 20));
+        w.client_rect = RectI32::new(32760, 0, 33160, 300);
+        assert!(root_point(&w, 8, 20).is_err());
+        assert!(root_point(&w, i32::MAX, 20).is_err());
+    }
+
+    #[test]
     fn non_isolated_shared_display_strictly_blocks_xtest() {
         let registry = Arc::new(VirtualDisplayRegistry::default());
         let active = Arc::new(RwLock::new(Some(":0".to_string())));
@@ -828,6 +1116,26 @@ mod tests {
             matches!(err, CoreError::ModeViolation { .. }),
             "shared desktop XTest attempt must be rejected with ModeViolation, got: {err:?}"
         );
+    }
+
+    #[test]
+    fn isolation_requires_a_local_server_identity_and_a_stable_start_time() {
+        for display in [":99", ":101.0"] {
+            assert!(local_display(display));
+        }
+        for display in [":", "localhost:0", ":99.1", ":1/2", ":65536"] {
+            assert!(!local_display(display));
+        }
+        let server =
+            |pid, start, name| ServerIdentity::from_executable(pid, start, Path::new(name));
+        assert!(server(1, 2, "Xorg").is_none());
+        assert!(server(1, 2, "Xwayland").is_none());
+        assert!(server(1, 0, "Xvfb").is_none());
+        assert_ne!(server(1, 2, "Xvfb"), server(1, 3, "Xvfb"));
+        assert!(server(1, 2, "/usr/bin/Xephyr").is_some());
+        let reg = VirtualDisplayRegistry::default();
+        reg.register_external_isolated(":0");
+        assert!(!reg.is_verified(":0"));
     }
 
     #[test]

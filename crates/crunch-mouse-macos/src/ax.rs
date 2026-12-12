@@ -11,11 +11,12 @@ use crunch_mouse_core::{
 
 use crate::ffi::{
     cf_string, cf_string_to_rust, AXIsProcessTrusted, AXUIElementCopyActionNames,
-    AXUIElementCopyAttributeValue, AXUIElementCreateApplication, AXUIElementGetTypeID,
-    AXUIElementPerformAction, AXUIElementRef, AXUIElementSetAttributeValue, AXValueGetTypeID,
-    AXValueGetValue, CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFArrayRef,
-    CFBooleanGetTypeID, CFBooleanGetValue, CFGetTypeID, CFTypeRef, CGPoint, CGSize, CfOwned,
-    K_AX_ERROR_SUCCESS, K_AX_VALUE_TYPE_CGPOINT, K_AX_VALUE_TYPE_CGSIZE,
+    AXUIElementCopyAttributeValue, AXUIElementCreateApplication, AXUIElementGetPid,
+    AXUIElementGetTypeID, AXUIElementIsAttributeSettable, AXUIElementPerformAction, AXUIElementRef,
+    AXUIElementSetAttributeValue, AXValueGetTypeID, AXValueGetValue, CFArrayGetCount,
+    CFArrayGetTypeID, CFArrayGetValueAtIndex, CFArrayRef, CFBooleanGetTypeID, CFBooleanGetValue,
+    CFGetTypeID, CFNumberGetTypeID, CFNumberGetValue, CFTypeRef, CGPoint, CGSize, CfOwned,
+    K_AX_ERROR_SUCCESS, K_AX_VALUE_TYPE_CGPOINT, K_AX_VALUE_TYPE_CGSIZE, K_CF_NUMBER_SINT64_TYPE,
 };
 use crate::model::{decode_ax_element_id, encode_ax_element_id, is_macos_password_role};
 
@@ -65,6 +66,27 @@ fn copy_ax_bool(el: AXUIElementRef, attr: &str) -> Option<bool> {
     }
 }
 
+fn toggle_state(el: AXUIElementRef, role: &str) -> Option<String> {
+    crate::model::ax_toggle_state(role, 0)?;
+    let value = copy_ax_attr(el, "AXValue")?;
+    let mut number = 0_i64;
+    unsafe {
+        let tid = CFGetTypeID(value.as_ptr());
+        if tid == CFBooleanGetTypeID() {
+            number = i64::from(CFBooleanGetValue(value.as_ptr()));
+        } else if tid != CFNumberGetTypeID()
+            || CFNumberGetValue(
+                value.as_ptr(),
+                K_CF_NUMBER_SINT64_TYPE,
+                (&mut number as *mut i64).cast(),
+            ) == 0
+        {
+            return None;
+        }
+    }
+    crate::model::ax_toggle_state(role, number).map(str::to_string)
+}
+
 fn copy_ax_bounds(el: AXUIElementRef) -> RectI32 {
     let ax_val_tid = unsafe { AXValueGetTypeID() };
     let pos = copy_ax_attr(el, "AXPosition").and_then(|v| unsafe {
@@ -105,7 +127,7 @@ fn copy_ax_bounds(el: AXUIElementRef) -> RectI32 {
             let t = p.y.round() as i32;
             let w = s.width.round().max(0.0) as i32;
             let h = s.height.round().max(0.0) as i32;
-            RectI32::new(l, t, l + w, t + h)
+            RectI32::new(l, t, l.saturating_add(w), t.saturating_add(h))
         }
         _ => RectI32::default(),
     }
@@ -157,28 +179,33 @@ impl MacAxBackend {
             .ok_or_else(|| macax_err(format!("AXUIElementCreateApplication({pid}) returned null")))?;
 
         let Some(windows_arr) = copy_ax_attr(app.as_ptr(), "AXWindows") else {
-            return Ok((app, 0));
+            return Err(CoreError::TargetMismatch);
         };
         if unsafe { CFGetTypeID(windows_arr.as_ptr()) != CFArrayGetTypeID() } {
-            return Ok((app, 0));
+            return Err(CoreError::TargetMismatch);
         }
         let count = unsafe { CFArrayGetCount(windows_arr.as_ptr()) };
         let ax_tid = unsafe { AXUIElementGetTypeID() };
-        let wanted_title = window.title.to_ascii_lowercase();
-        let mut chosen_idx = 0usize;
-
+        let mut chosen = None;
         for idx in 0..count {
             let item = unsafe { CFArrayGetValueAtIndex(windows_arr.as_ptr(), idx) };
-            if item.is_null() || unsafe { CFGetTypeID(item) != ax_tid } {
-                continue;
-            }
-            let title = copy_ax_string(item, "AXTitle").unwrap_or_default();
-            if !wanted_title.is_empty() && title.to_ascii_lowercase() == wanted_title {
-                chosen_idx = idx as usize;
-                break;
+            if !item.is_null()
+                && unsafe { CFGetTypeID(item) == ax_tid }
+                && Self::matches_window(item, window)
+                && chosen.replace(idx as usize).is_some()
+            {
+                return Err(CoreError::TargetMismatch);
             }
         }
-        Ok((app, chosen_idx))
+        Ok((windows_arr, chosen.ok_or(CoreError::TargetMismatch)?))
+    }
+
+    fn matches_window(item: AXUIElementRef, window: &WindowInfo) -> bool {
+        let bounds = copy_ax_bounds(item);
+        bounds != RectI32::default()
+            && bounds == window.window_rect
+            && (window.title.is_empty()
+                || copy_ax_string(item, "AXTitle").as_ref() == Some(&window.title))
     }
 
     /// Captures a structured `AXUIElement` tree for `window` without stealing focus (FR-011).
@@ -187,58 +214,22 @@ impl MacAxBackend {
         max_depth: usize,
         max_nodes: usize,
     ) -> Result<UiTreeSnapshot, CoreError> {
-        let (app, win_idx) = Self::find_window_element(window)?;
+        let (windows_arr, win_idx) = Self::find_window_element(window)?;
         let max_depth = max_depth.clamp(1, 24);
         let max_nodes = max_nodes.clamp(1, 1500);
         let mut count = 0usize;
 
-        let root = if let Some(windows_arr) = copy_ax_attr(app.as_ptr(), "AXWindows") {
-            let is_arr = unsafe { CFGetTypeID(windows_arr.as_ptr()) == CFArrayGetTypeID() };
-            let arr_len = if is_arr {
-                unsafe { CFArrayGetCount(windows_arr.as_ptr()) }
-            } else {
-                0
-            };
-            if arr_len > 0 && (win_idx as isize) < arr_len {
-                let win_ref = unsafe { CFArrayGetValueAtIndex(windows_arr.as_ptr(), win_idx as isize) };
-                let mut path = vec![win_idx];
-                Self::build_node(
-                    window.pid,
-                    win_ref,
-                    &mut path,
-                    None,
-                    0,
-                    max_depth,
-                    max_nodes,
-                    &mut count,
-                )
-            } else {
-                let mut path = Vec::new();
-                Self::build_node(
-                    window.pid,
-                    app.as_ptr(),
-                    &mut path,
-                    None,
-                    0,
-                    max_depth,
-                    max_nodes,
-                    &mut count,
-                )
-            }
-        } else {
-            let mut path = Vec::new();
-            Self::build_node(
-                window.pid,
-                app.as_ptr(),
-                &mut path,
-                None,
-                0,
-                max_depth,
-                max_nodes,
-                &mut count,
-            )
-        };
-
+        let win_ref = unsafe { CFArrayGetValueAtIndex(windows_arr.as_ptr(), win_idx as isize) };
+        let root = Self::build_node(
+            window.pid,
+            win_ref,
+            &mut vec![win_idx],
+            None,
+            0,
+            max_depth,
+            max_nodes,
+            &mut count,
+        );
         Ok(UiTreeSnapshot {
             window_id: window.window_id,
             captured_at_ms: EngineState::now_ms(),
@@ -269,13 +260,23 @@ impl MacAxBackend {
             .or_else(|| copy_ax_string(el, "AXDescription"))
             .unwrap_or_default();
         let automation_id = copy_ax_string(el, "AXIdentifier").unwrap_or_default();
-        let enabled = copy_ax_bool(el, "AXEnabled").unwrap_or(true);
+        let enabled = copy_ax_bool(el, "AXEnabled");
         let bounding_rect = copy_ax_bounds(el);
-        let supported_patterns = copy_ax_actions(el);
+        let mut supported_patterns = copy_ax_actions(el);
+        if enabled.is_none() {
+            supported_patterns.push("StateUnavailable".into());
+        }
 
         // Protect AXSecureTextField plaintext (FR-029).
+        let toggle_state = if is_password {
+            None
+        } else {
+            toggle_state(el, &role)
+        };
         let value = if is_password {
             Some("[REDACTED]".into())
+        } else if toggle_state.is_some() {
+            None
         } else {
             copy_ax_string(el, "AXValue").filter(|s| !s.is_empty())
         };
@@ -298,10 +299,10 @@ impl MacAxBackend {
             automation_id,
             class_name: subrole.unwrap_or_else(|| "AXUIElement".into()),
             bounding_rect,
-            enabled,
+            enabled: enabled.unwrap_or(false),
             offscreen: false,
             value,
-            toggle_state: None,
+            toggle_state,
             supported_patterns,
             parent_id,
             children,
@@ -358,6 +359,7 @@ impl MacAxBackend {
     /// Walks an `AXUIElement` path starting from `AXUIElementCreateApplication(pid)`
     /// and invokes `f` on the resolved element reference while keeping parent arrays alive.
     fn with_resolved_element<T, F>(
+        window: Option<&WindowInfo>,
         pid: u32,
         indices: &[usize],
         f: F,
@@ -366,6 +368,18 @@ impl MacAxBackend {
         F: FnOnce(AXUIElementRef) -> Result<T, CoreError>,
     {
         require_accessibility_trusted()?;
+        let mut verified_root = if let Some(window) = window {
+            if pid != window.pid || indices.is_empty() || indices.len() > 25 {
+                return Err(CoreError::TargetMismatch);
+            }
+            let (array, selected) = Self::find_window_element(window)?;
+            if selected != indices[0] {
+                return Err(CoreError::TargetMismatch);
+            }
+            Some(array)
+        } else {
+            None
+        };
         let pid_i32 = i32::try_from(pid).map_err(|_| macax_err("invalid PID"))?;
         let app = CfOwned::from_owned(unsafe { AXUIElementCreateApplication(pid_i32) })
             .ok_or_else(|| macax_err("AXUIElementCreateApplication failed"))?;
@@ -376,14 +390,20 @@ impl MacAxBackend {
         let ax_tid = unsafe { AXUIElementGetTypeID() };
 
         for (depth, &idx) in indices.iter().enumerate() {
-            let attr = if depth == 0 { "AXWindows" } else { "AXChildren" };
-            let arr = copy_ax_attr(current, attr)
+            let attr = if depth == 0 {
+                "AXWindows"
+            } else {
+                "AXChildren"
+            };
+            let arr = verified_root
+                .take()
+                .or_else(|| copy_ax_attr(current, attr))
                 .ok_or_else(|| macax_err(format!("element missing {attr} at depth {depth}")))?;
             if unsafe { CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID() } {
                 return Err(macax_err(format!("{attr} is not a CFArray")));
             }
             let count = unsafe { CFArrayGetCount(arr.as_ptr()) };
-            if (idx as isize) >= count {
+            if idx >= count.max(0) as usize {
                 return Err(macax_err(format!(
                     "AX child index {idx} out of bounds (count={count}) at depth {depth}"
                 )));
@@ -392,32 +412,61 @@ impl MacAxBackend {
             if next.is_null() || unsafe { CFGetTypeID(next) != ax_tid } {
                 return Err(macax_err("resolved AX child is not an AXUIElement"));
             }
+            if depth == 0 && window.is_some_and(|win| !Self::matches_window(next, win)) {
+                return Err(CoreError::TargetMismatch);
+            }
             current = next;
             owned_arrays.push(arr);
         }
 
+        let mut actual_pid = 0;
+        if unsafe { AXUIElementGetPid(current, &mut actual_pid) } != K_AX_ERROR_SUCCESS
+            || actual_pid != pid_i32
+        {
+            return Err(CoreError::TargetMismatch);
+        }
         let res = f(current);
         drop(owned_arrays);
         res
     }
 
+    pub fn element_bounds(window: &WindowInfo, id: &str) -> Result<RectI32, CoreError> {
+        let (pid, path) = decode_ax_element_id(id).ok_or(CoreError::TargetMismatch)?;
+        Self::with_resolved_element(Some(window), pid, &path, |el| {
+            let role = copy_ax_string(el, "AXRole").ok_or(CoreError::TargetMismatch)?;
+            let subrole = copy_ax_string(el, "AXSubrole");
+            if is_macos_password_role(&role, subrole.as_deref()) {
+                return Err(CoreError::TargetMismatch);
+            }
+            Ok(copy_ax_bounds(el))
+        })
+    }
+
     pub fn is_password_element(element_id: &str) -> bool {
+        Self::password_role(None, element_id)
+    }
+
+    pub fn is_password_in_window(window: &WindowInfo, element_id: &str) -> bool {
+        Self::password_role(Some(window), element_id)
+    }
+
+    fn password_role(window: Option<&WindowInfo>, element_id: &str) -> bool {
         let Some((pid, indices)) = decode_ax_element_id(element_id) else {
-            return false;
+            return true;
         };
-        Self::with_resolved_element(pid, &indices, |el| {
-            let role = copy_ax_string(el, "AXRole").unwrap_or_default();
+        Self::with_resolved_element(window, pid, &indices, |el| {
+            let role = copy_ax_string(el, "AXRole").ok_or(CoreError::TargetMismatch)?;
             let subrole = copy_ax_string(el, "AXSubrole");
             Ok(is_macos_password_role(&role, subrole.as_deref()))
         })
-        .unwrap_or(false)
+        .unwrap_or(true)
     }
 
     pub fn window_has_password_edit(window: &WindowInfo) -> bool {
         let Ok(tree) = Self::get_ui_tree(window, 6, 128) else {
-            return false;
+            return true;
         };
-        node_contains_password(&tree.root)
+        tree.element_count >= 128 || node_contains_password(&tree.root)
     }
 
     pub fn compute_tree_digest(window: &WindowInfo) -> Option<u64> {
@@ -431,6 +480,10 @@ impl MacAxBackend {
 impl InputBackend for MacAxBackend {
     fn kind(&self) -> BackendKind {
         BackendKind::MacAx
+    }
+
+    fn supports_action_kind(&self, action: &InputAction) -> bool {
+        action.element_backend() == Some(BackendKind::MacAx)
     }
 
     fn capabilities(&self, _window: &WindowInfo) -> BackendCapabilities {
@@ -461,9 +514,19 @@ impl InputBackend for MacAxBackend {
 
     fn execute(
         &self,
-        _window: &WindowInfo,
+        window: &WindowInfo,
         action: &InputAction,
     ) -> Result<ExecutionOutcome, CoreError> {
+        self.execute_checked(window, action, &|| Ok(()))
+    }
+
+    fn execute_checked(
+        &self,
+        window: &WindowInfo,
+        action: &InputAction,
+        check: &crunch_mouse_core::DispatchCheck<'_>,
+    ) -> Result<ExecutionOutcome, CoreError> {
+        check()?;
         let start = Instant::now();
         let evidence = match action {
             InputAction::InvokeElement {
@@ -475,12 +538,18 @@ impl InputBackend for MacAxBackend {
                         "invalid macOS AX element_id '{element_id}' (expected 'macax:<pid>|<path>')"
                     ))
                 })?;
-                Self::with_resolved_element(pid, &indices, |el| match element_action {
+                Self::with_resolved_element(Some(window), pid, &indices, |el| match element_action {
                     ElementAction::SetValue { value } => {
                         let attr = cf_string("AXValue")
                             .ok_or_else(|| macax_err("failed to allocate AXValue CFString"))?;
+                        let mut writable = 0;
+                        if unsafe { AXUIElementIsAttributeSettable(el, attr.as_ptr(), &mut writable) } != K_AX_ERROR_SUCCESS
+                            || writable == 0 || copy_ax_bool(el, "AXEnabled") == Some(false) {
+                            return Err(CoreError::TargetMismatch);
+                        }
                         let val_cf = cf_string(value)
                             .ok_or_else(|| macax_err("failed to allocate value CFString"))?;
+                        check()?;
                         let err = unsafe {
                             AXUIElementSetAttributeValue(el, attr.as_ptr(), val_cf.as_ptr())
                         };
@@ -498,9 +567,19 @@ impl InputBackend for MacAxBackend {
                     | ElementAction::Collapse
                     | ElementAction::Select => {
                         let action_name = match element_action {
-                            ElementAction::Select => "AXConfirm",
+                            ElementAction::Select => "AXSelect",
+                            ElementAction::Expand => "AXExpand",
+                            ElementAction::Collapse => "AXCollapse",
+                            ElementAction::Toggle if copy_ax_bool(el, "AXValue").is_none()
+                                && !matches!(copy_ax_string(el, "AXRole").as_deref(), Some("AXCheckBox" | "AXSwitch")) =>
+                                return Err(CoreError::TargetMismatch),
                             _ => "AXPress",
                         };
+                        if copy_ax_bool(el, "AXEnabled") == Some(false)
+                            || !copy_ax_actions(el).iter().any(|name| name == action_name) {
+                            return Err(CoreError::TargetMismatch);
+                        }
+                        check()?;
                         let act_cf = cf_string(action_name)
                             .ok_or_else(|| macax_err("failed to allocate AX action CFString"))?;
                         let err = unsafe { AXUIElementPerformAction(el, act_cf.as_ptr()) };
@@ -530,7 +609,7 @@ impl InputBackend for MacAxBackend {
         Ok(ExecutionOutcome {
             backend: BackendKind::MacAx,
             dispatched: true,
-            verification: VerificationStatus::Verified { evidence },
+            verification: VerificationStatus::Unverified { reason: evidence },
             side_effects: SideEffectReport {
                 moved_physical_cursor: false,
                 changed_foreground_window: false,

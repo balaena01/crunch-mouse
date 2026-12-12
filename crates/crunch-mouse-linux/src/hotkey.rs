@@ -69,10 +69,10 @@ impl LinuxHotkeyManager {
         on_trigger: Arc<dyn Fn(&str) + Send + Sync>,
     ) -> Option<Self> {
         let spec = map_hotkey_config_to_linux(config)?;
-        if let Some(disp) = display_name {
-            return Self::start_x11(disp, spec, emergency_flag, on_trigger);
+        if display_name.is_none() || crate::wayland::wayland_session() {
+            return Self::start_wayland_portal(spec, emergency_flag, on_trigger);
         }
-        Self::start_wayland_portal(spec, emergency_flag, on_trigger)
+        Self::start_x11(display_name?, spec, emergency_flag, on_trigger)
     }
 
     /// Explicitly starts an X11 global hotkey listener on `display_name`.
@@ -284,7 +284,6 @@ impl LinuxHotkeyManager {
             return None;
         };
         let mut shortcut_opts: HashMap<&str, Value<'_>> = HashMap::new();
-        shortcut_opts.insert("description", Value::from("Crunch Mouse Emergency Stop"));
         shortcut_opts.insert(
             "preferred_trigger",
             Value::from(spec.xdg_preferred_trigger.as_str()),
@@ -314,6 +313,7 @@ impl LinuxHotkeyManager {
         let stop_t = Arc::clone(&stop_flag);
         let conn_t = conn.clone();
         let expected_session = session_path.clone();
+        let (ready, listening) = std::sync::mpsc::sync_channel(1);
         let handle = thread::Builder::new()
             .name("crunch-mouse-wayland-hotkey".into())
             .spawn(move || {
@@ -328,6 +328,7 @@ impl LinuxHotkeyManager {
                 let Ok(signals) = sig_proxy.receive_signal("Activated") else {
                     return;
                 };
+                let _ = ready.send(());
                 for msg in signals {
                     if stop_t.load(Ordering::Acquire) {
                         break;
@@ -350,8 +351,10 @@ impl LinuxHotkeyManager {
             })
             .ok();
 
-        if handle.is_none() {
+        if handle.is_none() || listening.recv_timeout(PORTAL_TIMEOUT).is_err() {
+            stop_flag.store(true, Ordering::SeqCst);
             close_portal_session(&conn, &session_path);
+            let _ = conn.clone().close();
             return None;
         }
 
@@ -369,7 +372,11 @@ impl LinuxHotkeyManager {
 
 impl HotkeyHost for LinuxHotkeyManager {
     fn is_registered(&self) -> bool {
-        self.registered
+        let listener = match &self.state {
+            HotkeyBackendState::X11 { handle, .. }
+            | HotkeyBackendState::WaylandPortal { handle, .. } => handle,
+        };
+        self.registered && listener.as_ref().is_some_and(|h| !h.is_finished())
     }
 }
 

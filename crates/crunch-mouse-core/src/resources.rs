@@ -194,14 +194,13 @@ impl ResourceManager {
     /// - Concurrent `SharedRead` locks are allowed when no `ExclusiveWrite` holds the resource.
     /// - Re-entrant acquisition by the same agent (or upgrading own sole `SharedRead` to `ExclusiveWrite`) is allowed.
     /// - Rejects cycles in the wait-for graph cleanly with `CoreError::CircularResourceDependency`.
-    pub fn acquire(
-        &mut self,
+    pub fn check_acquire(
+        &self,
         agent_id: &str,
-        resource: ResourceKind,
+        resource: &ResourceKind,
         lock_mode: LockMode,
         op_mode: OperationMode,
-        now_ms: u64,
-    ) -> Result<LockGrant, CoreError> {
+    ) -> Result<(), CoreError> {
         if op_mode == OperationMode::StrictIsolated && resource.is_forbidden_in_strict_isolated() {
             return Err(CoreError::ModeViolation {
                 mode: op_mode,
@@ -210,12 +209,12 @@ impl ResourceManager {
             });
         }
 
-        if let Some(slot) = self.slots.get(&resource) {
+        if let Some(slot) = self.slots.get(resource) {
             match lock_mode {
                 LockMode::SharedRead => {
                     if let Some((ref holder, _)) = slot.exclusive_holder {
                         if holder != agent_id {
-                            if let Some(cycle) = self.detect_cycle(agent_id, &resource) {
+                            if let Some(cycle) = self.detect_cycle(agent_id, resource) {
                                 return Err(CoreError::CircularResourceDependency {
                                     agent_id: agent_id.to_string(),
                                     resource: resource.canonical(),
@@ -233,7 +232,7 @@ impl ResourceManager {
                 LockMode::ExclusiveWrite => {
                     if let Some((ref holder, _)) = slot.exclusive_holder {
                         if holder != agent_id {
-                            if let Some(cycle) = self.detect_cycle(agent_id, &resource) {
+                            if let Some(cycle) = self.detect_cycle(agent_id, resource) {
                                 return Err(CoreError::CircularResourceDependency {
                                     agent_id: agent_id.to_string(),
                                     resource: resource.canonical(),
@@ -254,7 +253,7 @@ impl ResourceManager {
                         .cloned()
                         .collect();
                     if !other_readers.is_empty() {
-                        if let Some(cycle) = self.detect_cycle(agent_id, &resource) {
+                        if let Some(cycle) = self.detect_cycle(agent_id, resource) {
                             return Err(CoreError::CircularResourceDependency {
                                 agent_id: agent_id.to_string(),
                                 resource: resource.canonical(),
@@ -271,6 +270,18 @@ impl ResourceManager {
             }
         }
 
+        Ok(())
+    }
+
+    pub fn acquire(
+        &mut self,
+        agent_id: &str,
+        resource: ResourceKind,
+        lock_mode: LockMode,
+        op_mode: OperationMode,
+        now_ms: u64,
+    ) -> Result<LockGrant, CoreError> {
+        self.check_acquire(agent_id, &resource, lock_mode, op_mode)?;
         let slot = self.slots.entry(resource.clone()).or_default();
         match lock_mode {
             LockMode::SharedRead => {

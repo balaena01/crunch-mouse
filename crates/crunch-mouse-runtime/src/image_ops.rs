@@ -4,7 +4,7 @@ use crunch_mouse_core::{
 };
 
 /// Platform-independent capture & VLM optimization options (FR-009 / Phase 4).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureOptions {
     pub max_width: Option<u32>,
     pub max_height: Option<u32>,
@@ -48,9 +48,24 @@ pub struct RgbaImage {
     pub data: Vec<u8>,
 }
 
+impl RgbaImage {
+    pub fn valid(&self) -> bool {
+        self.width > 0
+            && self.height > 0
+            && self.width <= i32::MAX as u32
+            && self.height <= i32::MAX as u32
+            && self
+                .width
+                .checked_mul(self.height)
+                .and_then(|n| n.checked_mul(4))
+                .map(|n| n as usize)
+                == Some(self.data.len())
+    }
+}
+
 /// Crops an RGBA8 image to `(x, y, w, h)` clamped to image bounds.
 pub fn crop_rgba(img: &RgbaImage, x: u32, y: u32, w: u32, h: u32) -> Option<RgbaImage> {
-    if x >= img.width || y >= img.height {
+    if !img.valid() || x >= img.width || y >= img.height {
         return None;
     }
     let cw = w.min(img.width - x);
@@ -72,8 +87,102 @@ pub fn crop_rgba(img: &RgbaImage, x: u32, y: u32, w: u32, h: u32) -> Option<Rgba
     })
 }
 
+/// Translate a client-relative ROI without ever widening an invalid crop to a full window.
+pub fn client_bounds(window: &crunch_mouse_core::WindowInfo, crop: RectI32) -> Option<RectI32> {
+    let client = window.client_rect;
+    if crop.left < 0
+        || crop.top < 0
+        || crop.right <= crop.left
+        || crop.bottom <= crop.top
+        || crop.right > client.width()
+        || crop.bottom > client.height()
+    {
+        return None;
+    }
+    let rect = RectI32::new(
+        client.left.checked_add(crop.left)?,
+        client.top.checked_add(crop.top)?,
+        client.left.checked_add(crop.right)?,
+        client.top.checked_add(crop.bottom)?,
+    );
+    (window.window_rect.intersect(&rect) == Some(rect)).then_some(rect)
+}
+
+/// Use the actual raster-to-window ratio. Window bounds may be in points (Retina).
+pub fn crop_to_bounds(img: RgbaImage, surface: RectI32, rect: RectI32) -> Option<RgbaImage> {
+    if !img.valid() || surface.is_empty() || surface.intersect(&rect) != Some(rect) {
+        return None;
+    }
+    if surface == rect {
+        return Some(img);
+    }
+    crop_region(&img, surface, rect)
+}
+
+/// Share a complete frame with the capture worker. Copy only requested subregions.
+pub fn crop_shared(
+    img: std::sync::Arc<RgbaImage>,
+    surface: RectI32,
+    rect: RectI32,
+) -> Option<std::sync::Arc<RgbaImage>> {
+    if !img.valid() || surface.is_empty() || surface.intersect(&rect) != Some(rect) {
+        return None;
+    }
+    if surface == rect {
+        return Some(img);
+    }
+    crop_region(&img, surface, rect).map(std::sync::Arc::new)
+}
+
+fn crop_region(img: &RgbaImage, surface: RectI32, rect: RectI32) -> Option<RgbaImage> {
+    let scaled = |offset: i32, span: i32, pixels: u32, round_up: bool| {
+        let n = offset as u64 * u64::from(pixels);
+        let span = span as u64;
+        (if round_up { n.div_ceil(span) } else { n / span }) as u32
+    };
+    let left = scaled(
+        rect.left.checked_sub(surface.left)?,
+        surface.width(),
+        img.width,
+        false,
+    );
+    let right = scaled(
+        rect.right.checked_sub(surface.left)?,
+        surface.width(),
+        img.width,
+        true,
+    );
+    let top = scaled(
+        rect.top.checked_sub(surface.top)?,
+        surface.height(),
+        img.height,
+        false,
+    );
+    let bottom = scaled(
+        rect.bottom.checked_sub(surface.top)?,
+        surface.height(),
+        img.height,
+        true,
+    );
+    crop_rgba(img, left, top, right - left, bottom - top)
+}
+
+pub fn invalid_crop() -> CaptureResult {
+    CaptureResult::failed(CaptureStatus::Unavailable {
+        reason: "Crop outside the selected surface. No image returned. / 指定範囲が対象外のため画像を返しませんでした。".into(),
+    })
+}
+
 /// Aspect-preserving nearest-neighbor downscale when `img` exceeds `max_w` or `max_h`.
 pub fn maybe_downscale(img: RgbaImage, max_w: Option<u32>, max_h: Option<u32>) -> RgbaImage {
+    downscaled(&img, max_w, max_h).unwrap_or(img)
+}
+
+pub(crate) fn downscaled(
+    img: &RgbaImage,
+    max_w: Option<u32>,
+    max_h: Option<u32>,
+) -> Option<RgbaImage> {
     let mut scale = 1.0f64;
     if let Some(mw) = max_w {
         if mw > 0 && img.width > mw {
@@ -85,8 +194,8 @@ pub fn maybe_downscale(img: RgbaImage, max_w: Option<u32>, max_h: Option<u32>) -
             scale = scale.min(f64::from(mh) / f64::from(img.height));
         }
     }
-    if scale >= 1.0 {
-        return img;
+    if scale >= 1.0 || !img.valid() {
+        return None;
     }
     let dst_w = ((f64::from(img.width) * scale).round() as u32).max(1);
     let dst_h = ((f64::from(img.height) * scale).round() as u32).max(1);
@@ -100,11 +209,86 @@ pub fn maybe_downscale(img: RgbaImage, max_w: Option<u32>, max_h: Option<u32>) -
             out[di..di + 4].copy_from_slice(&img.data[si..si + 4]);
         }
     }
-    RgbaImage {
+    Some(RgbaImage {
         width: dst_w,
         height: dst_h,
         data: out,
+    })
+}
+
+/// Decodes PNG bytes (e.g. produced by `screencapture`) into a tightly packed RGBA8 `RgbaImage`.
+pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<RgbaImage, String> {
+    let mut decoder = png::Decoder::new(png_bytes);
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::ALPHA | png::Transformations::STRIP_16,
+    );
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("png read_info failed: {e}"))?;
+    let info = reader.info();
+    if u64::from(info.width) * u64::from(info.height) > 32 * 1024 * 1024 {
+        return Err("Frame too large / 画像が大きすぎます".into());
     }
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|e| format!("png next_frame failed: {e}"))?;
+    if info.color_type == png::ColorType::Rgba {
+        buf.truncate(info.buffer_size());
+        return Ok(RgbaImage {
+            width: info.width,
+            height: info.height,
+            data: buf,
+        });
+    }
+    let raw = &buf[..info.buffer_size()];
+    let pixel_count = (info.width as usize).saturating_mul(info.height as usize);
+    let mut rgba = vec![0u8; pixel_count.saturating_mul(4)];
+    match info.color_type {
+        png::ColorType::Rgb => {
+            if raw.len() < pixel_count * 3 {
+                return Err("decoded RGB buffer shorter than expected".into());
+            }
+            for i in 0..pixel_count {
+                rgba[i * 4] = raw[i * 3];
+                rgba[i * 4 + 1] = raw[i * 3 + 1];
+                rgba[i * 4 + 2] = raw[i * 3 + 2];
+                rgba[i * 4 + 3] = 255;
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            if raw.len() < pixel_count * 2 {
+                return Err("decoded GrayscaleAlpha buffer shorter than expected".into());
+            }
+            for i in 0..pixel_count {
+                let g = raw[i * 2];
+                rgba[i * 4] = g;
+                rgba[i * 4 + 1] = g;
+                rgba[i * 4 + 2] = g;
+                rgba[i * 4 + 3] = raw[i * 2 + 1];
+            }
+        }
+        png::ColorType::Grayscale => {
+            if raw.len() < pixel_count {
+                return Err("decoded Grayscale buffer shorter than expected".into());
+            }
+            for i in 0..pixel_count {
+                let g = raw[i];
+                rgba[i * 4] = g;
+                rgba[i * 4 + 1] = g;
+                rgba[i * 4 + 2] = g;
+                rgba[i * 4 + 3] = 255;
+            }
+        }
+        other => {
+            return Err(format!("unsupported PNG color type: {other:?}"));
+        }
+    }
+    Ok(RgbaImage {
+        width: info.width,
+        height: info.height,
+        data: rgba,
+    })
 }
 
 pub fn encode_png(img: &RgbaImage) -> Result<Vec<u8>, String> {
@@ -124,26 +308,23 @@ pub fn encode_png(img: &RgbaImage) -> Result<Vec<u8>, String> {
 }
 
 pub fn encode_jpeg(img: &RgbaImage, quality: u8) -> Result<Vec<u8>, String> {
-    let mut rgb = Vec::with_capacity((img.width * img.height * 3) as usize);
-    for px in img.data.as_chunks::<4>().0 {
-        rgb.push(px[0]);
-        rgb.push(px[1]);
-        rgb.push(px[2]);
+    if !img.valid() || img.width > u32::from(u16::MAX) || img.height > u32::from(u16::MAX) {
+        return Err("Invalid JPEG dimensions / JPEGの画像サイズが無効です".into());
     }
     let mut buf = Vec::new();
     let encoder = jpeg_encoder::Encoder::new(&mut buf, quality.clamp(10, 100));
     encoder
         .encode(
-            &rgb,
-            img.width.min(u32::from(u16::MAX)) as u16,
-            img.height.min(u32::from(u16::MAX)) as u16,
-            jpeg_encoder::ColorType::Rgb,
+            &img.data,
+            img.width as u16,
+            img.height as u16,
+            jpeg_encoder::ColorType::Rgba,
         )
         .map_err(|e| format!("jpeg encode: {e}"))?;
     Ok(buf)
 }
 
-/// Fast sub-millisecond FNV-1a 64-bit frame digest (samples every 4th byte above 256 KiB).
+/// Legacy sampled digest. Never infer equality or authorize an action from it.
 pub fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     let step = if bytes.len() > 262_144 { 4 } else { 1 };
@@ -206,38 +387,7 @@ pub fn finalize_capture_with_prev(
         }
     });
 
-    let mut encode_target: Option<RgbaImage> = None;
-    if options.include_diff_overlay {
-        if let Some(ref d) = diff {
-            if !d.changed_regions.is_empty() {
-                let annotated = encode_target.get_or_insert_with(|| img.clone());
-                draw_diff_overlay_rgba(
-                    &mut annotated.data,
-                    annotated.width,
-                    annotated.height,
-                    &d.changed_regions,
-                );
-            }
-        }
-    }
-    if options.grid {
-        let annotated = encode_target.get_or_insert_with(|| img.clone());
-        let step = options.grid_step.clamp(25, 500);
-        draw_coordinate_grid_rgba(
-            &mut annotated.data,
-            annotated.width,
-            annotated.height,
-            client_rect,
-            capture_rect,
-            step,
-        );
-    }
-
-    let to_encode = encode_target.as_ref().unwrap_or(&img);
-    let encoded = match options.format {
-        ImageFormat::Png => encode_png(to_encode),
-        ImageFormat::Jpeg => encode_jpeg(to_encode, options.quality),
-    };
+    let encoded = encode_annotated(&img, diff.as_ref(), client_rect, capture_rect, options);
 
     let result = match encoded {
         Ok(bytes) => {
@@ -266,6 +416,47 @@ pub fn finalize_capture_with_prev(
         }),
     };
     (result, img)
+}
+
+pub(crate) fn encode_annotated(
+    img: &RgbaImage,
+    diff: Option<&ImageDiffResult>,
+    client_rect: RectI32,
+    capture_rect: RectI32,
+    options: &CaptureOptions,
+) -> Result<Vec<u8>, String> {
+    let mut encode_target: Option<RgbaImage> = None;
+    if options.include_diff_overlay {
+        if let Some(d) = diff {
+            if !d.changed_regions.is_empty() {
+                let annotated = encode_target.get_or_insert_with(|| (*img).clone());
+                draw_diff_overlay_rgba(
+                    &mut annotated.data,
+                    annotated.width,
+                    annotated.height,
+                    &d.changed_regions,
+                );
+            }
+        }
+    }
+    if options.grid {
+        let annotated = encode_target.get_or_insert_with(|| (*img).clone());
+        let step = options.grid_step.clamp(25, 500);
+        draw_coordinate_grid_rgba(
+            &mut annotated.data,
+            annotated.width,
+            annotated.height,
+            client_rect,
+            capture_rect,
+            step,
+        );
+    }
+
+    let to_encode = encode_target.as_ref().unwrap_or(img);
+    match options.format {
+        ImageFormat::Png => encode_png(to_encode),
+        ImageFormat::Jpeg => encode_jpeg(to_encode, options.quality),
+    }
 }
 
 /// Draws a translucent client-coordinate grid (`grid_step` px spacing) and edge numeric labels

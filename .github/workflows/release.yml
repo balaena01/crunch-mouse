@@ -50,6 +50,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: ${{ matrix.target }}
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -61,14 +62,34 @@ jobs:
         run: cargo test --locked --workspace
 
       - name: Build release binary
-        run: cargo build --release --locked -p crunch-mouse-cli
+        run: cargo build --release --locked --target "${{ matrix.target }}" -p crunch-mouse-cli --bin crunch-mouse
 
       - name: Stage platform binary
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp "target/release/${{ matrix.bin_name }}" "dist/${{ matrix.asset_name }}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/${{ matrix.asset_name }}"
+          # Check the staged executable itself, without running the mouse service.
+          py=python3
+          if [[ "$RUNNER_OS" == "Windows" ]]; then py=python; fi
+          "$py" - "${{ matrix.target }}" "dist/${{ matrix.asset_name }}" <<'PY'
+          import struct
+          import sys
+
+          target, path = sys.argv[1:]
+          with open(path, "rb") as binary:
+              header = binary.read(64)
+              if header.startswith(b"MZ"):
+                  binary.seek(struct.unpack_from("<I", header, 60)[0])
+                  valid = target == "x86_64-pc-windows-msvc" and binary.read(6) == b"PE\0\0\x64\x86"
+              elif header.startswith(b"\x7fELF\x02\x01"):
+                  valid = target == "x86_64-unknown-linux-gnu" and header[18:20] == b"\x3e\x00"
+              else:
+                  valid = target == "aarch64-apple-darwin" and header[:8] == bytes.fromhex("cffaedfe0c000001")
+          if not valid:
+              raise SystemExit(f"Unexpected executable architecture / 実行ファイルのCPU種別が一致しません ({target})")
+          PY
           if [[ "${{ matrix.bin_name }}" != *.exe ]]; then
             chmod +x "dist/${{ matrix.asset_name }}"
           fi

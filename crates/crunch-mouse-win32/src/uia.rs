@@ -131,6 +131,12 @@ impl UiAutomationBackend {
     pub fn get_element_rect(window: &WindowInfo, element_id: &str) -> Result<RectI32, CoreError> {
         let (_guard, uia) = Self::create_uia()?;
         let el = Self::locate_element(&uia, window, element_id)?;
+        if !unsafe { el.CurrentProcessId() }
+            .is_ok_and(|pid| u32::try_from(pid).ok() == Some(window.pid))
+            || !unsafe { el.CurrentIsPassword() }.is_ok_and(|flag| !flag.as_bool())
+        {
+            return Err(CoreError::TargetMismatch);
+        }
         let r = unsafe { el.CurrentBoundingRectangle() }.map_err(|e| {
             CoreError::BackendExecutionFailed {
                 backend: "ui_automation".into(),
@@ -168,27 +174,27 @@ impl UiAutomationBackend {
     /// Checks whether a specific UI element is marked `IsPassword` by UI Automation (FR-029/030).
     pub fn is_password_element(window: &WindowInfo, element_id: &str) -> bool {
         let Ok((_guard, uia)) = Self::create_uia() else {
-            return false;
+            return true;
         };
         let Ok(el) = Self::locate_element(&uia, window, element_id) else {
-            return false;
+            return true;
         };
         unsafe { el.CurrentIsPassword() }
             .map(|b| b.as_bool())
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
 
     /// Checks whether any visible Edit control in `window` is a password field (`IsPassword == true`).
     pub fn window_has_password_edit(window: &WindowInfo) -> bool {
         let Ok((_guard, uia)) = Self::create_uia() else {
-            return false;
+            return true;
         };
         let hwnd = u64_to_hwnd(window.hwnd);
         let Ok(root) = (unsafe { uia.ElementFromHandle(hwnd) }) else {
-            return false;
+            return true;
         };
         let Ok(walker) = (unsafe { uia.ControlViewWalker() }) else {
-            return false;
+            return true;
         };
         let mut queue = std::collections::VecDeque::new();
         queue.push_back(root);
@@ -200,12 +206,15 @@ impl UiAutomationBackend {
             }
             if unsafe { el.CurrentIsPassword() }
                 .map(|b| b.as_bool())
-                .unwrap_or(false)
+                .unwrap_or(true)
             {
                 return true;
             }
             if let Ok(mut child) = unsafe { walker.GetFirstChildElement(&el) } {
                 loop {
+                    if visited + queue.len() >= 128 {
+                        return true;
+                    }
                     queue.push_back(child.clone());
                     match unsafe { walker.GetNextSiblingElement(&child) } {
                         Ok(next) => child = next,
@@ -245,14 +254,16 @@ impl UiAutomationBackend {
         let bounding_rect = unsafe { el.CurrentBoundingRectangle() }
             .map(|r| RectI32::new(r.left, r.top, r.right, r.bottom))
             .unwrap_or_default();
-        let enabled = unsafe { el.CurrentIsEnabled() }
-            .map(|b| b.as_bool())
-            .unwrap_or(false);
+        let enabled = unsafe { el.CurrentIsEnabled() }.ok().map(|b| b.as_bool());
         let offscreen = unsafe { el.CurrentIsOffscreen() }
             .map(|b| b.as_bool())
-            .unwrap_or(false);
+            .unwrap_or(true);
 
         let mut supported_patterns = Vec::new();
+        if enabled.is_none() {
+            supported_patterns.push("StateUnavailable".into());
+        }
+        let enabled = enabled.unwrap_or(false);
         let mut value = None;
         let mut toggle_state = None;
 
@@ -265,8 +276,8 @@ impl UiAutomationBackend {
             unsafe { el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
         {
             supported_patterns.push("Value".to_string());
-            if let Ok(v) = unsafe { vp.CurrentValue() } {
-                value = Some(v.to_string());
+            if matches!(unsafe { el.CurrentIsPassword() }, Ok(flag) if !flag.as_bool()) {
+                value = unsafe { vp.CurrentValue() }.ok().map(|v| v.to_string());
             }
         }
         if let Ok(tp) =
@@ -373,6 +384,9 @@ impl UiAutomationBackend {
         })?;
 
         if let Some(path) = element_id.strip_prefix("uia:") {
+            if path.len() > 512 || path.split('.').count() > 65 {
+                return Err(CoreError::TargetMismatch);
+            }
             let mut segments = path.split('.');
             let first = segments.next();
             if first != Some("0") {
@@ -383,12 +397,10 @@ impl UiAutomationBackend {
             }
             let mut current = root;
             for seg in segments {
-                let target_idx: usize = seg.parse().map_err(|_| {
-                    CoreError::BackendExecutionFailed {
-                        backend: "ui_automation".into(),
-                        message: format!("invalid uia path index '{seg}' in '{element_id}'"),
-                    }
-                })?;
+                let target_idx: usize = seg.parse().map_err(|_| CoreError::TargetMismatch)?;
+                if target_idx > 4096 {
+                    return Err(CoreError::TargetMismatch);
+                }
                 let mut child = unsafe { walker.GetFirstChildElement(&current) }.map_err(|_| {
                     CoreError::BackendExecutionFailed {
                         backend: "ui_automation".into(),
@@ -422,13 +434,17 @@ impl UiAutomationBackend {
             });
         };
 
+        if target_val.trim().is_empty() {
+            return Err(CoreError::TargetMismatch);
+        }
+        let mut matched = None;
         let mut queue = std::collections::VecDeque::new();
         queue.push_back(root);
         let mut visited = 0usize;
         while let Some(el) = queue.pop_front() {
             visited += 1;
             if visited > 512 {
-                break;
+                return Err(CoreError::TargetMismatch);
             }
             let candidate = if match_aid {
                 unsafe { el.CurrentAutomationId() }
@@ -439,11 +455,14 @@ impl UiAutomationBackend {
                     .map(|b| b.to_string())
                     .unwrap_or_default()
             };
-            if candidate == target_val {
-                return Ok(el);
+            if candidate == target_val && matched.replace(el.clone()).is_some() {
+                return Err(CoreError::TargetMismatch);
             }
             if let Ok(mut child) = unsafe { walker.GetFirstChildElement(&el) } {
                 loop {
+                    if visited + queue.len() >= 512 {
+                        return Err(CoreError::TargetMismatch);
+                    }
                     queue.push_back(child.clone());
                     match unsafe { walker.GetNextSiblingElement(&child) } {
                         Ok(next) => child = next,
@@ -452,16 +471,17 @@ impl UiAutomationBackend {
                 }
             }
         }
-        Err(CoreError::BackendExecutionFailed {
-            backend: "ui_automation".into(),
-            message: format!("UI element '{element_id}' not found"),
-        })
+        matched.ok_or(CoreError::TargetMismatch)
     }
 }
 
 impl InputBackend for UiAutomationBackend {
     fn kind(&self) -> BackendKind {
         BackendKind::UiAutomation
+    }
+
+    fn supports_action_kind(&self, action: &InputAction) -> bool {
+        action.element_backend() == Some(BackendKind::UiAutomation)
     }
 
     fn capabilities(&self, window: &WindowInfo) -> BackendCapabilities {
@@ -490,6 +510,16 @@ impl InputBackend for UiAutomationBackend {
         window: &WindowInfo,
         action: &InputAction,
     ) -> Result<ExecutionOutcome, CoreError> {
+        self.execute_checked(window, action, &|| Ok(()))
+    }
+
+    fn execute_checked(
+        &self,
+        window: &WindowInfo,
+        action: &InputAction,
+        check: &crunch_mouse_core::DispatchCheck<'_>,
+    ) -> Result<ExecutionOutcome, CoreError> {
+        check()?;
         let InputAction::InvokeElement {
             element_id,
             element_action,
@@ -507,6 +537,27 @@ impl InputBackend for UiAutomationBackend {
         let (_guard, uia) = Self::create_uia()?;
         let el = Self::locate_element(&uia, window, element_id)?;
 
+        if !unsafe { el.CurrentIsEnabled() }.is_ok_and(|v| v.as_bool())
+            || !unsafe { el.CurrentProcessId() }
+                .is_ok_and(|pid| u32::try_from(pid).ok() == Some(window.pid))
+        {
+            return Err(CoreError::TargetMismatch);
+        }
+        if matches!(element_action, ElementAction::Invoke)
+            && (window.class_name.contains("ApplicationFrameWindow")
+                || window.class_name.contains("WinUIDesktopWin32WindowClass")
+                || window
+                    .app_name
+                    .eq_ignore_ascii_case("applicationframehost.exe"))
+        {
+            return Err(CoreError::PermissionDenied {
+                agent_id: "ui_automation".into(),
+                operation: "invoke".into(),
+                reason: "Skipped Invoke to preserve focus / フォーカス維持のため実行を見送りました"
+                    .into(),
+            });
+        }
+        check()?;
         let evidence = match element_action {
             ElementAction::Invoke => {
                 let pat = unsafe {
@@ -516,6 +567,7 @@ impl InputBackend for UiAutomationBackend {
                     backend: "ui_automation".into(),
                     message: format!("element '{element_id}' does not support InvokePattern: {e}"),
                 })?;
+                check()?;
                 unsafe { pat.Invoke() }.map_err(|e| CoreError::BackendExecutionFailed {
                     backend: "ui_automation".into(),
                     message: format!("InvokePattern.Invoke failed: {e}"),
@@ -531,11 +583,17 @@ impl InputBackend for UiAutomationBackend {
                     message: format!("element '{element_id}' does not support ValuePattern: {e}"),
                 })?;
                 let bstr = BSTR::from(value.as_str());
+                check()?;
                 unsafe { pat.SetValue(&bstr) }.map_err(|e| CoreError::BackendExecutionFailed {
                     backend: "ui_automation".into(),
                     message: format!("ValuePattern.SetValue failed: {e}"),
                 })?;
-                let readback = unsafe { pat.CurrentValue() }.map(|b| b.to_string()).ok();
+                let readback = if matches!(unsafe { el.CurrentIsPassword() }, Ok(flag) if !flag.as_bool())
+                {
+                    unsafe { pat.CurrentValue() }.map(|b| b.to_string()).ok()
+                } else {
+                    None
+                };
                 if readback.as_deref() == Some(value.as_str()) {
                     "uia_value_verified_readback".to_string()
                 } else {
@@ -551,12 +609,13 @@ impl InputBackend for UiAutomationBackend {
                     message: format!("element '{element_id}' does not support TogglePattern: {e}"),
                 })?;
                 let before_state = unsafe { pat.CurrentToggleState() }.ok();
+                check()?;
                 unsafe { pat.Toggle() }.map_err(|e| CoreError::BackendExecutionFailed {
                     backend: "ui_automation".into(),
                     message: format!("TogglePattern.Toggle failed: {e}"),
                 })?;
                 let after_state = unsafe { pat.CurrentToggleState() }.ok();
-                if before_state != after_state {
+                if before_state.is_some() && after_state.is_some() && before_state != after_state {
                     "uia_toggle_state_changed".to_string()
                 } else {
                     "uia_toggle_dispatched".to_string()
@@ -572,6 +631,7 @@ impl InputBackend for UiAutomationBackend {
                     backend: "ui_automation".into(),
                     message: format!("ExpandCollapsePattern unavailable: {e}"),
                 })?;
+                check()?;
                 unsafe { pat.Expand() }.map_err(|e| CoreError::BackendExecutionFailed {
                     backend: "ui_automation".into(),
                     message: format!("Expand failed: {e}"),
@@ -588,6 +648,7 @@ impl InputBackend for UiAutomationBackend {
                     backend: "ui_automation".into(),
                     message: format!("ExpandCollapsePattern unavailable: {e}"),
                 })?;
+                check()?;
                 unsafe { pat.Collapse() }.map_err(|e| CoreError::BackendExecutionFailed {
                     backend: "ui_automation".into(),
                     message: format!("Collapse failed: {e}"),
@@ -619,6 +680,7 @@ impl InputBackend for UiAutomationBackend {
                     1 => ScrollAmount_SmallIncrement,
                     _ => ScrollAmount_LargeIncrement,
                 };
+                check()?;
                 unsafe { pat.Scroll(h, v) }.map_err(|e| CoreError::BackendExecutionFailed {
                     backend: "ui_automation".into(),
                     message: format!("Scroll failed: {e}"),
@@ -635,6 +697,7 @@ impl InputBackend for UiAutomationBackend {
                     backend: "ui_automation".into(),
                     message: format!("SelectionItemPattern unavailable: {e}"),
                 })?;
+                check()?;
                 unsafe { pat.Select() }.map_err(|e| CoreError::BackendExecutionFailed {
                     backend: "ui_automation".into(),
                     message: format!("Select failed: {e}"),
@@ -650,8 +713,8 @@ impl InputBackend for UiAutomationBackend {
 
         let focus_warning = if changed_fg {
             Some(format!(
-                "target app '{}' ({}) self-activated and changed foreground focus during UIA {:?}; UWP/XAML apps may force activation on Invoke() and absorb the first inactive click — verify target state before continuing",
-                window.app_name, window.class_name, element_action
+                "target app '{}' ({}) self-activated and changed foreground focus during UIA action; UWP/XAML apps may force activation on Invoke() and absorb the first inactive click — verify target state before continuing",
+                window.app_name, window.class_name
             ))
         } else {
             None

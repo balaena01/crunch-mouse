@@ -13,11 +13,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ChildWindowFromPointEx, EnumChildWindows, IsWindow, PostMessageW, SendMessageTimeoutW,
-    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, SMTO_ABORTIFHUNG, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
-    WM_RBUTTONUP,
+    ChildWindowFromPointEx, EnumChildWindows, GetWindowThreadProcessId, IsChild, IsWindow,
+    PostMessageW, SendMessageTimeoutW, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, SMTO_ABORTIFHUNG,
+    WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
 const MK_LBUTTON: usize = 0x0001;
@@ -33,97 +33,33 @@ use crate::window_discovery::{
     get_foreground_hwnd, get_physical_cursor_pos, get_window_class_name, u64_to_hwnd,
 };
 
-/// Non-interfering Win32 Message input backend (`PostMessageW` / `SendMessageTimeoutW`).
-///
-/// Never calls `SetCursorPos`, `SetForegroundWindow`, `SetFocus`, or `SendInput`.
-#[derive(Debug, Default)]
-pub struct Win32MessageBackend;
+// A child HWND can be reparented or reused between events in a gesture.
+struct MessageTarget {
+    root: HWND,
+    pid: u32,
+}
 
-impl Win32MessageBackend {
-    pub fn new() -> Self {
-        Self
+impl MessageTarget {
+    fn pid_of(hwnd: HWND) -> u32 {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        pid
     }
 
-    /// Resolves the deepest visible child window at `(client_x, client_y)` of `root_hwnd`
-    /// and returns `(target_hwnd, target_client_x, target_client_y, screen_x, screen_y)`.
-    fn resolve_target_at_client_point(
-        root_hwnd: HWND,
-        client_x: i32,
-        client_y: i32,
-    ) -> (HWND, i32, i32, i32, i32) {
-        let mut screen_pt = POINT {
-            x: client_x,
-            y: client_y,
-        };
-        let _ = unsafe { ClientToScreen(root_hwnd, &mut screen_pt) };
-
-        let mut current = root_hwnd;
-        let mut local_pt = POINT {
-            x: client_x,
-            y: client_y,
-        };
-        for _ in 0..16 {
-            let child = unsafe {
-                ChildWindowFromPointEx(current, local_pt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED)
-            };
-            if child.0.is_null() || child == current {
-                break;
-            }
-            let mut next_local = screen_pt;
-            if !unsafe { ScreenToClient(child, &mut next_local) }.as_bool() {
-                break;
-            }
-            current = child;
-            local_pt = next_local;
-        }
-        (current, local_pt.x, local_pt.y, screen_pt.x, screen_pt.y)
-    }
-
-    /// Returns true if the window class represents a standard Win32 `Edit`, `RichEdit*`
-    /// (including Windows 11 Notepad's `RichEditD2DPT`), or `Scintilla` text editor control.
-    fn is_text_edit_class(class_name: &str) -> bool {
-        let cls = class_name.to_ascii_lowercase();
-        cls == "edit" || cls.contains("richedit") || cls.contains("scintilla")
-    }
-
-    /// Finds the best child HWND for `WM_CHAR` / keyboard messages (prefers an `Edit` / `RichEdit` child).
-    fn resolve_text_target(root_hwnd: HWND) -> HWND {
-        let root_class = get_window_class_name(root_hwnd);
-        if Self::is_text_edit_class(&root_class) || root_class.to_ascii_lowercase().contains("edit")
+    fn validate(&self, hwnd: HWND) -> Result<(), CoreError> {
+        if self.pid == 0
+            || Self::pid_of(self.root) != self.pid
+            || (hwnd != self.root
+                && (Self::pid_of(hwnd) != self.pid
+                    || !unsafe { IsChild(self.root, hwnd) }.as_bool()))
         {
-            return root_hwnd;
+            return Err(CoreError::TargetMismatch);
         }
-        let mut children: Vec<HWND> = Vec::new();
-        let ptr = &mut children as *mut Vec<HWND>;
-        unsafe {
-            let _ = EnumChildWindows(root_hwnd, Some(enum_child_proc), LPARAM(ptr as isize));
-        }
-        for child in &children {
-            let cls = get_window_class_name(*child);
-            if Self::is_text_edit_class(&cls) {
-                return *child;
-            }
-        }
-        root_hwnd
+        Ok(())
     }
 
-    #[inline]
-    fn make_lparam(x: i32, y: i32) -> LPARAM {
-        let low = (x as i16) as u16 as usize;
-        let high = ((y as i16) as u16 as usize) << 16;
-        LPARAM((low | high) as isize)
-    }
-
-    #[inline]
-    fn button_messages(button: MouseButton) -> (u32, u32, u32, usize) {
-        match button {
-            MouseButton::Left => (WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, MK_LBUTTON),
-            MouseButton::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDBLCLK, MK_RBUTTON),
-            MouseButton::Middle => (WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MBUTTONDBLCLK, MK_MBUTTON),
-        }
-    }
-
-    fn post(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Result<(), CoreError> {
+    fn post(&self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Result<(), CoreError> {
+        self.validate(hwnd)?;
         unsafe { PostMessageW(hwnd, msg, wparam, lparam) }.map_err(|e| {
             CoreError::BackendExecutionFailed {
                 backend: "win32_message".into(),
@@ -132,7 +68,14 @@ impl Win32MessageBackend {
         })
     }
 
-    fn send_msg_timeout(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<usize> {
+    fn send_msg_timeout(
+        &self,
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<usize> {
+        self.validate(hwnd).ok()?;
         let mut res = 0usize;
         let r = unsafe {
             SendMessageTimeoutW(
@@ -152,8 +95,108 @@ impl Win32MessageBackend {
         }
     }
 
-    fn send_sync_ping(hwnd: HWND) -> bool {
-        Self::send_msg_timeout(hwnd, 0, WPARAM(0), LPARAM(0)).is_some()
+    fn send_sync_ping(&self, hwnd: HWND) -> bool {
+        self.send_msg_timeout(hwnd, 0, WPARAM(0), LPARAM(0))
+            .is_some()
+    }
+}
+
+/// Non-interfering Win32 Message input backend (`PostMessageW` / `SendMessageTimeoutW`).
+///
+/// Never calls `SetCursorPos`, `SetForegroundWindow`, `SetFocus`, or `SendInput`.
+#[derive(Debug, Default)]
+pub struct Win32MessageBackend;
+
+impl Win32MessageBackend {
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// Resolves the deepest visible child window at `(client_x, client_y)` of `root_hwnd`
+    /// and returns `(target_hwnd, target_client_x, target_client_y, screen_x, screen_y)`.
+    fn resolve_target_at_client_point(
+        root_hwnd: HWND,
+        client_x: i32,
+        client_y: i32,
+    ) -> Result<(HWND, i32, i32, i32, i32), CoreError> {
+        let mut screen_pt = POINT {
+            x: client_x,
+            y: client_y,
+        };
+        if !unsafe { ClientToScreen(root_hwnd, &mut screen_pt) }.as_bool() {
+            return Err(CoreError::TargetMismatch);
+        }
+
+        let mut current = root_hwnd;
+        let mut local_pt = POINT {
+            x: client_x,
+            y: client_y,
+        };
+        for _ in 0..16 {
+            let child = unsafe {
+                ChildWindowFromPointEx(current, local_pt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED)
+            };
+            if child.0.is_null() || child == current {
+                break;
+            }
+            let mut next_local = screen_pt;
+            if !unsafe { ScreenToClient(child, &mut next_local) }.as_bool() {
+                return Err(CoreError::TargetMismatch);
+            }
+            current = child;
+            local_pt = next_local;
+        }
+        Ok((current, local_pt.x, local_pt.y, screen_pt.x, screen_pt.y))
+    }
+
+    /// Returns true if the window class represents a standard Win32 `Edit`, `RichEdit*`
+    /// (including Windows 11 Notepad's `RichEditD2DPT`), or `Scintilla` text editor control.
+    fn is_text_edit_class(class_name: &str) -> bool {
+        let cls = class_name.to_ascii_lowercase();
+        cls == "edit" || cls.contains("richedit") || cls.contains("scintilla")
+    }
+
+    /// Finds the best child HWND for `WM_CHAR` / keyboard messages (prefers an `Edit` / `RichEdit` child).
+    fn resolve_text_target(root_hwnd: HWND) -> Result<HWND, CoreError> {
+        let root_class = get_window_class_name(root_hwnd);
+        if Self::is_text_edit_class(&root_class) || root_class.to_ascii_lowercase().contains("edit")
+        {
+            return Ok(root_hwnd);
+        }
+        let mut children: Vec<HWND> = Vec::new();
+        let ptr = &mut children as *mut Vec<HWND>;
+        unsafe {
+            let _ = EnumChildWindows(root_hwnd, Some(enum_child_proc), LPARAM(ptr as isize));
+        }
+        let mut editors = children
+            .into_iter()
+            .filter(|&child| Self::is_text_edit_class(&get_window_class_name(child)));
+        let target = editors.next().unwrap_or(root_hwnd);
+        if editors.next().is_some() {
+            return Err(CoreError::TargetMismatch);
+        }
+        Ok(target)
+    }
+
+    #[inline]
+    fn make_lparam(x: i32, y: i32) -> Result<LPARAM, CoreError> {
+        if i16::try_from(x).is_err() || i16::try_from(y).is_err() {
+            return Err(CoreError::InvalidCoordinate {
+                reason: "Message coordinates exceed the signed 16-bit range / 座標がメッセージの表現範囲を超えています".into(),
+            });
+        }
+        let low = (x as i16) as u16 as usize;
+        let high = ((y as i16) as u16 as usize) << 16;
+        Ok(LPARAM((low | high) as isize))
+    }
+
+    #[inline]
+    fn button_messages(button: MouseButton) -> (u32, u32, u32, usize) {
+        match button {
+            MouseButton::Left => (WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, MK_LBUTTON),
+            MouseButton::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDBLCLK, MK_RBUTTON),
+            MouseButton::Middle => (WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MBUTTONDBLCLK, MK_MBUTTON),
+        }
     }
 
     fn key_lparam(vk: VIRTUAL_KEY, is_up: bool) -> LPARAM {
@@ -224,19 +267,50 @@ impl Win32MessageBackend {
         keys: &[String],
     ) {
         let hwnd = u64_to_hwnd(hwnd_raw);
+        Self::release_checked(
+            hwnd_raw,
+            MessageTarget::pid_of(hwnd),
+            client_x,
+            client_y,
+            buttons,
+            keys,
+        );
+    }
+
+    pub(crate) fn release_checked(
+        hwnd_raw: u64,
+        pid: u32,
+        client_x: i32,
+        client_y: i32,
+        buttons: &[MouseButton],
+        keys: &[String],
+    ) {
+        let hwnd = u64_to_hwnd(hwnd_raw);
+        let channel = MessageTarget { root: hwnd, pid };
         if hwnd.0.is_null() || !unsafe { IsWindow(hwnd) }.as_bool() {
             return;
         }
-        let (target, cx, cy, _, _) = Self::resolve_target_at_client_point(hwnd, client_x, client_y);
-        let lp = Self::make_lparam(cx, cy);
-        for &btn in buttons {
-            let (_, up_msg, _, _) = Self::button_messages(btn);
-            let _ = Self::post(target, up_msg, WPARAM(0), lp);
+        if !buttons.is_empty() {
+            if let Ok((target, cx, cy, _, _)) =
+                Self::resolve_target_at_client_point(hwnd, client_x, client_y)
+            {
+                if let Ok(lp) = Self::make_lparam(cx, cy) {
+                    for &btn in buttons {
+                        let (_, up_msg, _, _) = Self::button_messages(btn);
+                        let _ = channel.post(target, up_msg, WPARAM(0), lp);
+                    }
+                }
+            }
         }
-        let key_target = Self::resolve_text_target(hwnd);
+        if keys.is_empty() {
+            return;
+        }
+        let Ok(key_target) = Self::resolve_text_target(hwnd) else {
+            return;
+        };
         for k in keys {
             if let Some(vk) = Self::parse_virtual_key(k) {
-                let _ = Self::post(
+                let _ = channel.post(
                     key_target,
                     WM_KEYUP,
                     WPARAM(usize::from(vk.0)),
@@ -297,6 +371,16 @@ impl InputBackend for Win32MessageBackend {
         window: &WindowInfo,
         action: &InputAction,
     ) -> Result<ExecutionOutcome, CoreError> {
+        self.execute_checked(window, action, &|| Ok(()))
+    }
+
+    fn execute_checked(
+        &self,
+        window: &WindowInfo,
+        action: &InputAction,
+        check: &crunch_mouse_core::DispatchCheck<'_>,
+    ) -> Result<ExecutionOutcome, CoreError> {
+        check()?;
         let start = Instant::now();
         let hwnd = u64_to_hwnd(window.hwnd);
         if hwnd.0.is_null() || !unsafe { IsWindow(hwnd) }.as_bool() {
@@ -305,6 +389,15 @@ impl InputBackend for Win32MessageBackend {
             });
         }
 
+        let channel = MessageTarget {
+            root: hwnd,
+            pid: window.pid,
+        };
+        let check = || {
+            check()?;
+            channel.validate(hwnd)
+        };
+        check()?;
         let before_cursor = get_physical_cursor_pos();
         let before_fg = get_foreground_hwnd();
 
@@ -312,45 +405,49 @@ impl InputBackend for Win32MessageBackend {
 
         let dispatched = match action {
             InputAction::Move { x, y } => {
-                let (target, cx, cy, _, _) = Self::resolve_target_at_client_point(hwnd, *x, *y);
-                Self::post(target, WM_MOUSEMOVE, WPARAM(0), Self::make_lparam(cx, cy))?;
+                let (target, cx, cy, _, _) = Self::resolve_target_at_client_point(hwnd, *x, *y)?;
+                channel.post(target, WM_MOUSEMOVE, WPARAM(0), Self::make_lparam(cx, cy)?)?;
                 true
             }
             InputAction::Click { x, y, button } => {
-                let (target, cx, cy, _, _) = Self::resolve_target_at_client_point(hwnd, *x, *y);
-                let lp = Self::make_lparam(cx, cy);
+                let (target, cx, cy, _, _) = Self::resolve_target_at_client_point(hwnd, *x, *y)?;
+                let lp = Self::make_lparam(cx, cy)?;
                 let (down, up, _, mk) = Self::button_messages(*button);
-                Self::post(target, WM_MOUSEMOVE, WPARAM(0), lp)?;
-                Self::post(target, down, WPARAM(mk), lp)?;
-                Self::post(target, up, WPARAM(0), lp)?;
-                let _ = Self::send_sync_ping(target);
+                channel.post(target, WM_MOUSEMOVE, WPARAM(0), lp)?;
+                check()?;
+                channel.post(target, down, WPARAM(mk), lp)?;
+                channel.post(target, up, WPARAM(0), lp)?;
+                let _ = channel.send_sync_ping(target);
                 true
             }
             InputAction::DoubleClick { x, y, button } => {
-                let (target, cx, cy, _, _) = Self::resolve_target_at_client_point(hwnd, *x, *y);
-                let lp = Self::make_lparam(cx, cy);
+                let (target, cx, cy, _, _) = Self::resolve_target_at_client_point(hwnd, *x, *y)?;
+                let lp = Self::make_lparam(cx, cy)?;
                 let (down, up, dbl, mk) = Self::button_messages(*button);
-                Self::post(target, WM_MOUSEMOVE, WPARAM(0), lp)?;
-                Self::post(target, down, WPARAM(mk), lp)?;
-                Self::post(target, up, WPARAM(0), lp)?;
-                Self::post(target, dbl, WPARAM(mk), lp)?;
-                Self::post(target, up, WPARAM(0), lp)?;
-                let _ = Self::send_sync_ping(target);
+                channel.post(target, WM_MOUSEMOVE, WPARAM(0), lp)?;
+                check()?;
+                channel.post(target, down, WPARAM(mk), lp)?;
+                channel.post(target, up, WPARAM(0), lp)?;
+                check()?;
+                channel.post(target, dbl, WPARAM(mk), lp)?;
+                channel.post(target, up, WPARAM(0), lp)?;
+                let _ = channel.send_sync_ping(target);
                 true
             }
             InputAction::MouseDown { x, y, button } => {
-                let (target, cx, cy, _, _) = Self::resolve_target_at_client_point(hwnd, *x, *y);
-                let lp = Self::make_lparam(cx, cy);
+                let (target, cx, cy, _, _) = Self::resolve_target_at_client_point(hwnd, *x, *y)?;
+                let lp = Self::make_lparam(cx, cy)?;
                 let (down, _, _, mk) = Self::button_messages(*button);
-                Self::post(target, WM_MOUSEMOVE, WPARAM(0), lp)?;
-                Self::post(target, down, WPARAM(mk), lp)?;
+                channel.post(target, WM_MOUSEMOVE, WPARAM(0), lp)?;
+                check()?;
+                channel.post(target, down, WPARAM(mk), lp)?;
                 true
             }
             InputAction::MouseUp { x, y, button } => {
-                let (target, cx, cy, _, _) = Self::resolve_target_at_client_point(hwnd, *x, *y);
-                let lp = Self::make_lparam(cx, cy);
+                let (target, cx, cy, _, _) = Self::resolve_target_at_client_point(hwnd, *x, *y)?;
+                let lp = Self::make_lparam(cx, cy)?;
                 let (_, up, _, _) = Self::button_messages(*button);
-                Self::post(target, up, WPARAM(0), lp)?;
+                channel.post(target, up, WPARAM(0), lp)?;
                 true
             }
             InputAction::Drag {
@@ -363,42 +460,39 @@ impl InputBackend for Win32MessageBackend {
             } => {
                 let steps = (*steps).clamp(2, 60);
                 let (target, start_cx, start_cy, _, _) =
-                    Self::resolve_target_at_client_point(hwnd, *from_x, *from_y);
+                    Self::resolve_target_at_client_point(hwnd, *from_x, *from_y)?;
                 let dx = *to_x - *from_x;
                 let dy = *to_y - *from_y;
+                Self::make_lparam(start_cx.saturating_add(dx), start_cy.saturating_add(dy))?;
                 let (down, up, _, mk) = Self::button_messages(*button);
 
-                Self::post(
+                channel.post(
                     target,
                     WM_MOUSEMOVE,
                     WPARAM(0),
-                    Self::make_lparam(start_cx, start_cy),
+                    Self::make_lparam(start_cx, start_cy)?,
                 )?;
-                Self::post(
+                check()?;
+                channel.post(
                     target,
                     down,
                     WPARAM(mk),
-                    Self::make_lparam(start_cx, start_cy),
+                    Self::make_lparam(start_cx, start_cy)?,
                 )?;
-                for step in 1..=steps {
+                let mut last = Self::make_lparam(start_cx, start_cy)?;
+                let motion = (1..=steps).try_for_each(|step| {
+                    check()?;
                     let frac = f64::from(step) / f64::from(steps);
                     let cur_x = start_cx + (f64::from(dx) * frac).round() as i32;
                     let cur_y = start_cy + (f64::from(dy) * frac).round() as i32;
-                    Self::post(
-                        target,
-                        WM_MOUSEMOVE,
-                        WPARAM(mk),
-                        Self::make_lparam(cur_x, cur_y),
-                    )?;
+                    let lp = Self::make_lparam(cur_x, cur_y)?;
+                    channel.post(target, WM_MOUSEMOVE, WPARAM(mk), lp)?;
+                    last = lp;
                     std::thread::sleep(Duration::from_millis(2));
-                }
-                Self::post(
-                    target,
-                    up,
-                    WPARAM(0),
-                    Self::make_lparam(start_cx + dx, start_cy + dy),
-                )?;
-                let _ = Self::send_sync_ping(target);
+                    Ok(())
+                });
+                motion.and(channel.post(target, up, WPARAM(0), last))?;
+                let _ = channel.send_sync_ping(target);
                 true
             }
             InputAction::Scroll {
@@ -407,27 +501,35 @@ impl InputBackend for Win32MessageBackend {
                 delta_x,
                 delta_y,
             } => {
-                let (target, _, _, sx, sy) = Self::resolve_target_at_client_point(hwnd, *x, *y);
-                let lp = Self::make_lparam(sx, sy);
+                let (target, _, _, sx, sy) = Self::resolve_target_at_client_point(hwnd, *x, *y)?;
+                let lp = Self::make_lparam(sx, sy)?;
                 if *delta_y != 0 {
-                    let wp = WPARAM(((((*delta_y).clamp(-32768, 32767) as i16) as u16) as usize) << 16);
-                    Self::post(target, WM_MOUSEWHEEL, wp, lp)?;
+                    let wp =
+                        WPARAM(((((*delta_y).clamp(-32768, 32767) as i16) as u16) as usize) << 16);
+                    channel.post(target, WM_MOUSEWHEEL, wp, lp)?;
                 }
                 if *delta_x != 0 {
-                    let wp = WPARAM(((((*delta_x).clamp(-32768, 32767) as i16) as u16) as usize) << 16);
-                    Self::post(target, WM_MOUSEHWHEEL, wp, lp)?;
+                    check()?;
+                    let wp =
+                        WPARAM(((((*delta_x).clamp(-32768, 32767) as i16) as u16) as usize) << 16);
+                    channel.post(target, WM_MOUSEHWHEEL, wp, lp)?;
                 }
-                let _ = Self::send_sync_ping(target);
+                let _ = channel.send_sync_ping(target);
                 true
             }
             InputAction::TypeText { text, .. } => {
-                let target = Self::resolve_text_target(hwnd);
+                let target = Self::resolve_text_target(hwnd)?;
+                channel.validate(target)?;
+                check()?;
                 // Convert \r\n, \n, \r into VK_RETURN and \t into VK_TAB so Edit / RichEditD2DPT
                 // controls reliably insert newlines & tabs while keeping all UTF-16 BMP & surrogate pairs intact.
                 let units: Vec<u16> = text.encode_utf16().collect();
                 let mut i = 0usize;
                 while i < units.len() {
                     let cu = units[i];
+                    if !(0xdc00..=0xdfff).contains(&cu) {
+                        check()?;
+                    }
                     if cu == u16::from(b'\r') || cu == u16::from(b'\n') {
                         if cu == u16::from(b'\r')
                             && i + 1 < units.len()
@@ -435,13 +537,13 @@ impl InputBackend for Win32MessageBackend {
                         {
                             i += 1;
                         }
-                        Self::post(
+                        channel.post(
                             target,
                             WM_KEYDOWN,
                             WPARAM(usize::from(VK_RETURN.0)),
                             Self::key_lparam(VK_RETURN, false),
                         )?;
-                        Self::post(
+                        channel.post(
                             target,
                             WM_KEYUP,
                             WPARAM(usize::from(VK_RETURN.0)),
@@ -450,32 +552,34 @@ impl InputBackend for Win32MessageBackend {
                         // Allow the target message loop to run TranslateMessage(VK_RETURN) -> WM_CHAR('\r')
                         // before subsequent WM_CHAR messages are queued behind it.
                         std::thread::sleep(Duration::from_millis(15));
-                        let _ = Self::send_sync_ping(target);
+                        let _ = channel.send_sync_ping(target);
                     } else if cu == u16::from(b'\t') {
-                        Self::post(
+                        channel.post(
                             target,
                             WM_KEYDOWN,
                             WPARAM(usize::from(VK_TAB.0)),
                             Self::key_lparam(VK_TAB, false),
                         )?;
-                        Self::post(
+                        channel.post(
                             target,
                             WM_KEYUP,
                             WPARAM(usize::from(VK_TAB.0)),
                             Self::key_lparam(VK_TAB, true),
                         )?;
                         std::thread::sleep(Duration::from_millis(15));
-                        let _ = Self::send_sync_ping(target);
+                        let _ = channel.send_sync_ping(target);
                     } else {
-                        Self::post(target, WM_CHAR, WPARAM(usize::from(cu)), LPARAM(1))?;
+                        channel.post(target, WM_CHAR, WPARAM(usize::from(cu)), LPARAM(1))?;
                     }
                     i += 1;
                 }
-                let _ = Self::send_sync_ping(target);
+                let _ = channel.send_sync_ping(target);
                 true
             }
             InputAction::PressKey { key, modifiers } => {
-                let target = Self::resolve_text_target(hwnd);
+                let target = Self::resolve_text_target(hwnd)?;
+                channel.validate(target)?;
+                check()?;
                 let main_vk = Self::parse_virtual_key(key).ok_or_else(|| {
                     CoreError::BackendExecutionFailed {
                         backend: "win32_message".into(),
@@ -498,30 +602,53 @@ impl InputBackend for Win32MessageBackend {
                 let is_ctrl_only = !mod_vks.is_empty() && mod_vks.iter().all(|v| *v == VK_CONTROL);
                 let has_ctrl = mod_vks.contains(&VK_CONTROL);
 
+                let post_chord = || {
+                    crunch_mouse_core::backend::dispatch_chord(
+                        &mod_vks,
+                        main_vk,
+                        &check,
+                        |down, vk| {
+                            channel.post(
+                                target,
+                                if down { WM_KEYDOWN } else { WM_KEYUP },
+                                WPARAM(usize::from(vk.0)),
+                                Self::key_lparam(vk, !down),
+                            )
+                        },
+                    )
+                };
+
                 if is_edit && is_ctrl_only {
                     match main_vk.0 as u8 {
                         b'A' => {
-                            let ok = Self::send_msg_timeout(
-                                target,
-                                EM_SETSEL,
-                                WPARAM(0),
-                                LPARAM(-1),
-                            )
-                            .is_some();
-                            custom_verification = Some(if ok {
-                                VerificationStatus::Verified {
-                                    evidence: "win32_edit_em_setsel_all".into(),
+                            let ok = channel
+                                .send_msg_timeout(target, EM_SETSEL, WPARAM(0), LPARAM(-1))
+                                .is_some();
+                            if !ok {
+                                return Err(CoreError::DeliveryUncertain {
+                                    backend: "win32_message".into(),
+                                });
+                            }
+                            // EM_GETSEL returns packed offsets, or -1 if either offset exceeds 16 bits.
+                            let length =
+                                channel.send_msg_timeout(target, 0x000E, WPARAM(0), LPARAM(0));
+                            let range =
+                                channel.send_msg_timeout(target, 0x00B0, WPARAM(0), LPARAM(0));
+                            custom_verification = Some(match (length, range) {
+                                (Some(n), Some(r)) if n <= 65535 && r == (n << 16) => {
+                                    VerificationStatus::Verified {
+                                        evidence: "win32_edit_em_setsel_all".into(),
+                                    }
                                 }
-                            } else {
-                                VerificationStatus::Unverified {
-                                    reason: "EM_SETSEL(0, -1) timed out on edit control".into(),
-                                }
+                                _ => VerificationStatus::Unverified {
+                                    reason: "Selection requested / 全選択を要求しました".into(),
+                                },
                             });
-                            ok
+                            true
                         }
                         b'Z' => {
                             let res =
-                                Self::send_msg_timeout(target, WM_UNDO, WPARAM(0), LPARAM(0));
+                                channel.send_msg_timeout(target, WM_UNDO, WPARAM(0), LPARAM(0));
                             custom_verification = Some(match res {
                                 Some(v) if v != 0 => VerificationStatus::Verified {
                                     evidence: "win32_edit_wm_undo".into(),
@@ -529,15 +656,15 @@ impl InputBackend for Win32MessageBackend {
                                 Some(_) => VerificationStatus::Unverified {
                                     reason: "WM_UNDO delivered to edit control (nothing to undo or ignored)".into(),
                                 },
-                                None => VerificationStatus::Unverified {
-                                    reason: "WM_UNDO timed out on edit control".into(),
-                                },
+                                None => return Err(CoreError::DeliveryUncertain {
+                                    backend: "win32_message".into(),
+                                }),
                             });
                             res.is_some()
                         }
                         b'Y' => {
                             let res =
-                                Self::send_msg_timeout(target, EM_REDO, WPARAM(0), LPARAM(0));
+                                channel.send_msg_timeout(target, EM_REDO, WPARAM(0), LPARAM(0));
                             custom_verification = Some(match res {
                                 Some(v) if v != 0 => VerificationStatus::Verified {
                                     evidence: "win32_richedit_em_redo".into(),
@@ -545,9 +672,9 @@ impl InputBackend for Win32MessageBackend {
                                 Some(_) => VerificationStatus::Unverified {
                                     reason: "EM_REDO delivered to edit control (RichEdit only; nothing to redo or unsupported on standard Edit)".into(),
                                 },
-                                None => VerificationStatus::Unverified {
-                                    reason: "EM_REDO timed out on edit control".into(),
-                                },
+                                None => return Err(CoreError::DeliveryUncertain {
+                                    backend: "win32_message".into(),
+                                }),
                             });
                             res.is_some()
                         }
@@ -576,35 +703,8 @@ impl InputBackend for Win32MessageBackend {
                             false
                         }
                         _ => {
-                            for vk in &mod_vks {
-                                Self::post(
-                                    target,
-                                    WM_KEYDOWN,
-                                    WPARAM(usize::from(vk.0)),
-                                    Self::key_lparam(*vk, false),
-                                )?;
-                            }
-                            Self::post(
-                                target,
-                                WM_KEYDOWN,
-                                WPARAM(usize::from(main_vk.0)),
-                                Self::key_lparam(main_vk, false),
-                            )?;
-                            Self::post(
-                                target,
-                                WM_KEYUP,
-                                WPARAM(usize::from(main_vk.0)),
-                                Self::key_lparam(main_vk, true),
-                            )?;
-                            for vk in mod_vks.iter().rev() {
-                                Self::post(
-                                    target,
-                                    WM_KEYUP,
-                                    WPARAM(usize::from(vk.0)),
-                                    Self::key_lparam(*vk, true),
-                                )?;
-                            }
-                            let _ = Self::send_sync_ping(target);
+                            post_chord()?;
+                            let _ = channel.send_sync_ping(target);
                             true
                         }
                     }
@@ -619,47 +719,22 @@ impl InputBackend for Win32MessageBackend {
                     });
                     false
                 } else {
-                    for vk in &mod_vks {
-                        Self::post(
-                            target,
-                            WM_KEYDOWN,
-                            WPARAM(usize::from(vk.0)),
-                            Self::key_lparam(*vk, false),
-                        )?;
-                    }
-                    Self::post(
-                        target,
-                        WM_KEYDOWN,
-                        WPARAM(usize::from(main_vk.0)),
-                        Self::key_lparam(main_vk, false),
-                    )?;
-                    Self::post(
-                        target,
-                        WM_KEYUP,
-                        WPARAM(usize::from(main_vk.0)),
-                        Self::key_lparam(main_vk, true),
-                    )?;
-                    for vk in mod_vks.iter().rev() {
-                        Self::post(
-                            target,
-                            WM_KEYUP,
-                            WPARAM(usize::from(vk.0)),
-                            Self::key_lparam(*vk, true),
-                        )?;
-                    }
-                    let _ = Self::send_sync_ping(target);
+                    post_chord()?;
+                    let _ = channel.send_sync_ping(target);
                     true
                 }
             }
             InputAction::KeyDown { key } => {
-                let target = Self::resolve_text_target(hwnd);
+                let target = Self::resolve_text_target(hwnd)?;
+                channel.validate(target)?;
+                check()?;
                 let vk = Self::parse_virtual_key(key).ok_or_else(|| {
                     CoreError::BackendExecutionFailed {
                         backend: "win32_message".into(),
                         message: format!("unknown key '{key}'"),
                     }
                 })?;
-                Self::post(
+                channel.post(
                     target,
                     WM_KEYDOWN,
                     WPARAM(usize::from(vk.0)),
@@ -668,14 +743,16 @@ impl InputBackend for Win32MessageBackend {
                 true
             }
             InputAction::KeyUp { key } => {
-                let target = Self::resolve_text_target(hwnd);
+                let target = Self::resolve_text_target(hwnd)?;
+                channel.validate(target)?;
+                check()?;
                 let vk = Self::parse_virtual_key(key).ok_or_else(|| {
                     CoreError::BackendExecutionFailed {
                         backend: "win32_message".into(),
                         message: format!("unknown key '{key}'"),
                     }
                 })?;
-                Self::post(
+                channel.post(
                     target,
                     WM_KEYUP,
                     WPARAM(usize::from(vk.0)),
@@ -719,4 +796,17 @@ unsafe extern "system" fn enum_child_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let list = &mut *(lparam.0 as *mut Vec<HWND>);
     list.push(hwnd);
     BOOL(1)
+}
+
+#[cfg(test)]
+#[test]
+fn win32_message_coordinates_cannot_wrap_to_a_different_point() {
+    for (x, y) in [(-32768, 32767), (0, 0), (32767, -32768)] {
+        let packed = Win32MessageBackend::make_lparam(x, y).unwrap().0;
+        assert_eq!(packed as i16 as i32, x);
+        assert_eq!((packed >> 16) as i16 as i32, y);
+    }
+    for (x, y) in [(32768, 0), (0, -32769), (i32::MAX, i32::MIN)] {
+        assert!(Win32MessageBackend::make_lparam(x, y).is_err());
+    }
 }

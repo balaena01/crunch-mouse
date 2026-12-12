@@ -29,9 +29,13 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: aarch64-pc-windows-msvc
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+
+      - name: Check CLI and platform crates for aarch64-pc-windows-msvc (compile only)
+        run: cargo check --locked --target aarch64-pc-windows-msvc -p crunch-mouse-cli --bin crunch-mouse
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -51,9 +55,22 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: aarch64-unknown-linux-gnu
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+
+      - name: Check CLI and platform crates for aarch64-unknown-linux-gnu (compile only)
+        run: cargo check --locked --target aarch64-unknown-linux-gnu -p crunch-mouse-cli --bin crunch-mouse
+
+      - name: Require the isolated X11 fixture
+        shell: bash
+        run: |
+          if ! command -v Xvfb >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends xvfb
+          fi
+          command -v Xvfb
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -73,9 +90,13 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: x86_64-apple-darwin
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+
+      - name: Check CLI and platform crates for x86_64-apple-darwin (compile only)
+        run: cargo check --locked --target x86_64-apple-darwin -p crunch-mouse-cli --bin crunch-mouse
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

@@ -222,6 +222,8 @@ pub struct EngineState {
     window_owners: HashMap<WindowId, String>,
     resources: ResourceManager,
     paused_agents: HashSet<String>,
+    stop_generation: u64,
+    interruptions: HashMap<String, u64>,
     human_preemption: HumanPreemptionTracker,
     dialog_policy: DialogInheritancePolicy,
     agent_last_seen_ms: HashMap<String, u64>,
@@ -251,6 +253,8 @@ impl EngineState {
             window_owners: HashMap::new(),
             resources: ResourceManager::new(),
             paused_agents: HashSet::new(),
+            stop_generation: 0,
+            interruptions: HashMap::new(),
             human_preemption: HumanPreemptionTracker::default(),
             dialog_policy: DialogInheritancePolicy::default(),
             agent_last_seen_ms: HashMap::new(),
@@ -435,6 +439,48 @@ impl EngineState {
         Ok(cursor.clone())
     }
 
+    /// A typed window grant and a normal acquisition must respect the same process owner.
+    pub fn check_process_scope(
+        &self,
+        agent_id: &str,
+        resource: &ResourceKind,
+        mode: LockMode,
+    ) -> Result<(), CoreError> {
+        if mode != LockMode::ExclusiveWrite {
+            return Ok(());
+        }
+        let conflict = match resource {
+            ResourceKind::Window { window_id } | ResourceKind::UiElement { window_id, .. } => {
+                self.resources.conflicting_process_holder(agent_id, window_id.pid)
+            }
+            ResourceKind::Process { pid } => self.window_owners.iter()
+                .find(|(wid, owner)| wid.pid == *pid && owner.as_str() != agent_id)
+                .map(|(_, owner)| owner.clone()),
+            _ => None,
+        };
+        if let Some(holder) = conflict {
+            return Err(CoreError::ResourceLocked {
+                resource: resource.canonical(),
+                holders: holder,
+                requested_mode: "exclusive_write".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Explain a kernel rejection without mutating an existing lock or cursor binding.
+    pub fn check_resource(
+        &self,
+        agent_id: &str,
+        resource: &ResourceKind,
+        mode: LockMode,
+    ) -> Result<(), CoreError> {
+        self.check_agent_not_paused_or_stopped(agent_id)?;
+        self.check_process_scope(agent_id, resource, mode)?;
+        self.resources
+            .check_acquire(agent_id, resource, mode, self.mode)
+    }
+
     /// Acquires a typed operation resource with `SharedRead` or `ExclusiveWrite` (FR-016 / FR-017).
     pub fn acquire_resource(
         &mut self,
@@ -442,7 +488,8 @@ impl EngineState {
         resource: ResourceKind,
         lock_mode: LockMode,
     ) -> Result<LockGrant, CoreError> {
-        self.ensure_not_stopped()?;
+        self.check_agent_not_paused_or_stopped(agent_id)?;
+        self.check_process_scope(agent_id, &resource, lock_mode)?;
         self.touch_agent(agent_id);
         let res = self.resources.acquire(
             agent_id,
@@ -499,6 +546,7 @@ impl EngineState {
             if let ResourceKind::Window { window_id } = resource {
                 if self.window_owners.get(window_id).map(String::as_str) == Some(agent_id) {
                     self.window_owners.remove(window_id);
+                    self.snapshots.retain(|_, s| s.window_id != *window_id);
                 }
             }
             self.push_event(EngineEvent::ResourceReleased {
@@ -551,6 +599,11 @@ impl EngineState {
 
         if let Some(cid) = cursor_id {
             let cursor = self.get_cursor_checked(cid, agent_id)?;
+            if cursor.target_window != Some(window.window_id)
+                && (!cursor.held_keys.is_empty() || !cursor.buttons.pressed_buttons().is_empty())
+            {
+                return Err(CoreError::TargetMismatch);
+            }
             if !cursor.permissions.allows_app(&window.app_name) {
                 self.push_event(EngineEvent::SecurityDenied {
                     agent_id: agent_id.to_string(),
@@ -596,6 +649,14 @@ impl EngineState {
         let win_res = ResourceKind::Window {
             window_id: window.window_id,
         };
+        // Preflight the second grant before upgrading or replacing an existing window lock.
+        if lock_process {
+            self.check_resource(
+                agent_id,
+                &ResourceKind::Process { pid: window.pid },
+                LockMode::ExclusiveWrite,
+            )?;
+        }
         let now = Self::now_ms();
         self.resources
             .acquire(agent_id, win_res.clone(), LockMode::ExclusiveWrite, self.mode, now)?;
@@ -685,6 +746,7 @@ impl EngineState {
         match self.window_owners.get(&window_id) {
             Some(owner) if owner == agent_id => {
                 self.window_owners.remove(&window_id);
+                self.snapshots.retain(|_, s| s.window_id != window_id);
                 let win_res = ResourceKind::Window { window_id };
                 let _ = self.resources.release(agent_id, &win_res);
                 for cursor in self.cursors.values_mut() {
@@ -714,6 +776,48 @@ impl EngineState {
         }
     }
 
+    /// Validate the proposed cursor and permissions before changing an existing task or grant.
+    pub fn check_assignment_cursor(
+        &self,
+        agent_id: &str,
+        window: &WindowInfo,
+        permissions: Option<&AgentPermissions>,
+        auto_create_cursor: bool,
+    ) -> Result<Option<String>, CoreError> {
+        self.check_agent_not_paused_or_stopped(agent_id)?;
+        self.check_process_scope(
+            agent_id,
+            &ResourceKind::Window {
+                window_id: window.window_id,
+            },
+            LockMode::ExclusiveWrite,
+        )?;
+        let cursor = self.cursors.values().find(|c| {
+            c.agent_id == agent_id
+                && c.held_keys.is_empty()
+                && c.buttons.pressed_buttons().is_empty()
+        });
+        if cursor.is_none() && !auto_create_cursor {
+            return Err(CoreError::CursorNotFound {
+                cursor_id: format!("no cursor registered for agent '{agent_id}'"),
+            });
+        }
+        let permits = |p: &AgentPermissions| {
+            p.allows_app(&window.app_name) && p.allows_window(window.window_id)
+        };
+        if !permissions
+            .or_else(|| cursor.map(|c| &c.permissions))
+            .map_or_else(|| permits(&AgentPermissions::default()), permits)
+        {
+            return Err(CoreError::PermissionDenied {
+                agent_id: agent_id.into(),
+                operation: "assign_window".into(),
+                reason: "Target not permitted / この対象への割り当ては許可されていません".into(),
+            });
+        }
+        Ok(cursor.map(|c| c.cursor_id.clone()))
+    }
+
     /// GM/coordinator window assignment (Phase 3): binds a window exclusively to `agent_id`,
     /// sets task & optional character branding, and auto-creates a cursor if requested.
     #[allow(clippy::too_many_arguments)]
@@ -727,14 +831,14 @@ impl EngineState {
         color: Option<CursorColor>,
         auto_create_cursor: bool,
     ) -> Result<VirtualCursor, CoreError> {
-        self.ensure_not_stopped()?;
-        self.touch_agent(agent_id);
-
-        let existing_cid = self
-            .cursors
-            .values()
-            .find(|c| c.agent_id == agent_id)
-            .map(|c| c.cursor_id.clone());
+        let existing_cid = self.check_assignment_cursor(
+            agent_id,
+            window,
+            permissions.as_ref(),
+            auto_create_cursor,
+        )?;
+        // Only change the cursor profile after the lock has been granted.
+        self.acquire_window(agent_id, window, None)?;
 
         let cursor_id = match existing_cid {
             Some(cid) => {
@@ -754,7 +858,7 @@ impl EngineState {
                 }
                 cid
             }
-            None if auto_create_cursor => {
+            None => {
                 let c = self.create_cursor_with_profile(
                     agent_id,
                     color,
@@ -765,15 +869,10 @@ impl EngineState {
                 )?;
                 c.cursor_id
             }
-            None => {
-                return Err(CoreError::CursorNotFound {
-                    cursor_id: format!("no cursor registered for agent '{agent_id}'"),
-                });
-            }
         };
 
-        self.acquire_window(agent_id, window, Some(&cursor_id))?;
         if let Some(cur) = self.cursors.get_mut(&cursor_id) {
+            cur.target_window = Some(window.window_id);
             cur.position = window_center_point(window);
             cur.visible = true;
         }
@@ -875,6 +974,7 @@ impl EngineState {
             });
         }
 
+        let recipient = self.check_assignment_cursor(to_agent_id, window, None, true)?;
         // 1. Collect & clear any held buttons/keys/drags on from_agent's cursors targeting this window.
         let mut releases = Vec::new();
         let mut last_pos = window_center_point(window);
@@ -905,12 +1005,7 @@ impl EngineState {
         }
 
         // 2. Ensure target agent has a cursor (reuse existing or auto-create).
-        let to_cursor_id = match self
-            .cursors
-            .values()
-            .find(|c| c.agent_id == to_agent_id)
-            .map(|c| c.cursor_id.clone())
-        {
+        let to_cursor_id = match recipient {
             Some(cid) => {
                 if let Some(cur) = self.cursors.get_mut(&cid) {
                     if to_task_id.is_some() {
@@ -966,6 +1061,8 @@ impl EngineState {
         )?;
         self.window_owners
             .insert(window.window_id, to_agent_id.to_string());
+        self.snapshots
+            .retain(|_, s| s.window_id != window.window_id);
         self.touch_agent(to_agent_id);
 
         self.push_event(EngineEvent::ResourceReleased {
@@ -1078,6 +1175,48 @@ impl EngineState {
             .any(|c| c.agent_id == agent_id && c.status == CursorStatus::Stopped)
     }
 
+    /// A resume permits a new action. It must never resume an interrupted send.
+    pub fn interruption_generation(&self, agent_id: &str) -> (u64, u64) {
+        (
+            self.stop_generation,
+            self.interruptions.get(agent_id).copied().unwrap_or(0),
+        )
+    }
+
+    fn interrupt(&mut self, agent_id: &str) {
+        let n = self.interruptions.entry(agent_id.into()).or_default();
+        *n = n.wrapping_add(1);
+    }
+
+    pub fn take_held_inputs(
+        &mut self,
+        agent_id: &str,
+        window: Option<WindowId>,
+    ) -> Vec<HeldInputRelease> {
+        let mut releases = Vec::new();
+        for cursor in self
+            .cursors
+            .values_mut()
+            .filter(|c| c.agent_id == agent_id && (window.is_none() || c.target_window == window))
+        {
+            let pressed_buttons = cursor.buttons.pressed_buttons();
+            let held_keys = std::mem::take(&mut cursor.held_keys);
+            cursor.buttons.clear();
+            cursor.dragging = None;
+            if !pressed_buttons.is_empty() || !held_keys.is_empty() {
+                releases.push(HeldInputRelease {
+                    cursor_id: cursor.cursor_id.clone(),
+                    agent_id: agent_id.into(),
+                    target_window: cursor.target_window,
+                    position: cursor.position,
+                    pressed_buttons,
+                    held_keys,
+                });
+            }
+        }
+        releases
+    }
+
     /// Checks whether `agent_id` is currently allowed to continue an animated operation (slide/wait).
     pub fn check_agent_not_paused_or_stopped(&self, agent_id: &str) -> Result<(), CoreError> {
         self.ensure_not_stopped()?;
@@ -1136,6 +1275,7 @@ impl EngineState {
                     policy,
                     reason,
                 } => {
+                    self.interrupt(agent_id);
                     for cursor in self.cursors.values_mut() {
                         if cursor.agent_id == *agent_id && cursor.status != CursorStatus::Stopped {
                             cursor.status = CursorStatus::PausedByHuman;
@@ -1181,6 +1321,7 @@ impl EngineState {
                     agent_id,
                     window_id,
                 } => {
+                    self.interrupt(agent_id);
                     for cursor in self.cursors.values_mut() {
                         if cursor.agent_id == *agent_id {
                             cursor.status = CursorStatus::Stopped;
@@ -1212,6 +1353,7 @@ impl EngineState {
         reason: impl Into<String>,
     ) -> Vec<HeldInputRelease> {
         let reason = reason.into();
+        self.interrupt(agent_id);
         self.paused_agents.remove(agent_id);
         self.human_preemption.clear_agent(agent_id);
         self.agent_last_seen_ms.remove(agent_id);
@@ -1225,6 +1367,7 @@ impl EngineState {
             .collect();
         for wid in owned_wins {
             self.window_owners.remove(&wid);
+            self.snapshots.retain(|_, s| s.window_id != wid);
             self.push_event(EngineEvent::WindowReleased {
                 window_id: wid,
                 agent_id: agent_id.to_string(),
@@ -1280,6 +1423,7 @@ impl EngineState {
 
     /// Cleans up locks, ownership, and held drag/button states when a target window closes mid-operation (FR-019).
     pub fn cleanup_closed_window(&mut self, window_id: WindowId) -> Vec<HeldInputRelease> {
+        self.snapshots.retain(|_, s| s.window_id != window_id);
         let mut releases = Vec::new();
         if let Some(owner) = self.window_owners.remove(&window_id) {
             self.push_event(EngineEvent::WindowReleased {
@@ -1437,6 +1581,51 @@ impl EngineState {
             }
         }
 
+        if cursor.target_window != Some(live_window.window_id)
+            && (!cursor.held_keys.is_empty() || !cursor.buttons.pressed_buttons().is_empty())
+        {
+            return Err(CoreError::TargetMismatch);
+        }
+        action.validate_client_points(live_window)?;
+        if let InputAction::PressKey { modifiers, .. } = action {
+            if modifiers.len() > 8
+                || modifiers.iter().any(|key| {
+                    !matches!(
+                        key.trim().to_ascii_lowercase().as_str(),
+                        "alt"
+                            | "menu"
+                            | "option"
+                            | "shift"
+                            | "ctrl"
+                            | "control"
+                            | "meta"
+                            | "super"
+                            | "win"
+                            | "cmd"
+                            | "command"
+                    )
+                })
+            {
+                return Err(CoreError::PermissionDenied {
+                    agent_id: agent_id.into(),
+                    operation: action.name().into(),
+                    reason:
+                        "Unknown modifier. No keys sent. / 修飾キーを確認できず入力しませんでした。"
+                            .into(),
+                });
+            }
+        }
+        if action
+            .clipboard_op(&cursor.held_keys)
+            .is_some_and(|op| !cursor.permissions.allows_op(op))
+        {
+            return Err(CoreError::PermissionDenied {
+                agent_id: agent_id.to_string(),
+                operation: action.name().to_string(),
+                reason: "Clipboard shortcut blocked / クリップボード操作を拒否しました".into(),
+            });
+        }
+
         // Enforce app & window permissions (FR-024).
         if !cursor.permissions.allows_app(&live_window.app_name) {
             return Err(CoreError::PermissionDenied {
@@ -1493,6 +1682,36 @@ impl EngineState {
         is_desktop_or_monitor: bool,
     ) -> Result<(), CoreError> {
         self.ensure_not_stopped()?;
+        if cursor_id.is_none() {
+            // Omitting a cursor must never expand an existing agent's permissions.
+            let mut owned = self
+                .cursors
+                .values()
+                .filter(|c| c.agent_id == agent_id)
+                .peekable();
+            if owned.peek().is_none() {
+                let defaults = AgentPermissions::default();
+                if is_desktop_or_monitor
+                    || live_window.is_some_and(|w| !defaults.allows_app(&w.app_name))
+                {
+                    return Err(CoreError::PermissionDenied {
+                        agent_id: agent_id.into(),
+                        operation: format!("{op:?}"),
+                        reason: "Observation is not permitted / この対象の参照は許可されていません"
+                            .into(),
+                    });
+                }
+            }
+            for c in owned {
+                self.authorize_observation(
+                    agent_id,
+                    Some(&c.cursor_id),
+                    live_window,
+                    op,
+                    is_desktop_or_monitor,
+                )?;
+            }
+        }
         if let Some(cid) = cursor_id {
             let cursor = self.get_cursor_checked(cid, agent_id)?;
             if !cursor.permissions.allows_op(op) {
@@ -1510,7 +1729,9 @@ impl EngineState {
                 });
             }
             if let Some(win) = live_window {
-                if !cursor.permissions.allows_app(&win.app_name) {
+                if !cursor.permissions.allows_app(&win.app_name)
+                    || !cursor.permissions.allows_window(win.window_id)
+                {
                     return Err(CoreError::PermissionDenied {
                         agent_id: agent_id.to_string(),
                         operation: format!("{op:?}"),
@@ -1596,6 +1817,7 @@ impl EngineState {
     }
 
     pub fn pause_agent(&mut self, agent_id: &str) {
+        self.interrupt(agent_id);
         self.paused_agents.insert(agent_id.to_string());
         for cursor in self.cursors.values_mut() {
             if cursor.agent_id == agent_id && cursor.status != CursorStatus::Stopped {
@@ -1633,6 +1855,8 @@ impl EngineState {
     pub fn trigger_emergency_stop(&mut self, reason: impl Into<String>) -> Vec<HeldInputRelease> {
         let reason = reason.into();
         self.emergency_stopped = true;
+        self.stop_generation = self.stop_generation.wrapping_add(1);
+        self.snapshots.clear();
         self.emergency_stop_reason = Some(reason.clone());
         let mut releases = Vec::new();
         for cursor in self.cursors.values_mut() {
@@ -1744,7 +1968,14 @@ impl EngineState {
             InputAction::InvokeElement { .. } => is_password_field,
             _ => false,
         };
-        let action_payload = if is_redacted {
+        // Failed, denied or ambiguous operations must not become executable replay entries.
+        let action_payload = if backend.is_none()
+            || is_redacted
+            || error.is_some()
+            || matches!(
+                verification,
+                VerificationStatus::Failed { .. } | VerificationStatus::Denied { .. }
+            ) {
             None
         } else {
             Some(action.clone())

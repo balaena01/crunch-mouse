@@ -1,17 +1,16 @@
 #![cfg(target_os = "macos")]
 
-use std::collections::HashMap;
 use std::fs;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
 
 use crunch_mouse_core::{
     CaptureResult, CaptureStatus, CaptureTarget, RectI32, WindowId, WindowInfo,
 };
 use crunch_mouse_runtime::{
-    crop_rgba, finalize_capture, finalize_capture_with_prev, CaptureOptions, RgbaImage,
+    client_bounds, invalid_crop, CaptureOptions, FrameCache, FrameRequest, RgbaImage,
 };
 
 use crate::ffi::CGPreflightScreenCaptureAccess;
@@ -24,16 +23,17 @@ struct TempFileGuard(PathBuf);
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_file(self.0.join("frame.png"));
+        let _ = fs::remove_dir(&self.0);
     }
 }
 
-/// macOS 12–15+ window/screen capturer backed by Apple's `screencapture` (which uses
-/// ScreenCaptureKit internally and works on macOS 15 Sequoia where `CGWindowListCreateImage`
-/// was removed) with per-window clean-frame caching for pixel diffs.
+/// One-shot capture by default. An optional SCStream only observes an acquired window.
 #[derive(Default)]
 pub struct MacosCaptureCache {
-    last_frames: Mutex<HashMap<WindowId, RgbaImage>>,
+    last_frames: FrameCache,
+    #[cfg(feature = "screen-capture-kit")]
+    streams: std::sync::OnceLock<Option<crate::stream::StreamPool<crate::sck::NativeStream>>>,
 }
 
 impl MacosCaptureCache {
@@ -42,13 +42,36 @@ impl MacosCaptureCache {
     }
 
     pub fn invalidate(&self, window_id: WindowId) {
-        if let Ok(mut g) = self.last_frames.lock() {
-            g.remove(&window_id);
+        #[cfg(feature = "screen-capture-kit")]
+        if let Some(Some(pool)) = self.streams.get() {
+            pool.invalidate(window_id);
         }
+        self.last_frames.invalidate(window_id);
     }
 
     pub fn active_count(&self) -> usize {
-        self.last_frames.lock().map(|g| g.len()).unwrap_or(0)
+        #[cfg(feature = "screen-capture-kit")]
+        if Self::stream_selected() {
+            return self
+                .streams
+                .get()
+                .and_then(Option::as_ref)
+                .map_or(0, |pool| pool.active());
+        }
+        self.last_frames.active_count()
+    }
+
+    pub(crate) fn stream_selected() -> bool {
+        cfg!(feature = "screen-capture-kit")
+            && std::env::var_os("CRUNCH_MOUSE_MACOS_CAPTURE").as_deref()
+                == Some(std::ffi::OsStr::new("sck"))
+    }
+
+    pub(crate) fn stop_streams(&self, _agent: Option<&str>) {
+        #[cfg(feature = "screen-capture-kit")]
+        if let Some(Some(pool)) = self.streams.get() {
+            pool.stop(_agent);
+        }
     }
 
     pub fn capture_target(
@@ -57,13 +80,38 @@ impl MacosCaptureCache {
         target: &CaptureTarget,
         options: &CaptureOptions,
     ) -> CaptureResult {
+        self.capture_for_delivery(window, target, options, &FrameRequest::full(target))
+    }
+
+    pub fn capture_for_delivery(
+        &self,
+        window: Option<&WindowInfo>,
+        target: &CaptureTarget,
+        options: &CaptureOptions,
+        request: &FrameRequest,
+    ) -> CaptureResult {
+        self.capture_checked(window, target, options, request, None)
+    }
+
+    pub(crate) fn capture_checked(
+        &self,
+        window: Option<&WindowInfo>,
+        target: &CaptureTarget,
+        options: &CaptureOptions,
+        request: &FrameRequest,
+        lease: Option<&dyn Fn() -> bool>,
+    ) -> CaptureResult {
         if unsafe { CGPreflightScreenCaptureAccess() == 0 } {
+            self.stop_streams(None);
             return CaptureResult::failed(CaptureStatus::Unavailable {
                 reason: "macOS Screen Recording permission is not granted (CGPreflightScreenCaptureAccess=false). Enable access in System Settings -> Privacy & Security -> Screen & System Audio Recording.".into(),
             });
         }
 
         if window.is_some_and(|w| w.minimized) {
+            if let Some(win) = window {
+                self.invalidate(win.window_id);
+            }
             return CaptureResult::failed(CaptureStatus::Minimized);
         }
 
@@ -83,7 +131,38 @@ impl MacosCaptureCache {
             eff_opts.crop_rect = Some(*rect);
         }
 
-        let mut img = match run_screencapture(window, target, mon.as_ref()) {
+        let element_bounds = if let CaptureTarget::UiElement { element_id } = target {
+            let Some(win) = window else {
+                return invalid_crop();
+            };
+            let Ok(bounds) = crate::ax::MacAxBackend::element_bounds(win, element_id) else {
+                return invalid_crop();
+            };
+            if bounds.is_empty() || win.window_rect.intersect(&bounds) != Some(bounds) {
+                return invalid_crop();
+            }
+            Some(bounds)
+        } else {
+            None
+        };
+        let requested = match (window, element_bounds, eff_opts.crop_rect) {
+            (_, Some(bounds), _) => Some(bounds),
+            (Some(win), _, Some(roi)) => {
+                let Some(rect) = client_bounds(win, roi) else {
+                    return invalid_crop();
+                };
+                Some(rect)
+            }
+            (Some(win), _, _) if matches!(target, CaptureTarget::Client) => Some(win.client_rect),
+            (Some(win), _, _) => Some(win.window_rect),
+            _ => None,
+        };
+        let source = if element_bounds.is_some() {
+            &CaptureTarget::Window
+        } else {
+            target
+        };
+        let (img, method) = match self.read_pixels(window, source, mon.as_ref(), &eff_opts, lease) {
             Ok(i) => i,
             Err(reason) => return CaptureResult::failed(CaptureStatus::Unavailable { reason }),
         };
@@ -91,53 +170,36 @@ impl MacosCaptureCache {
         match (window, target) {
             (
                 Some(win),
-                CaptureTarget::Window | CaptureTarget::Client | CaptureTarget::SubRect { .. },
+                CaptureTarget::Window
+                | CaptureTarget::Client
+                | CaptureTarget::SubRect { .. }
+                | CaptureTarget::UiElement { .. },
             ) => {
-                let capture_rect = if let Some(crop) = eff_opts.crop_rect {
-                    let cx = crop.left.max(0) as u32;
-                    let cy = crop.top.max(0) as u32;
-                    let cw = crop.width().max(1) as u32;
-                    let ch = crop.height().max(1) as u32;
-                    if let Some(cropped) = crop_rgba(&img, cx, cy, cw, ch) {
-                        img = cropped;
-                        RectI32::new(
-                            win.client_rect.left + cx as i32,
-                            win.client_rect.top + cy as i32,
-                            win.client_rect.left + cx as i32 + img.width as i32,
-                            win.client_rect.top + cy as i32 + img.height as i32,
-                        )
-                    } else {
-                        win.window_rect
-                    }
-                } else {
-                    win.window_rect
+                let Some(rect) = requested else {
+                    return invalid_crop();
                 };
-
-                let prev_clean = self
-                    .last_frames
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.get(&win.window_id).cloned());
-
-                let (result, clean_img) = finalize_capture_with_prev(
+                if let CaptureTarget::UiElement { element_id } = target {
+                    if crate::ax::MacAxBackend::element_bounds(win, element_id).ok()
+                        != element_bounds
+                    {
+                        return invalid_crop();
+                    }
+                }
+                let Some(img) = crunch_mouse_runtime::crop_to_bounds(img, win.window_rect, rect)
+                else {
+                    return invalid_crop();
+                };
+                self.last_frames.render(
+                    request,
                     img,
-                    prev_clean.as_ref(),
-                    "macos_screencapture_sck".into(),
+                    method.into(),
                     win.window_id,
                     win.window_rect,
                     win.client_rect,
-                    capture_rect,
+                    rect,
                     win.dpi,
                     &eff_opts,
-                );
-
-                if let Ok(mut g) = self.last_frames.lock() {
-                    if g.len() >= 16 && !g.contains_key(&win.window_id) {
-                        g.clear();
-                    }
-                    g.insert(win.window_id, clean_img);
-                }
-                result
+                )
             }
             (_, CaptureTarget::Monitor { .. }) => {
                 let rect = mon
@@ -145,7 +207,8 @@ impl MacosCaptureCache {
                     .map(|m| m.rect)
                     .unwrap_or_else(|| RectI32::new(0, 0, img.width as i32, img.height as i32));
                 let dpi = mon.as_ref().map_or(96, |m| m.dpi_x);
-                finalize_capture(
+                self.last_frames.render(
+                    request,
                     img,
                     "macos_screencapture_monitor".into(),
                     WindowId::new(0, 0, 0),
@@ -158,7 +221,8 @@ impl MacosCaptureCache {
             }
             _ => {
                 let rect = RectI32::new(0, 0, img.width as i32, img.height as i32);
-                finalize_capture(
+                self.last_frames.render(
+                    request,
                     img,
                     "macos_screencapture_desktop".into(),
                     WindowId::new(0, 0, 0),
@@ -172,6 +236,51 @@ impl MacosCaptureCache {
         }
     }
 
+    fn read_pixels(
+        &self,
+        window: Option<&WindowInfo>,
+        source: &CaptureTarget,
+        monitor: Option<&crunch_mouse_core::MonitorInfo>,
+        _options: &CaptureOptions,
+        _lease: Option<&dyn Fn() -> bool>,
+    ) -> Result<(RgbaImage, &'static str), String> {
+        #[cfg(feature = "screen-capture-kit")]
+        if let (Some(win), Some(lease)) = (window, _lease) {
+            if Self::stream_selected()
+                && !_options.force_print_window
+                && matches!(
+                    source,
+                    CaptureTarget::Window | CaptureTarget::Client | CaptureTarget::SubRect { .. }
+                )
+            {
+                let pool = self.streams.get_or_init(|| {
+                    crate::stream::StreamPool::new(std::time::Duration::from_secs(2))
+                });
+                return crate::stream::read_window(
+                    pool.as_ref(),
+                    win,
+                    lease,
+                    || {
+                        (unsafe { CGPreflightScreenCaptureAccess() != 0 })
+                            && crate::window::resolve_window_id(win.window_id, &|_| None)
+                                .is_some_and(|live| {
+                                    live.visible
+                                        && !live.minimized
+                                        && live.app_name == win.app_name
+                                        && live.title == win.title
+                                        && live.window_rect == win.window_rect
+                                        && live.client_rect == win.client_rect
+                                        && live.dpi == win.dpi
+                                })
+                    },
+                    crate::sck::NativeStream::create,
+                    || run_screencapture(Some(win), &CaptureTarget::Window, None),
+                );
+            }
+        }
+        run_screencapture(window, source, monitor).map(|img| (img, "macos_screencapture"))
+    }
+
     pub fn capture_raw_rgba(
         &self,
         win: &WindowInfo,
@@ -183,13 +292,13 @@ impl MacosCaptureCache {
         if unsafe { CGPreflightScreenCaptureAccess() == 0 } {
             return None;
         }
+        let bounds = match client_roi {
+            Some(roi) => Some(client_bounds(win, roi)?),
+            None => None,
+        };
         let img = run_screencapture(Some(win), &CaptureTarget::Window, None).ok()?;
-        let final_img = if let Some(roi) = client_roi {
-            let cx = roi.left.max(0) as u32;
-            let cy = roi.top.max(0) as u32;
-            let cw = roi.width().max(1) as u32;
-            let ch = roi.height().max(1) as u32;
-            crop_rgba(&img, cx, cy, cw, ch).unwrap_or(img)
+        let final_img = if let Some(rect) = bounds {
+            crunch_mouse_runtime::crop_to_bounds(img, win.window_rect, rect)?
         } else {
             img
         };
@@ -207,17 +316,31 @@ fn run_screencapture(
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let seq = CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = base_dir.join(format!(
-        "crunch-mouse-macos-cap-{}-{}.png",
+    // Never reuse an existing directory or follow a stale output file.
+    let directory = base_dir.join(format!(
+        "crunch-mouse-macos-cap-{}-{}",
         std::process::id(),
         seq
     ));
-    let _guard = TempFileGuard(tmp_path.clone());
-    let out_str = tmp_path.to_string_lossy().into_owned();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .map_err(|_| {
+            "Private capture directory unavailable / 専用の一時領域を確保できませんでした"
+        })?;
+    let _guard = TempFileGuard(directory.clone());
+    let tmp_path = directory.join("frame.png");
+    let out_str = tmp_path
+        .to_str()
+        .filter(|_| tmp_path.is_absolute())
+        .ok_or("Invalid output path / 出力先の指定が無効です")?;
 
-    let args = build_screencapture_args(window, target, monitor, &out_str)?;
+    let args = build_screencapture_args(window, target, monitor, out_str)?;
     let status = Command::new("/usr/sbin/screencapture")
         .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .map_err(|e| format!("failed to execute /usr/sbin/screencapture: {e}"))?;
     if !status.success() {
@@ -226,7 +349,12 @@ fn run_screencapture(
         ));
     }
 
+    let valid = fs::symlink_metadata(&tmp_path)
+        .is_ok_and(|m| m.is_file() && (1..=128 * 1024 * 1024).contains(&m.len()));
+    if !valid {
+        return Err("Invalid capture file / 取得した画像の形式またはサイズが無効です".into());
+    }
     let png_bytes = fs::read(&tmp_path)
-        .map_err(|e| format!("failed to read screencapture output '{}': {e}", tmp_path.display()))?;
+        .map_err(|_| "Cannot read capture / 取得した画像を読み込めませんでした")?;
     decode_png_to_rgba(&png_bytes)
 }

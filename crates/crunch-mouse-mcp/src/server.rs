@@ -7,7 +7,7 @@ use std::thread;
 use crunch_mouse_runtime::{MouseRuntime, PlatformBackend};
 use serde_json::{json, Value};
 
-use crate::tools::{call_tool, tool_definitions};
+use crate::tools::{call_queued_tool, tool_definitions};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -16,6 +16,14 @@ pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub fn handle_jsonrpc_message<B: PlatformBackend>(
     runtime: &MouseRuntime<B>,
     msg: &Value,
+) -> Option<Value> {
+    handle_queued_message(runtime, msg, None)
+}
+
+pub(crate) fn handle_queued_message<B: PlatformBackend>(
+    runtime: &MouseRuntime<B>,
+    msg: &Value,
+    generation: Option<(u64, u64)>,
 ) -> Option<Value> {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(Value::as_str);
@@ -55,7 +63,7 @@ pub fn handle_jsonrpc_message<B: PlatformBackend>(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            Ok(call_tool(runtime, tool_name, &args))
+            Ok(call_queued_tool(runtime, tool_name, &args, generation))
         }
         other => Err((-32601, format!("Method not found: {other}"))),
     };
@@ -70,7 +78,7 @@ pub fn handle_jsonrpc_message<B: PlatformBackend>(
     })
 }
 
-fn jsonrpc_error(id: Value, code: i32, message: &str) -> Value {
+pub(crate) fn jsonrpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use crunch_mouse_core::{OperationMode, ReplayMode};
-use crunch_mouse_mcp::{serve_stdio, spawn_loopback_http};
+use crunch_mouse_mcp::{serve_stdio_responsive, spawn_loopback_http};
 use crunch_mouse_runtime::RuntimeConfig;
 use tracing_subscriber::EnvFilter;
 
@@ -39,6 +39,13 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    #[command(
+        about = "Check capabilities without taking a screenshot / 画面を取得せず環境を診断します"
+    )]
+    Diagnose {
+        #[arg(long, help = "Print machine-readable JSON / JSON形式で出力します")]
+        json: bool,
+    },
     /// Start the MCP JSON-RPC 2.0 server over stdio (and optionally loopback-only HTTP)
     Mcp {
         /// Disable transparent virtual cursor overlay
@@ -140,6 +147,37 @@ fn main() {
 
     let cli = Cli::parse();
     match cli.command {
+        Commands::Diagnose { json } => {
+            let report = PlatformRuntime::diagnose_environment();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&report).expect("environment report")
+                );
+            } else {
+                println!(
+                    "{} {} ({})",
+                    report.platform, report.architecture, report.session
+                );
+                for (label, ready) in [
+                    ("Window discovery / ウィンドウ検出", report.window_discovery),
+                    ("UI tree / 要素参照", report.native_tree),
+                    ("Window capture / 画像取得", report.native_capture),
+                    ("Element actions / 要素操作", report.native_element_actions),
+                    ("Coordinate input / 座標入力", report.native_coordinates),
+                ] {
+                    let state = match ready {
+                        Some(true) => "prerequisites met / 前提条件を満たしています",
+                        Some(false) => "unavailable / 利用不可",
+                        None => "unchecked / 未確認",
+                    };
+                    println!("{label}  {state}");
+                }
+                for note in report.guidance {
+                    println!("{note}");
+                }
+            }
+        }
         Commands::Mcp {
             no_overlay,
             no_hotkey,
@@ -182,7 +220,7 @@ fn main() {
 
             let stdin = io::stdin();
             let stdout = io::stdout();
-            if let Err(e) = serve_stdio(&runtime, stdin.lock(), stdout.lock()) {
+            if let Err(e) = serve_stdio_responsive(&runtime, stdin.lock(), stdout) {
                 eprintln!("crunch-mouse mcp stdio error: {e}");
                 std::process::exit(1);
             }
@@ -505,9 +543,16 @@ fn print_human_probe_report(r: &probe::ProbeReport) {
         "\n[5] Non-Interference Summary: drifts={} focus_steals={} out_of_target={}",
         r.non_interference.total_physical_cursor_drifts,
         r.non_interference.total_focus_steals,
-        r.non_interference.out_of_target_inputs
+        r.non_interference
+            .out_of_target_inputs
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "unavailable / 未計測".to_string())
     );
-    println!("\n[6] Read-Only Live App Probes ({} apps found)", r.live_app_readonly_probes.len());
+    println!("{}", r.non_interference.note);
+    println!(
+        "\n[6] Read-Only Live App Probes ({} apps found)",
+        r.live_app_readonly_probes.len()
+    );
     for p in &r.live_app_readonly_probes {
         println!(
             "  - {:<14} ({:<16}) class={:<28} dpi={} uia_ok={} nodes_d2={} ({:.2}ms)",
@@ -519,5 +564,28 @@ fn print_human_probe_report(r: &probe::ProbeReport) {
             p.uia_element_count_depth2,
             p.uia_probe_ms
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnose_options_only_parse_without_starting_a_runtime() {
+        let cli = Cli::try_parse_from(["crunch-mouse", "diagnose", "--json"]).unwrap();
+        assert!(matches!(cli.command, Commands::Diagnose { json: true }));
+        let report = crunch_mouse_runtime::EnvironmentReport::new("fixture");
+        let json = serde_json::to_value(report).unwrap();
+        assert_eq!(json["architecture"], std::env::consts::ARCH);
+        assert_eq!(json["shared_pointer_injection"], false);
+        for key in [
+            "hotkey_registered",
+            "native_tree",
+            "native_capture",
+            "human_monitor_running",
+        ] {
+            assert!(json.get(key).unwrap().is_null());
+        }
     }
 }

@@ -149,7 +149,7 @@ pub struct CaptureProbeResult {
 pub struct NonInterferenceSummary {
     pub total_physical_cursor_drifts: u64,
     pub total_focus_steals: u64,
-    pub out_of_target_inputs: u64,
+    pub out_of_target_inputs: Option<u64>,
     pub note: String,
 }
 
@@ -246,6 +246,10 @@ pub fn run_phase0_probe(
         .window_info()
         .ok_or_else(|| "failed to inspect spawned test window".to_string())?;
     let window_id = win_info.window_id;
+    let sentinel = TestWin32App::spawn_input_sentinel().ok();
+    let initial_count = sentinel
+        .as_ref()
+        .and_then(TestWin32App::observed_input_count);
 
     // ------------------------------------------------------------------
     // 1. Virtual Cursor Overlay Probe (4 concurrent cursors, occlusion, idle CPU)
@@ -1154,8 +1158,10 @@ pub fn run_phase0_probe(
         non_interference: NonInterferenceSummary {
             total_physical_cursor_drifts: total_drifts,
             total_focus_steals: total_focus,
-            out_of_target_inputs: 0,
-            note: "Non-zero cursor drift during interactive session reflects physical mouse movement by the human user; engine itself never invokes SetCursorPos/SendInput/SetForegroundWindow.".into(),
+            out_of_target_inputs: initial_count.and_then(|initial| {
+                sentinel.as_ref()?.observed_input_count()?.checked_sub(initial)
+            }),
+            note: "Counts queued input and control notifications on one unassigned test window only. Null means unavailable. Cursor and focus changes are observations, not attribution. / 未割当のテスト窓1個で入力メッセージと操作通知を計測。null は未計測です。移動やフォーカス変化の原因は判定しません。".into(),
         },
         live_app_readonly_probes: live_probes,
     })

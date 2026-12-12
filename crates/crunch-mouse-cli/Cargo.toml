@@ -10,6 +10,9 @@ description = "CLI entrypoint for crunch-mouse (mcp, probe, demo, windows, repla
 name = "crunch-mouse"
 path = "src/main.rs"
 
+[features]
+macos-sck = ["crunch-mouse-macos/screen-capture-kit"]
+
 [dependencies]
 clap.workspace = true
 crunch-mouse-core.workspace = true

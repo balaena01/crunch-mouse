@@ -1,7 +1,7 @@
 use crunch_mouse_core::{
     BackendKind, CaptureTarget, DialogKind, MonitorInfo, PointI32, RectI32, WindowId, WindowInfo,
 };
-use crunch_mouse_runtime::RgbaImage;
+pub use crunch_mouse_runtime::image_ops::decode_png_to_rgba;
 use serde::{Deserialize, Serialize};
 
 /// Summary of macOS Transparency, Consent, and Control (TCC) permissions relevant to crunch-mouse.
@@ -149,9 +149,25 @@ pub fn decode_ax_element_id(element_id: &str) -> Option<(u32, Vec<usize>)> {
     }
     let mut indices = Vec::new();
     for seg in path_str.split('.') {
+        if indices.len() == 25 || !seg.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
         indices.push(seg.parse::<usize>().ok()?);
     }
     Some((pid, indices))
+}
+
+/// Map only controls with documented toggle semantics. Other numeric values are not states.
+pub fn ax_toggle_state(role: &str, value: i64) -> Option<&'static str> {
+    if !matches!(role, "AXCheckBox" | "AXSwitch" | "AXRadioButton") {
+        return None;
+    }
+    match value {
+        0 => Some("off"),
+        1 => Some("on"),
+        2 => Some("indeterminate"),
+        _ => None,
+    }
 }
 
 /// Detects macOS Accessibility password / secure-text roles (FR-029 redaction).
@@ -280,84 +296,15 @@ pub fn build_screencapture_args(
             ])
         }
         CaptureTarget::UiElement { .. } => Err(
-            "UiElement capture is not directly supported on macOS; use SubRect or Window capture"
-                .into(),
+            "Resolve the AX bounds before capture / 取得前にAX要素の範囲を確認してください".into(),
         ),
     }
-}
-
-/// Decodes PNG bytes (e.g. produced by `screencapture`) into a tightly packed RGBA8 `RgbaImage`.
-pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<RgbaImage, String> {
-    let mut decoder = png::Decoder::new(png_bytes);
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
-    let mut reader = decoder
-        .read_info()
-        .map_err(|e| format!("png read_info failed: {e}"))?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
-    let info = reader
-        .next_frame(&mut buf)
-        .map_err(|e| format!("png next_frame failed: {e}"))?;
-    let raw = &buf[..info.buffer_size()];
-    let pixel_count = (info.width as usize).saturating_mul(info.height as usize);
-    let mut rgba = vec![0u8; pixel_count.saturating_mul(4)];
-    match info.color_type {
-        png::ColorType::Rgba => {
-            let expected = rgba.len();
-            if raw.len() < expected {
-                return Err("decoded RGBA buffer shorter than expected".into());
-            }
-            rgba.copy_from_slice(&raw[..expected]);
-        }
-        png::ColorType::Rgb => {
-            if raw.len() < pixel_count * 3 {
-                return Err("decoded RGB buffer shorter than expected".into());
-            }
-            for i in 0..pixel_count {
-                rgba[i * 4] = raw[i * 3];
-                rgba[i * 4 + 1] = raw[i * 3 + 1];
-                rgba[i * 4 + 2] = raw[i * 3 + 2];
-                rgba[i * 4 + 3] = 255;
-            }
-        }
-        png::ColorType::GrayscaleAlpha => {
-            if raw.len() < pixel_count * 2 {
-                return Err("decoded GrayscaleAlpha buffer shorter than expected".into());
-            }
-            for i in 0..pixel_count {
-                let g = raw[i * 2];
-                rgba[i * 4] = g;
-                rgba[i * 4 + 1] = g;
-                rgba[i * 4 + 2] = g;
-                rgba[i * 4 + 3] = raw[i * 2 + 1];
-            }
-        }
-        png::ColorType::Grayscale => {
-            if raw.len() < pixel_count {
-                return Err("decoded Grayscale buffer shorter than expected".into());
-            }
-            for i in 0..pixel_count {
-                let g = raw[i];
-                rgba[i * 4] = g;
-                rgba[i * 4 + 1] = g;
-                rgba[i * 4 + 2] = g;
-                rgba[i * 4 + 3] = 255;
-            }
-        }
-        other => {
-            return Err(format!("unsupported PNG color type: {other:?}"));
-        }
-    }
-    Ok(RgbaImage {
-        width: info.width,
-        height: info.height,
-        data: rgba,
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crunch_mouse_runtime::encode_png;
+    use crunch_mouse_runtime::{encode_png, RgbaImage};
 
     #[test]
     fn builds_and_parses_macos_window_ids_and_detects_reuse() {
@@ -449,6 +396,24 @@ mod tests {
         let (kind, is_sys) = classify_macos_dialog("SecurityAgent", "Authenticate", Some(false));
         assert_eq!(kind, DialogKind::ElevatedOrSystem);
         assert!(is_sys);
+    }
+
+    #[test]
+    fn ax_toggle_states_and_bounded_paths_are_unambiguous() {
+        assert_eq!(ax_toggle_state("AXCheckBox", 2), Some("indeterminate"));
+        assert_eq!(ax_toggle_state("AXSwitch", 1), Some("on"));
+        assert_eq!(ax_toggle_state("AXRadioButton", 0), Some("off"));
+        assert_eq!(ax_toggle_state("AXSlider", 1), None);
+        assert_eq!(ax_toggle_state("AXSwitch", 99), None);
+        assert!(decode_ax_element_id("macax:42|+1").is_none());
+        assert!(decode_ax_element_id(&encode_ax_element_id(42, &[0; 26])).is_none());
+        assert_eq!(
+            decode_ax_element_id(&encode_ax_element_id(42, &[1; 25]))
+                .unwrap()
+                .1
+                .len(),
+            25
+        );
     }
 
     #[test]

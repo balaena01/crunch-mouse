@@ -9,8 +9,8 @@ use crunch_mouse_core::{
     PointF64, RectI32, ReplayMode, ResourceKind, ResumePolicy, UiElementNode, WindowId,
 };
 use crunch_mouse_runtime::{
-    CaptureOptions, CdpEndpointConfig, JsonRpcAppAdapter, JsonRpcAppAdapterConfig, MouseRuntime,
-    PlatformBackend,
+    ActionOptions, CaptureOptions, CdpEndpointConfig, DeliveryOptions, JsonRpcAppAdapter,
+    JsonRpcAppAdapterConfig, MouseRuntime, PlatformBackend,
 };
 use serde_json::{json, Value};
 
@@ -19,6 +19,40 @@ pub fn tool_definitions() -> Value {
     let mut base = base_tool_definitions();
     if let Some(arr) = base.as_array_mut() {
         arr.extend(phase4_tool_definitions());
+        for tool in arr
+            .iter_mut()
+            .filter(|tool| is_action(tool["name"].as_str().unwrap_or_default()))
+        {
+            let invoke = tool["name"] == "invoke_element";
+            let props = &mut tool["inputSchema"]["properties"];
+            props["operation_id"] = json!({
+                "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._:-]+$",
+                "description": "Reuse this ID on retries. Duplicate input is suppressed for 10 minutes per agent in this runtime. / 再要求には同じIDを指定します。同じ実行環境とエージェントで10分間は重複入力を防ぎます。"
+            });
+            props["snapshot_id"] = json!({ "type": "string", "minLength": 1 });
+            props["expect"] = json!({
+                "type": "object", "required": ["kind"], "additionalProperties": false,
+                "description": "Check the requested state without resending input. Never specify secrets. / 入力を再送せず指定状態を確認します。機密値は指定しないでください。",
+                "properties": {
+                    "kind": { "enum": ["title_equals", "title_changed", "element_value", "toggle_state", "element_enabled", "region_changed"] },
+                    "element_id": { "type": "string" },
+                    "value": { "type": ["string", "boolean"] },
+                    "rect": { "type": "object", "required": ["left", "top", "right", "bottom"],
+                        "description": "Client coordinates / クライアント座標",
+                        "properties": { "left": {"type":"integer"}, "top": {"type":"integer"},
+                            "right": {"type":"integer"}, "bottom": {"type":"integer"} } }
+                }
+            });
+            props["timeout_ms"] = json!({ "type": "integer", "minimum": 0, "maximum": 5000,
+                "description": "Observation budget after dispatch / 送信後の確認待ち時間" });
+            if invoke {
+                props["element_id"]["description"] = json!(
+                    "Use a tree element or adapter:<id>:<operation> for an explicitly registered bridge action (e.g. set_value for select_layer). / 要素IDまたは登録済みのアプリ操作を指定します。例としてselect_layerにはset_valueでレイヤー名を渡します。"
+                );
+                props["tree_id"] = json!({ "type": "string",
+                    "description": "Reject stale selections from get_ui_tree / 取得後に要素構成が変われば実行を見送ります" });
+            }
+        }
     }
     base
 }
@@ -204,7 +238,10 @@ fn base_tool_definitions() -> Value {
                     "include_diff_overlay": { "type": "boolean", "default": false },
                     "grid": { "type": "boolean", "default": false, "description": "Overlay a translucent client-coordinate grid with numeric labels on the captured image." },
                     "grid_step": { "type": "integer", "minimum": 25, "maximum": 500, "default": 100 },
-                    "include_image": { "type": "boolean", "default": true }
+                    "include_image": { "type": "boolean", "default": true },
+                    "include_diff": { "type": "boolean", "default": true },
+                    "since_snapshot_id": { "type": "string", "description": "Omit matching image bytes for this exact base / この基準画像と同一なら画像の再送を省略します" },
+                    "allow_patch": { "type": "boolean", "default": false, "description": "Accept lossless PNG patches in full-image pixel coordinates. Replace the rectangle, including alpha. / 元画像のピクセル座標で指定した矩形を透過度ごと置き換えます" }
                 }
             }
         },
@@ -591,20 +628,192 @@ pub fn call_tool<B: PlatformBackend>(
     name: &str,
     args: &Value,
 ) -> Value {
-    match dispatch_inner(runtime, name, args) {
+    call_queued_tool(runtime, name, args, None)
+}
+
+pub(crate) fn call_queued_tool<B: PlatformBackend>(
+    runtime: &MouseRuntime<B>,
+    name: &str,
+    args: &Value,
+    queued: Option<(u64, u64)>,
+) -> Value {
+    // This value comes from the server, never from a client-supplied tool argument.
+    let generation = queued.unwrap_or_else(|| match name {
+        // A stop must set the atomic flag before waiting on runtime state.
+        "emergency_stop" if args["reset"] == true => runtime.interruption_generation(""),
+        _ if is_action(name)
+            || matches!(
+                name,
+                "resume" | "get_ui_tree" | "screenshot" | "acquire_window" | "acquire_resource"
+            ) =>
+        {
+            runtime.interruption_generation(args["agent_id"].as_str().unwrap_or_default())
+        }
+        _ => (0, 0),
+    });
+    match dispatch_inner(runtime, name, args, generation) {
         Ok(val) => val,
-        Err(msg) => json!({
-            "content": [{ "type": "text", "text": json!({ "error": msg }).to_string() }],
+        Err(failure) => json!({
+            "content": [{ "type": "text", "text": failure.0.to_string() }],
             "isError": true
         }),
     }
+}
+
+// Retain the original error string for clients that do not read delivery metadata.
+struct ToolFailure(Value);
+
+impl From<String> for ToolFailure {
+    fn from(error: String) -> Self {
+        Self(json!({ "error": error }))
+    }
+}
+
+impl From<&str> for ToolFailure {
+    fn from(error: &str) -> Self {
+        Self::from(error.to_string())
+    }
+}
+
+impl From<crunch_mouse_core::CoreError> for ToolFailure {
+    fn from(error: crunch_mouse_core::CoreError) -> Self {
+        use crunch_mouse_core::CoreError;
+        let message = error.to_string();
+        match error {
+            CoreError::DeliveryUncertain { .. } => Self(json!({
+                "error": message, "delivery": "uncertain",
+                "may_have_executed": true, "retry_automatically": false
+            })),
+            CoreError::PermissionDenied { operation, .. } if operation == "duplicate_operation" => {
+                Self(json!({
+                    "error": message, "delivery": "duplicate_suppressed",
+                    "retry_automatically": false
+                }))
+            }
+            _ => Self::from(message),
+        }
+    }
+}
+
+pub(crate) fn is_action(name: &str) -> bool {
+    matches!(
+        name,
+        "move" | "click" | "scroll" | "drag" | "type_text" | "press_key" | "invoke_element"
+    )
+}
+
+fn action_options(name: &str, args: &Value) -> Result<ActionOptions, String> {
+    let invalid = || {
+        "Invalid action options. No input sent. / 操作条件が無効なため入力しませんでした。"
+            .to_string()
+    };
+    for field in [
+        "snapshot_id",
+        "coord_space",
+        "button",
+        "action",
+        "element_id",
+        "key",
+        "operation_id",
+    ] {
+        if args
+            .get(field)
+            .is_some_and(|v| !v.as_str().is_some_and(|s| !s.is_empty()))
+        {
+            return Err(invalid());
+        }
+    }
+    for field in ["sensitive", "verify", "double"] {
+        if args.get(field).is_some_and(|v| !v.is_boolean()) {
+            return Err(invalid());
+        }
+    }
+    for field in ["duration_ms", "wait_after_ms", "steps"] {
+        if args
+            .get(field)
+            .is_some_and(|v| v.as_u64().is_none_or(|n| n > u64::from(u32::MAX)))
+        {
+            return Err(invalid());
+        }
+    }
+    if let Some(mods) = args.get("modifiers") {
+        let mods = mods.as_array().ok_or_else(invalid)?;
+        if mods.len() > 8
+            || mods
+                .iter()
+                .any(|v| !v.as_str().is_some_and(|s| !s.is_empty()))
+        {
+            return Err(invalid());
+        }
+    }
+    let expect = args
+        .get("expect")
+        .map(|v| serde_json::from_value(v.clone()).map_err(|_| invalid()))
+        .transpose()?;
+    let timeout_ms = args
+        .get("timeout_ms")
+        .map(|v| v.as_u64().filter(|n| *n <= 5000).ok_or_else(invalid))
+        .transpose()?;
+    let tree_id = args
+        .get("tree_id")
+        .map(|v| {
+            v.as_str()
+                .filter(|_| name == "invoke_element")
+                .map(str::to_string)
+                .ok_or_else(invalid)
+        })
+        .transpose()?;
+    Ok(ActionOptions {
+        expect,
+        timeout_ms,
+        tree_id,
+    })
 }
 
 fn dispatch_inner<B: PlatformBackend>(
     runtime: &MouseRuntime<B>,
     name: &str,
     args: &Value,
-) -> Result<Value, String> {
+    generation: (u64, u64),
+) -> Result<Value, ToolFailure> {
+    let options = if is_action(name) {
+        action_options(name, args)?
+    } else {
+        ActionOptions::default()
+    };
+    if is_action(name) {
+        if let Some(id) = args.get("operation_id").and_then(Value::as_str) {
+            runtime.reserve_operation(req_str(args, "agent_id")?, id)?;
+        }
+    }
+    // Concurrent HTTP callers and embedders must keep the same sequencing as stdio,
+    // including coordinate resolution, smooth motion and the optional post-click wait.
+    // A resource waiter must never hold a turn needed by the current owner's release.
+    let _turn = if is_action(name)
+        || matches!(
+            name,
+            "get_ui_tree"
+                | "screenshot"
+                | "acquire_window"
+                | "release_window"
+                | "assign_window"
+                | "unassign_window"
+                | "handoff_window"
+        )
+        || (name == "release_resource" && args["resource_kind"] == "window")
+    {
+        let agent =
+            if is_action(name) || matches!(name, "get_ui_tree" | "screenshot" | "acquire_window") {
+                Some((req_str(args, "agent_id")?, generation))
+            } else {
+                None
+            };
+        opt_window_id(args, "window_id")?
+            .map(|window| runtime.begin_window_request(window, args["cursor_id"].as_str(), agent))
+            .transpose()?
+    } else {
+        None
+    };
     match name {
         "list_windows" => {
             let include_invisible = args
@@ -652,6 +861,8 @@ fn dispatch_inner<B: PlatformBackend>(
             let payload = json!({
                 "mode": state.mode,
                 "platform": runtime.platform_capabilities(),
+                "environment": runtime.environment_report(),
+                "observation_only": wid.map(|id| runtime.backend().observation_only(id)),
                 "hotkey_registered": runtime.is_hotkey_registered(),
                 "backends": caps,
             });
@@ -714,7 +925,7 @@ fn dispatch_inner<B: PlatformBackend>(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let info = runtime
-                .acquire_window_opts(agent_id, window_id, cursor_id, lock_process)
+                .acquire_window_if_current(agent_id, window_id, cursor_id, lock_process, generation)
                 .map_err(|e| e.to_string())?;
             Ok(text_result(&json!({ "acquired": true, "window": info })))
         }
@@ -731,6 +942,22 @@ fn dispatch_inner<B: PlatformBackend>(
         }
         "screenshot" => {
             let agent_id = req_str(args, "agent_id")?;
+            for field in [
+                "include_image",
+                "include_diff",
+                "include_diff_overlay",
+                "allow_patch",
+                "grid",
+            ] {
+                if args.get(field).is_some_and(|v| !v.is_boolean()) {
+                    return Err("Invalid image options / 画像オプションが無効です".into());
+                }
+            }
+            for field in ["cursor_id", "target", "monitor_id", "since_snapshot_id"] {
+                if args.get(field).is_some_and(|v| !v.is_string()) {
+                    return Err("Invalid capture target / 取得対象が無効です".into());
+                }
+            }
             let cursor_id = args.get("cursor_id").and_then(Value::as_str);
             let window_id = opt_window_id(args, "window_id")?;
             let target_str = args
@@ -752,18 +979,13 @@ fn dispatch_inner<B: PlatformBackend>(
                         .get("rect")
                         .ok_or_else(|| "missing 'rect' for sub_rect capture".to_string())?;
                     CaptureTarget::SubRect {
-                        rect: RectI32::new(
-                            r.get("left").and_then(Value::as_i64).unwrap_or(0) as i32,
-                            r.get("top").and_then(Value::as_i64).unwrap_or(0) as i32,
-                            r.get("right").and_then(Value::as_i64).unwrap_or(0) as i32,
-                            r.get("bottom").and_then(Value::as_i64).unwrap_or(0) as i32,
-                        ),
+                        rect: parse_rect(r)?,
                     }
                 }
                 "ui_element" => CaptureTarget::UiElement {
                     element_id: req_str(args, "element_id")?.to_string(),
                 },
-                other => return Err(format!("unknown capture target '{other}'")),
+                other => return Err(format!("unknown capture target '{other}'").into()),
             };
             let format = match args
                 .get("format")
@@ -772,21 +994,14 @@ fn dispatch_inner<B: PlatformBackend>(
             {
                 "png" => ImageFormat::Png,
                 "jpeg" | "jpg" => ImageFormat::Jpeg,
-                other => return Err(format!("unknown image format '{other}'")),
+                other => return Err(format!("unknown image format '{other}'").into()),
             };
             let quality = args
                 .get("quality")
                 .and_then(Value::as_u64)
                 .unwrap_or(80)
                 .clamp(10, 100) as u8;
-            let crop_rect = args.get("crop_rect").map(|r| {
-                RectI32::new(
-                    r.get("left").and_then(Value::as_i64).unwrap_or(0) as i32,
-                    r.get("top").and_then(Value::as_i64).unwrap_or(0) as i32,
-                    r.get("right").and_then(Value::as_i64).unwrap_or(0) as i32,
-                    r.get("bottom").and_then(Value::as_i64).unwrap_or(0) as i32,
-                )
-            });
+            let crop_rect = args.get("crop_rect").map(parse_rect).transpose()?;
             let include_diff_overlay = args
                 .get("include_diff_overlay")
                 .and_then(Value::as_bool)
@@ -798,14 +1013,8 @@ fn dispatch_inner<B: PlatformBackend>(
                 .unwrap_or(100)
                 .clamp(25, 500) as u32;
             let options = CaptureOptions {
-                max_width: args
-                    .get("max_width")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as u32),
-                max_height: args
-                    .get("max_height")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as u32),
+                max_width: optional_limit(args, "max_width")?,
+                max_height: optional_limit(args, "max_height")?,
                 format,
                 quality,
                 crop_rect,
@@ -818,13 +1027,32 @@ fn dispatch_inner<B: PlatformBackend>(
                 .get("include_image")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            let cap = runtime
-                .screenshot(agent_id, cursor_id, window_id, target, options)
+            let delivery = DeliveryOptions {
+                include_image,
+                include_diff: args
+                    .get("include_diff")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                since_snapshot_id: args
+                    .get("since_snapshot_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                allow_patch: args
+                    .get("allow_patch")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            let (cap, transfer) = runtime
+                .screenshot_if_current(
+                    agent_id, cursor_id, window_id, target, options, delivery, generation,
+                )
                 .map_err(|e| e.to_string())?;
 
             let meta_json = json!({
                 "untrusted_external_data": true,
                 "status": cap.status,
+                "transfer": transfer,
+                "base64_bytes_len": cap.png_bytes.len().div_ceil(3) * 4,
                 "meta": cap.meta,
                 "mime_type": cap.mime_type,
                 "pixel_digest": cap.pixel_digest,
@@ -853,17 +1081,21 @@ fn dispatch_inner<B: PlatformBackend>(
             let agent_id = req_str(args, "agent_id")?;
             let cursor_id = args.get("cursor_id").and_then(Value::as_str);
             let window_id = req_window_id(args, "window_id")?;
-            let max_depth = args.get("max_depth").and_then(Value::as_u64).unwrap_or(5) as usize;
+            let max_depth = args
+                .get("max_depth")
+                .and_then(Value::as_u64)
+                .unwrap_or(5)
+                .min(64) as usize;
             let max_nodes = args
                 .get("max_nodes")
                 .and_then(Value::as_u64)
-                .unwrap_or(200) as usize;
-            let compact = args
-                .get("compact")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let tree = runtime
-                .get_ui_tree(agent_id, cursor_id, window_id, max_depth, max_nodes)
+                .unwrap_or(200)
+                .clamp(1, 4096) as usize;
+            let compact = args.get("compact").and_then(Value::as_bool).unwrap_or(true);
+            let (tree, tree_id) = runtime
+                .inspect_tree_if_current(
+                    agent_id, cursor_id, window_id, max_depth, max_nodes, generation,
+                )
                 .map_err(|e| e.to_string())?;
             if compact {
                 let mut total_nodes = 0usize;
@@ -871,6 +1103,7 @@ fn dispatch_inner<B: PlatformBackend>(
                 collect_compact_ui_elements(&tree.root, &mut total_nodes, &mut elements);
                 let payload = json!({
                     "window_id": tree.window_id,
+                    "tree_id": tree_id,
                     "captured_at_ms": tree.captured_at_ms,
                     "untrusted_external_data": tree.untrusted_external_data,
                     "compact": true,
@@ -880,7 +1113,9 @@ fn dispatch_inner<B: PlatformBackend>(
                 });
                 Ok(text_result(&payload))
             } else {
-                Ok(text_result(&json!(tree)))
+                let mut payload = json!(tree);
+                payload["tree_id"] = json!(tree_id);
+                Ok(text_result(&payload))
             }
         }
         "move" => {
@@ -904,22 +1139,30 @@ fn dispatch_inner<B: PlatformBackend>(
                 .map_err(|e| e.to_string())?;
             if duration_ms > 0 {
                 runtime
-                    .smooth_slide_cursor(agent_id, cursor_id, window_id, client_pt, duration_ms)
+                    .smooth_slide_cursor_if_current(
+                        agent_id,
+                        cursor_id,
+                        window_id,
+                        client_pt,
+                        duration_ms,
+                        generation,
+                    )
                     .map_err(|e| e.to_string())?;
             }
-            let outcome = runtime
-                .execute_action(
-                    agent_id,
-                    cursor_id,
-                    window_id,
-                    InputAction::Move {
-                        x: client_pt.x,
-                        y: client_pt.y,
-                    },
-                    snapshot_id,
-                    false,
-                )
-                .map_err(|e| e.to_string())?;
+            let outcome = runtime.execute_action_if_current(
+                agent_id,
+                cursor_id,
+                window_id,
+                InputAction::Move {
+                    x: client_pt.x,
+                    y: client_pt.y,
+                },
+                snapshot_id,
+                false,
+                None,
+                &options,
+                generation,
+            )?;
             Ok(text_result(&json!(outcome)))
         }
         "click" => {
@@ -952,7 +1195,14 @@ fn dispatch_inner<B: PlatformBackend>(
                 .map_err(|e| e.to_string())?;
             if duration_ms > 0 {
                 runtime
-                    .smooth_slide_cursor(agent_id, cursor_id, window_id, client_pt, duration_ms)
+                    .smooth_slide_cursor_if_current(
+                        agent_id,
+                        cursor_id,
+                        window_id,
+                        client_pt,
+                        duration_ms,
+                        generation,
+                    )
                     .map_err(|e| e.to_string())?;
             }
             let action = if double {
@@ -968,22 +1218,34 @@ fn dispatch_inner<B: PlatformBackend>(
                     button,
                 }
             };
-            let outcome = runtime
-                .execute_action(agent_id, cursor_id, window_id, action, snapshot_id, verify)
-                .map_err(|e| e.to_string())?;
+            let outcome = runtime.execute_action_if_current(
+                agent_id,
+                cursor_id,
+                window_id,
+                action,
+                snapshot_id,
+                verify,
+                None,
+                &options,
+                generation,
+            )?;
             let mut out_val = json!(outcome);
-            if wait_after_ms > 0 {
-                runtime
-                    .wait_interruptible(Duration::from_millis(wait_after_ms))
-                    .map_err(|e| e.to_string())?;
-                let post_title = runtime
-                    .resolve_window(window_id)
-                    .map(|w| w.title)
-                    .unwrap_or_default();
-                let title_changed = post_title != pre_title;
-                if let Some(obj) = out_val.as_object_mut() {
-                    obj.insert("post_title".into(), json!(post_title));
-                    obj.insert("title_changed".into(), json!(title_changed));
+            if wait_after_ms > 0 && outcome.dispatched {
+                if runtime
+                    .wait_for_agent_if_current(
+                        agent_id,
+                        Duration::from_millis(wait_after_ms),
+                        generation,
+                    )
+                    .is_err()
+                {
+                    out_val["wait_interrupted"] = json!(true);
+                } else if let Ok(post) = runtime.resolve_window(window_id) {
+                    out_val["title_changed"] = json!(post.title != pre_title);
+                    out_val["post_title"] = json!(post.title);
+                } else {
+                    out_val["post_title"] = Value::Null;
+                    out_val["title_changed"] = Value::Null;
                 }
             }
             Ok(text_result(&out_val))
@@ -1009,23 +1271,24 @@ fn dispatch_inner<B: PlatformBackend>(
             let (to_pt, _) = runtime
                 .resolve_point(&live, PointF64::new(to_x, to_y), space, snapshot_id)
                 .map_err(|e| e.to_string())?;
-            let outcome = runtime
-                .execute_action(
-                    agent_id,
-                    cursor_id,
-                    window_id,
-                    InputAction::Drag {
-                        from_x: from_pt.x,
-                        from_y: from_pt.y,
-                        to_x: to_pt.x,
-                        to_y: to_pt.y,
-                        button,
-                        steps,
-                    },
-                    snapshot_id,
-                    false,
-                )
-                .map_err(|e| e.to_string())?;
+            let outcome = runtime.execute_action_if_current(
+                agent_id,
+                cursor_id,
+                window_id,
+                InputAction::Drag {
+                    from_x: from_pt.x,
+                    from_y: from_pt.y,
+                    to_x: to_pt.x,
+                    to_y: to_pt.y,
+                    button,
+                    steps,
+                },
+                snapshot_id,
+                false,
+                None,
+                &options,
+                generation,
+            )?;
             Ok(text_result(&json!(outcome)))
         }
         "scroll" => {
@@ -1034,8 +1297,8 @@ fn dispatch_inner<B: PlatformBackend>(
             let window_id = req_window_id(args, "window_id")?;
             let x = req_f64(args, "x")?;
             let y = req_f64(args, "y")?;
-            let delta_x = args.get("delta_x").and_then(Value::as_i64).unwrap_or(0) as i32;
-            let delta_y = args.get("delta_y").and_then(Value::as_i64).unwrap_or(-120) as i32;
+            let delta_x = optional_offset(args, "delta_x", 0)?;
+            let delta_y = optional_offset(args, "delta_y", -120)?;
             let space = parse_coord_space(args)?;
             let snapshot_id = args.get("snapshot_id").and_then(Value::as_str);
             let live = runtime
@@ -1044,21 +1307,22 @@ fn dispatch_inner<B: PlatformBackend>(
             let (client_pt, _) = runtime
                 .resolve_point(&live, PointF64::new(x, y), space, snapshot_id)
                 .map_err(|e| e.to_string())?;
-            let outcome = runtime
-                .execute_action(
-                    agent_id,
-                    cursor_id,
-                    window_id,
-                    InputAction::Scroll {
-                        x: client_pt.x,
-                        y: client_pt.y,
-                        delta_x,
-                        delta_y,
-                    },
-                    snapshot_id,
-                    false,
-                )
-                .map_err(|e| e.to_string())?;
+            let outcome = runtime.execute_action_if_current(
+                agent_id,
+                cursor_id,
+                window_id,
+                InputAction::Scroll {
+                    x: client_pt.x,
+                    y: client_pt.y,
+                    delta_x,
+                    delta_y,
+                },
+                snapshot_id,
+                false,
+                None,
+                &options,
+                generation,
+            )?;
             Ok(text_result(&json!(outcome)))
         }
         "type_text" => {
@@ -1071,16 +1335,17 @@ fn dispatch_inner<B: PlatformBackend>(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let verify = args.get("verify").and_then(Value::as_bool).unwrap_or(false);
-            let outcome = runtime
-                .execute_action(
-                    agent_id,
-                    cursor_id,
-                    window_id,
-                    InputAction::TypeText { text, sensitive },
-                    None,
-                    verify,
-                )
-                .map_err(|e| e.to_string())?;
+            let outcome = runtime.execute_action_if_current(
+                agent_id,
+                cursor_id,
+                window_id,
+                InputAction::TypeText { text, sensitive },
+                args.get("snapshot_id").and_then(Value::as_str),
+                verify,
+                None,
+                &options,
+                generation,
+            )?;
             Ok(text_result(&json!(outcome)))
         }
         "press_key" => {
@@ -1098,16 +1363,17 @@ fn dispatch_inner<B: PlatformBackend>(
                         .collect()
                 })
                 .unwrap_or_default();
-            let outcome = runtime
-                .execute_action(
-                    agent_id,
-                    cursor_id,
-                    window_id,
-                    InputAction::PressKey { key, modifiers },
-                    None,
-                    false,
-                )
-                .map_err(|e| e.to_string())?;
+            let outcome = runtime.execute_action_if_current(
+                agent_id,
+                cursor_id,
+                window_id,
+                InputAction::PressKey { key, modifiers },
+                args.get("snapshot_id").and_then(Value::as_str),
+                false,
+                None,
+                &options,
+                generation,
+            )?;
             Ok(text_result(&json!(outcome)))
         }
         "invoke_element" => {
@@ -1128,26 +1394,27 @@ fn dispatch_inner<B: PlatformBackend>(
                 "expand" => ElementAction::Expand,
                 "collapse" => ElementAction::Collapse,
                 "scroll" => ElementAction::Scroll {
-                    vertical: args.get("vertical").and_then(Value::as_i64).unwrap_or(0) as i32,
-                    horizontal: args.get("horizontal").and_then(Value::as_i64).unwrap_or(0) as i32,
+                    vertical: optional_offset(args, "vertical", 0)?,
+                    horizontal: optional_offset(args, "horizontal", 0)?,
                 },
                 "select" => ElementAction::Select,
-                other => return Err(format!("unknown invoke_element action '{other}'")),
+                other => return Err(format!("unknown invoke_element action '{other}'").into()),
             };
             let verify = args.get("verify").and_then(Value::as_bool).unwrap_or(true);
-            let outcome = runtime
-                .execute_action(
-                    agent_id,
-                    cursor_id,
-                    window_id,
-                    InputAction::InvokeElement {
-                        element_id,
-                        element_action,
-                    },
-                    None,
-                    verify,
-                )
-                .map_err(|e| e.to_string())?;
+            let outcome = runtime.execute_action_if_current(
+                agent_id,
+                cursor_id,
+                window_id,
+                InputAction::InvokeElement {
+                    element_id,
+                    element_action,
+                },
+                args.get("snapshot_id").and_then(Value::as_str),
+                verify,
+                None,
+                &options,
+                generation,
+            )?;
             Ok(text_result(&json!(outcome)))
         }
         "get_state" => {
@@ -1168,14 +1435,18 @@ fn dispatch_inner<B: PlatformBackend>(
         }
         "resume" => {
             let agent_id = req_str(args, "agent_id")?;
-            runtime.resume(agent_id).map_err(|e| e.to_string())?;
+            runtime.resume_if_current(agent_id, generation)?;
             Ok(text_result(&json!({ "resumed": agent_id })))
         }
         "emergency_stop" => {
             let reset = args.get("reset").and_then(Value::as_bool).unwrap_or(false);
             if reset {
-                runtime.reset_emergency_stop();
-                Ok(text_result(&json!({ "emergency_stopped": false })))
+                runtime
+                    .try_reset_emergency_stop_if_current(generation.0)
+                    .map_err(|e| e.to_string())?;
+                Ok(text_result(
+                    &json!({ "emergency_stopped": runtime.is_emergency_stopped() }),
+                ))
             } else {
                 let reason = args
                     .get("reason")
@@ -1224,14 +1495,14 @@ fn dispatch_inner<B: PlatformBackend>(
             {
                 "shared_read" => LockMode::SharedRead,
                 "exclusive_write" => LockMode::ExclusiveWrite,
-                other => return Err(format!("unknown lock_mode '{other}'")),
+                other => return Err(format!("unknown lock_mode '{other}'").into()),
             };
             let wait_policy = match args.get("wait_timeout_ms").and_then(Value::as_u64) {
                 Some(ms) if ms > 0 => LockWaitPolicy::WaitTimeout { timeout_ms: ms },
                 _ => LockWaitPolicy::FailFast,
             };
             let grant = runtime
-                .acquire_resource(agent_id, resource, lock_mode, wait_policy)
+                .acquire_resource_if_current(agent_id, resource, lock_mode, wait_policy, generation)
                 .map_err(|e| e.to_string())?;
             Ok(text_result(&json!({ "granted": true, "lock": grant })))
         }
@@ -1263,7 +1534,7 @@ fn dispatch_inner<B: PlatformBackend>(
                 "explicit_resume" => ResumePolicy::ExplicitResume,
                 "replan" => ResumePolicy::Replan,
                 "abort" => ResumePolicy::Abort,
-                other => return Err(format!("unknown resume policy '{other}'")),
+                other => return Err(format!("unknown resume policy '{other}'").into()),
             };
             runtime.set_resume_policy(agent_id, policy);
             Ok(text_result(&json!({
@@ -1376,16 +1647,14 @@ fn dispatch_inner<B: PlatformBackend>(
             Ok(text_result(&json!(status)))
         }
         "register_cdp_endpoint" => {
+            validate_registration(args)?;
             let endpoint_id = req_str(args, "endpoint_id")?.to_string();
             let host = args
                 .get("host")
                 .and_then(Value::as_str)
                 .unwrap_or("127.0.0.1")
                 .to_string();
-            let port = args
-                .get("port")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| "missing numeric 'port'".to_string())? as u16;
+            let port = port_number(args)?;
             let matched_apps = args
                 .get("matched_apps")
                 .and_then(Value::as_array)
@@ -1412,17 +1681,18 @@ fn dispatch_inner<B: PlatformBackend>(
             Ok(text_result(&json!({ "registered": true, "endpoint": registered })))
         }
         "register_adapter" => {
-            let port = args
-                .get("port")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| "missing numeric 'port'".to_string())? as u16;
+            validate_registration(args)?;
+            let port = port_number(args)?;
             let auth_token = args
                 .get("auth_token")
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let info = if args.get("preset").and_then(Value::as_str) == Some("blender_ipc") {
-                let adapter =
-                    JsonRpcAppAdapter::blender_ipc(port, auth_token).map_err(|e| e.to_string())?;
+                let adapter = JsonRpcAppAdapter::blender_ipc_with_probe(
+                    port,
+                    auth_token,
+                    runtime.backend().side_effect_probe(),
+                )?;
                 runtime.register_adapter(std::sync::Arc::new(adapter))
             } else {
                 let adapter_id = req_str(args, "adapter_id")?.to_string();
@@ -1493,7 +1763,7 @@ fn dispatch_inner<B: PlatformBackend>(
             {
                 "visual" => ReplayMode::Visual,
                 "execute" => ReplayMode::Execute,
-                other => return Err(format!("unknown replay mode '{other}'")),
+                other => return Err(format!("unknown replay mode '{other}'").into()),
             };
             let speed_scale = args
                 .get("speed_scale")
@@ -1504,8 +1774,37 @@ fn dispatch_inner<B: PlatformBackend>(
                 .map_err(|e| e.to_string())?;
             Ok(text_result(&json!(summary)))
         }
-        other => Err(format!("unknown tool '{other}'")),
+        other => Err(format!("unknown tool '{other}'").into()),
     }
+}
+
+// Silently dropping a malformed app list or title filter could broaden routing.
+fn validate_registration(args: &Value) -> Result<(), ToolFailure> {
+    let invalid = || ToolFailure::from(
+        "Invalid target selection. Nothing registered. / 対象の指定が無効なため登録しませんでした。",
+    );
+    for key in ["host", "endpoint_id", "adapter_id", "title_filter", "path", "preset"] {
+        if args.get(key).is_some_and(|v| v.as_str().is_none_or(|s| s.trim().is_empty())) {
+            return Err(invalid());
+        }
+    }
+    if args.get("preset").is_some_and(|v| v != "blender_ipc")
+        || args.get("auth_token").is_some_and(|v| !v.is_string())
+    {
+        return Err(invalid());
+    }
+    for key in ["matched_apps", "semantic_actions"] {
+        if let Some(value) = args.get(key) {
+            let values = value.as_array().ok_or_else(invalid)?;
+            if values
+                .iter()
+                .any(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
+            {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn text_result(val: &Value) -> Value {
@@ -1562,6 +1861,40 @@ fn collect_compact_ui_elements(
     }
 }
 
+fn parse_rect(value: &Value) -> Result<RectI32, String> {
+    serde_json::from_value::<RectI32>(value.clone())
+        .ok()
+        .filter(|r| r.right > r.left && r.bottom > r.top)
+        .ok_or_else(|| "Invalid rectangle / 範囲指定が無効です".into())
+}
+
+fn optional_limit(args: &Value, field: &str) -> Result<Option<u32>, String> {
+    args.get(field)
+        .map(|v| {
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| *n != 0)
+                .ok_or_else(|| format!("Invalid size / サイズが無効です ({field})"))
+        })
+        .transpose()
+}
+
+fn optional_offset(args: &Value, field: &str, default: i32) -> Result<i32, String> {
+    args.get(field).map_or(Ok(default), |v| {
+        v.as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| format!("Invalid offset / 移動量が無効です ({field})"))
+    })
+}
+
+fn port_number(args: &Value) -> Result<u16, String> {
+    args.get("port")
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|port| *port > 0)
+        .ok_or_else(|| "Invalid port / ポート番号が無効です".into())
+}
+
 fn req_str<'a>(args: &'a Value, field: &str) -> Result<&'a str, String> {
     args.get(field)
         .and_then(Value::as_str)
@@ -1580,8 +1913,8 @@ fn req_window_id(args: &Value, field: &str) -> Result<WindowId, String> {
 }
 
 fn opt_window_id(args: &Value, field: &str) -> Result<Option<WindowId>, String> {
-    match args.get(field).and_then(Value::as_str) {
-        Some(raw) => raw.parse::<WindowId>().map(Some).map_err(|e| e.to_string()),
+    match args.get(field) {
+        Some(_) => req_window_id(args, field).map(Some),
         None => Ok(None),
     }
 }
@@ -1625,11 +1958,8 @@ fn parse_resource_kind(args: &Value) -> Result<ResourceKind, String> {
             element_id: req_str(args, "element_id")?.to_string(),
         }),
         "process" => {
-            let pid = args
-                .get("pid")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| "missing numeric 'pid' for process resource".to_string())?
-                as u32;
+            let pid = optional_limit(args, "pid")?
+                .ok_or_else(|| "Missing PID / PIDがありません".to_string())?;
             Ok(ResourceKind::Process { pid })
         }
         "app_session" => Ok(ResourceKind::AppSession {
@@ -1668,9 +1998,12 @@ fn parse_character_profile(args: &Value) -> Option<CharacterProfile> {
 }
 
 fn parse_allowed_ops(args: &Value) -> Result<Option<AgentPermissions>, String> {
-    let Some(arr) = args.get("allowed_ops").and_then(Value::as_array) else {
+    let Some(value) = args.get("allowed_ops") else {
         return Ok(None);
     };
+    let arr = value
+        .as_array()
+        .ok_or_else(|| "Invalid permissions / 操作権限が無効です".to_string())?;
     let mut perms = AgentPermissions::default();
     perms.allowed_ops.clear();
     for v in arr {

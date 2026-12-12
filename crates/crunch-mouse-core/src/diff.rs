@@ -21,6 +21,23 @@ pub struct ImageDiffResult {
     pub meaningful_change: bool,
 }
 
+impl ImageDiffResult {
+    /// Use only after comparing both complete pixel buffers for equality.
+    pub fn identical(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            changed_pixels: 0,
+            total_pixels: u64::from(width) * u64::from(height),
+            diff_ratio: 0.0,
+            mean_abs_diff: 0.0,
+            ssim: 1.0,
+            changed_regions: Vec::new(),
+            meaningful_change: false,
+        }
+    }
+}
+
 /// Computes normalized SAD, changed-pixel ratio, luminance SSIM, and merged changed bounding boxes
 /// between two tightly packed RGBA8 buffers of the same dimensions.
 pub fn compute_image_diff(
@@ -38,6 +55,10 @@ pub fn compute_image_diff(
         || after_rgba.len() != expected_len
     {
         return None;
+    }
+
+    if before_rgba == after_rgba {
+        return Some(ImageDiffResult::identical(width, height));
     }
 
     const PIXEL_DIFF_THRESHOLD: u32 = 12; // sum of |dR|+|dG|+|dB| > 12 avoids subpixel noise

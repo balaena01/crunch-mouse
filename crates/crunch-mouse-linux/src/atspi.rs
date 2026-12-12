@@ -16,6 +16,50 @@ const ATSPI_COORD_TYPE_SCREEN: u32 = 0;
 
 type AtSpiRef = (String, OwnedObjectPath);
 
+/// AT-SPI GetState returns a bit set in 32-bit words. Missing words are not evidence
+/// of a disabled control. Distinguish unavailable state from a successful read.
+#[derive(PartialEq, Debug)]
+struct AccessibleState {
+    enabled: bool,
+    showing: bool,
+    toggle: Option<&'static str>,
+}
+
+fn accessible_state(words: &[u32], role: &str) -> Option<AccessibleState> {
+    let first = *words.first()?;
+    let checked = first & (1 << 4) != 0;
+    let defunct = first & (1 << 6) != 0;
+    let enabled = first & (1 << 8) != 0;
+    let showing = first & (1 << 25) != 0;
+    let stale = first & (1 << 27) != 0;
+    if defunct || stale {
+        return None;
+    }
+    let toggle = matches!(
+        role,
+        "check box"
+            | "check menu item"
+            | "radio button"
+            | "radio menu item"
+            | "toggle button"
+            | "switch"
+    )
+    .then(|| {
+        if words.get(1).is_some_and(|v| v & 1 != 0) {
+            "indeterminate"
+        } else if checked {
+            "on"
+        } else {
+            "off"
+        }
+    });
+    Some(AccessibleState {
+        enabled,
+        showing,
+        toggle,
+    })
+}
+
 fn atspi_err(msg: impl Into<String>) -> CoreError {
     CoreError::BackendExecutionFailed {
         backend: "at_spi2".into(),
@@ -38,7 +82,7 @@ impl AtSpi2Backend {
 
     /// Connects to the AT-SPI2 accessibility bus via `AT_SPI_BUS_ADDRESS` or session D-Bus
     /// `org.a11y.Bus::GetAddress`. Returns a clean error (never panics) when unavailable.
-    fn connect_a11y_bus() -> Result<Connection, CoreError> {
+    pub(crate) fn connect_a11y_bus() -> Result<Connection, CoreError> {
         if std::env::var("NO_AT_BRIDGE").ok().as_deref() == Some("1") {
             return Err(atspi_err(
                 "AT-SPI2 is disabled in this environment (NO_AT_BRIDGE=1)",
@@ -92,7 +136,7 @@ impl AtSpi2Backend {
         Some((bus.to_string(), path.to_string()))
     }
 
-    fn get_connection_pid(conn: &Connection, bus_name: &str) -> Option<u32> {
+    pub(crate) fn get_connection_pid(conn: &Connection, bus_name: &str) -> Option<u32> {
         let proxy = Proxy::new(
             conn,
             "org.freedesktop.DBus",
@@ -116,68 +160,79 @@ impl AtSpi2Backend {
             .call("GetChildren", &())
             .map_err(|e| atspi_err(format!("AT-SPI2 root GetChildren failed: {e}")))?;
 
-        let lower_app = window.app_name.to_ascii_lowercase();
-        let lower_title = window.title.to_ascii_lowercase();
-        let mut fallback_match: Option<AtSpiRef> = None;
-
-        for (app_bus, app_path) in apps {
-            let pid_matches = window.pid != 0
-                && Self::get_connection_pid(conn, &app_bus) == Some(window.pid);
-            let (app_name, children): (String, Vec<AtSpiRef>) = {
-                let Ok(app_proxy) = Proxy::new(
-                    conn,
-                    app_bus.as_str(),
-                    app_path.as_str(),
-                    "org.a11y.atspi.Accessible",
-                ) else {
-                    continue;
-                };
-                let name = app_proxy.get_property("Name").unwrap_or_default();
-                let kids = app_proxy.call("GetChildren", &()).unwrap_or_default();
-                (name, kids)
-            };
-            let name_matches = !lower_app.is_empty()
-                && app_name.to_ascii_lowercase().contains(&lower_app);
-
-            if !pid_matches && !name_matches {
+        if window.pid == 0 || window.title.trim().is_empty() {
+            return Err(CoreError::TargetMismatch);
+        }
+        let mut found = None;
+        for (bus, path) in apps {
+            if !bus.starts_with(':') || Self::get_connection_pid(conn, &bus) != Some(window.pid) {
                 continue;
             }
-
-            for (win_bus, win_path) in children {
-                let win_title: String = {
-                    let Ok(win_proxy) = Proxy::new(
-                        conn,
-                        win_bus.as_str(),
-                        win_path.as_str(),
-                        "org.a11y.atspi.Accessible",
-                    ) else {
-                        continue;
-                    };
-                    win_proxy.get_property("Name").unwrap_or_default()
-                };
-                if !lower_title.is_empty()
-                    && win_title.to_ascii_lowercase() == lower_title
+            let app = Proxy::new(
+                conn,
+                bus.as_str(),
+                path.as_str(),
+                "org.a11y.atspi.Accessible",
+            )
+            .map_err(|_| CoreError::TargetMismatch)?;
+            let children: Vec<AtSpiRef> = app
+                .call("GetChildren", &())
+                .map_err(|_| CoreError::TargetMismatch)?;
+            for (child_bus, child_path) in children {
+                if child_bus != bus {
+                    continue;
+                }
+                if crate::wayland::is_accessible_window(window.window_id)
+                    && crate::wayland::accessible_id(
+                        &child_bus,
+                        child_path.as_str(),
+                        window.pid,
+                        window.process_start_time_100ns,
+                    ) != window.window_id
                 {
-                    return Ok((win_bus, win_path));
+                    continue;
                 }
-                if fallback_match.is_none() {
-                    fallback_match = Some((win_bus, win_path));
+                let title: String = Proxy::new(
+                    conn,
+                    child_bus.as_str(),
+                    child_path.as_str(),
+                    "org.a11y.atspi.Accessible",
+                )
+                .and_then(|p| p.get_property("Name"))
+                .map_err(|_| CoreError::TargetMismatch)?;
+                if title == window.title && found.replace((child_bus, child_path)).is_some() {
+                    return Err(CoreError::TargetMismatch);
                 }
-            }
-            if pid_matches {
-                if let Some(found) = fallback_match {
-                    return Ok(found);
-                }
-                return Ok((app_bus, app_path));
             }
         }
+        found.ok_or(CoreError::TargetMismatch)
+    }
 
-        fallback_match.ok_or_else(|| {
-            atspi_err(format!(
-                "no AT-SPI2 accessible window matched '{}' (pid={})",
-                window.app_name, window.pid
-            ))
-        })
+    fn validate_element(
+        conn: &Connection,
+        window: &WindowInfo,
+        bus: &str,
+        path: &str,
+    ) -> Result<(), CoreError> {
+        let (root_bus, root_path) = Self::find_window_root(conn, window)?;
+        if root_bus != bus {
+            return Err(CoreError::TargetMismatch);
+        }
+        let mut current = path.to_string();
+        for _ in 0..=24 {
+            if current == root_path.as_str() {
+                return Ok(());
+            }
+            let (owner, parent): AtSpiRef =
+                Proxy::new(conn, bus, current.as_str(), "org.a11y.atspi.Accessible")
+                    .and_then(|p| p.get_property("Parent"))
+                    .map_err(|_| CoreError::TargetMismatch)?;
+            if owner != root_bus || parent.as_str() == current {
+                break;
+            }
+            current = parent.to_string();
+        }
+        Err(CoreError::TargetMismatch)
     }
 
     /// Captures a structured AT-SPI2 accessibility tree for `window` without stealing focus.
@@ -235,7 +290,11 @@ impl AtSpi2Backend {
             .as_ref()
             .and_then(|p| p.call::<_, _, String>("GetRoleName", &()).ok())
             .unwrap_or_else(|| "unknown".into());
-        let is_password = is_password_role(role_id, &role_name);
+        let is_password = role_id == 0 || is_password_role(role_id, &role_name);
+        let state = acc
+            .as_ref()
+            .and_then(|p| p.call::<_, _, Vec<u32>>("GetState", &()).ok())
+            .and_then(|words| accessible_state(&words, &role_name));
 
         let bounding_rect = Proxy::new(conn, bus_name, path, "org.a11y.atspi.Component")
             .ok()
@@ -243,7 +302,9 @@ impl AtSpi2Backend {
                 p.call::<_, _, (i32, i32, i32, i32)>("GetExtents", &(ATSPI_COORD_TYPE_SCREEN))
                     .ok()
             })
-            .map(|(x, y, w, h)| RectI32::new(x, y, x + w.max(0), y + h.max(0)))
+            .map(|(x, y, w, h)| {
+                RectI32::new(x, y, x.saturating_add(w.max(0)), y.saturating_add(h.max(0)))
+            })
             .unwrap_or_default();
 
         let interfaces: Vec<String> = acc
@@ -251,6 +312,9 @@ impl AtSpi2Backend {
             .and_then(|p| p.call::<_, _, Vec<String>>("GetInterfaces", &()).ok())
             .unwrap_or_default();
         let mut supported_patterns = Vec::new();
+        if state.is_none() {
+            supported_patterns.push("StateUnavailable".into());
+        }
         for iface in &interfaces {
             if iface.ends_with(".Action") {
                 supported_patterns.push("Invoke".into());
@@ -280,6 +344,9 @@ impl AtSpi2Backend {
             if let Some(ref p) = acc {
                 if let Ok(raw_children) = p.call::<_, _, Vec<AtSpiRef>>("GetChildren", &()) {
                     for (cbus, cpath) in raw_children {
+                        if cbus != bus_name {
+                            continue;
+                        }
                         if *count >= max_nodes {
                             break;
                         }
@@ -305,17 +372,57 @@ impl AtSpi2Backend {
             automation_id: path.to_string(),
             class_name: bus_name.to_string(),
             bounding_rect,
-            enabled: true,
-            offscreen: false,
+            enabled: state.as_ref().is_some_and(|s| s.enabled),
+            offscreen: state.as_ref().is_some_and(|s| !s.showing),
             value,
-            toggle_state: None,
+            toggle_state: state.and_then(|s| s.toggle.map(str::to_string)),
             supported_patterns,
             parent_id,
             children,
         }
     }
 
+    pub fn element_bounds(window: &WindowInfo, id: &str) -> Result<RectI32, CoreError> {
+        let (bus, path) = Self::decode_element_id(id).ok_or(CoreError::TargetMismatch)?;
+        let conn = Self::connect_a11y_bus()?;
+        Self::validate_element(&conn, window, &bus, &path)?;
+        if Self::password_role(&conn, &bus, &path) {
+            return Err(CoreError::TargetMismatch);
+        }
+        let (x, y, w, h): (i32, i32, i32, i32) = Proxy::new(
+            &conn,
+            bus.as_str(),
+            path.as_str(),
+            "org.a11y.atspi.Component",
+        )
+        .and_then(|proxy| proxy.call("GetExtents", &(ATSPI_COORD_TYPE_SCREEN)))
+        .map_err(|_| CoreError::TargetMismatch)?;
+        let rect = RectI32::new(
+            x,
+            y,
+            x.checked_add(w).ok_or(CoreError::TargetMismatch)?,
+            y.checked_add(h).ok_or(CoreError::TargetMismatch)?,
+        );
+        if rect.is_empty() || window.client_rect.intersect(&rect) != Some(rect) {
+            return Err(CoreError::TargetMismatch);
+        }
+        Ok(rect)
+    }
+
     /// Detects whether an AT-SPI2 element ID refers to a password input control (FR-029).
+    pub fn is_password_in_window(window: &WindowInfo, element_id: &str) -> bool {
+        let Some((bus, path)) = Self::decode_element_id(element_id) else {
+            return true;
+        };
+        let Ok(conn) = Self::connect_a11y_bus() else {
+            return true;
+        };
+        if Self::validate_element(&conn, window, &bus, &path).is_err() {
+            return true;
+        }
+        Self::password_role(&conn, &bus, &path)
+    }
+
     pub fn is_password_element(element_id: &str) -> bool {
         let Some((bus, path)) = Self::decode_element_id(element_id) else {
             return false;
@@ -323,23 +430,26 @@ impl AtSpi2Backend {
         let Ok(conn) = Self::connect_a11y_bus() else {
             return false;
         };
-        let Ok(acc) = Proxy::new(&conn, bus.as_str(), path.as_str(), "org.a11y.atspi.Accessible")
-        else {
-            return false;
+        Self::password_role(&conn, &bus, &path)
+    }
+
+    fn password_role(conn: &Connection, bus: &str, path: &str) -> bool {
+        let Ok(acc) = Proxy::new(conn, bus, path, "org.a11y.atspi.Accessible") else {
+            return true;
         };
         let role_id = acc.call::<_, _, u32>("GetRole", &()).unwrap_or(0);
         let role_name = acc
             .call::<_, _, String>("GetRoleName", &())
             .unwrap_or_default();
-        is_password_role(role_id, &role_name)
+        role_id == 0 || is_password_role(role_id, &role_name)
     }
 
     /// Best-effort scan to detect password fields inside `window` for automatic redaction (FR-029).
     pub fn window_has_password_edit(window: &WindowInfo) -> bool {
         let Ok(tree) = Self::get_ui_tree(window, 6, 128) else {
-            return false;
+            return true;
         };
-        node_contains_password(&tree.root)
+        tree.element_count >= 128 || node_contains_password(&tree.root)
     }
 
     /// Computes a lightweight structural digest of the AT-SPI2 UI tree for post-action verification.
@@ -355,11 +465,13 @@ impl AtSpi2Backend {
         bus_name: &str,
         path: &str,
         action: &ElementAction,
+        check: &crunch_mouse_core::DispatchCheck<'_>,
     ) -> Result<String, CoreError> {
         match action {
             ElementAction::SetValue { value } => {
                 let edit = Proxy::new(conn, bus_name, path, "org.a11y.atspi.EditableText")
                     .map_err(|e| atspi_err(format!("EditableText proxy failed: {e}")))?;
+                check()?;
                 let ok: bool = edit
                     .call("SetTextContents", &(value.as_str()))
                     .map_err(|e| atspi_err(format!("EditableText::SetTextContents failed: {e}")))?;
@@ -383,10 +495,12 @@ impl AtSpi2Backend {
                 if n_actions <= 0 {
                     return Err(atspi_err("AT-SPI2 element exposes 0 actions"));
                 }
-                let preferred_idx = pick_action_index(&act, n_actions, action);
-                let ok: bool = act
-                    .call("DoAction", &(preferred_idx))
-                    .map_err(|e| atspi_err(format!("Action::DoAction({preferred_idx}) failed: {e}")))?;
+                let preferred_idx =
+                    pick_action_index(&act, n_actions, action).ok_or(CoreError::TargetMismatch)?;
+                check()?;
+                let ok: bool = act.call("DoAction", &(preferred_idx)).map_err(|e| {
+                    atspi_err(format!("Action::DoAction({preferred_idx}) failed: {e}"))
+                })?;
                 if ok {
                     Ok(format!("atspi_do_action:{preferred_idx}"))
                 } else {
@@ -407,7 +521,18 @@ impl InputBackend for AtSpi2Backend {
         BackendKind::AtSpi2
     }
 
+    fn supports_action_kind(&self, action: &InputAction) -> bool {
+        action.element_backend() == Some(BackendKind::AtSpi2)
+    }
+
     fn capabilities(&self, _window: &WindowInfo) -> BackendCapabilities {
+        if crate::wayland::is_accessible_window(_window.window_id) {
+            return BackendCapabilities {
+                kind: BackendKind::AtSpi2, supported_ops: vec![AllowedOp::ReadUiTree],
+                non_interfering: true, supports_unicode_text: false, supports_background_window: true,
+                notes: vec!["Wayland tree only. Shared input disabled. / Wayland は要素参照のみ。共有環境への入力は無効です。".into()],
+            };
+        }
         let available = Self::is_available();
         let mut notes = Vec::new();
         if available {
@@ -433,9 +558,22 @@ impl InputBackend for AtSpi2Backend {
 
     fn execute(
         &self,
-        _window: &WindowInfo,
+        window: &WindowInfo,
         action: &InputAction,
     ) -> Result<ExecutionOutcome, CoreError> {
+        self.execute_checked(window, action, &|| Ok(()))
+    }
+
+    fn execute_checked(
+        &self,
+        window: &WindowInfo,
+        action: &InputAction,
+        check: &crunch_mouse_core::DispatchCheck<'_>,
+    ) -> Result<ExecutionOutcome, CoreError> {
+        check()?;
+        if crate::wayland::is_accessible_window(window.window_id) {
+            return Err(CoreError::TargetMismatch);
+        }
         let start = Instant::now();
         let conn = Self::connect_a11y_bus()?;
         let evidence = match action {
@@ -448,7 +586,19 @@ impl InputBackend for AtSpi2Backend {
                         "invalid AT-SPI2 element_id '{element_id}' (expected 'atspi:<bus>|<path>')"
                     ))
                 })?;
-                Self::invoke_element_action(&conn, &bus, &path, element_action)?
+                Self::validate_element(&conn, window, &bus, &path)?;
+                let state = Proxy::new(
+                    &conn,
+                    bus.as_str(),
+                    path.as_str(),
+                    "org.a11y.atspi.Accessible",
+                )
+                .and_then(|acc| acc.call::<_, _, Vec<u32>>("GetState", &()))
+                .map_err(|_| CoreError::TargetMismatch)?;
+                if !accessible_state(&state, "").is_some_and(|s| s.enabled) {
+                    return Err(CoreError::TargetMismatch);
+                }
+                Self::invoke_element_action(&conn, &bus, &path, element_action, check)?
             }
             _ => {
                 return Err(CoreError::NoCompatibleBackend {
@@ -463,7 +613,7 @@ impl InputBackend for AtSpi2Backend {
         Ok(ExecutionOutcome {
             backend: BackendKind::AtSpi2,
             dispatched: true,
-            verification: VerificationStatus::Verified { evidence },
+            verification: VerificationStatus::Unverified { reason: evidence },
             side_effects: SideEffectReport {
                 moved_physical_cursor: false,
                 changed_foreground_window: false,
@@ -514,29 +664,52 @@ fn hash_node(node: &UiElementNode, h: &mut u64) {
     }
 }
 
-fn pick_action_index(proxy: &Proxy<'_>, n_actions: i32, action: &ElementAction) -> i32 {
+fn pick_action_index(proxy: &Proxy<'_>, n_actions: i32, action: &ElementAction) -> Option<i32> {
     let wanted: &[&str] = match action {
-        ElementAction::Toggle => &["toggle", "click", "press", "activate"],
-        ElementAction::Expand => &["expand", "expand or contract", "open", "click"],
-        ElementAction::Collapse => &["collapse", "expand or contract", "close", "click"],
-        ElementAction::Select => &["select", "activate", "click"],
+        ElementAction::Toggle => &["toggle"],
+        ElementAction::Expand => &["expand", "open"],
+        ElementAction::Collapse => &["collapse", "close"],
+        ElementAction::Select => &["select"],
         _ => &["click", "press", "activate"],
     };
     let count = n_actions.min(16);
     for idx in 0..count {
         if let Ok(name) = proxy.call::<_, _, String>("GetName", &(idx)) {
             let low = name.to_ascii_lowercase();
-            if wanted.iter().any(|w| low.contains(w)) {
-                return idx;
+            if wanted.contains(&low.trim()) {
+                return Some(idx);
             }
         }
     }
-    0
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atspi_state_distinguishes_disabled_unknown_and_mixed() {
+        let bits = (1 << 25) | (1 << 8) | (1 << 4);
+        assert_eq!(
+            accessible_state(&[bits, 0], "check box"),
+            Some(AccessibleState {
+                enabled: true,
+                showing: true,
+                toggle: Some("on"),
+            })
+        );
+        assert_eq!(
+            accessible_state(&[bits, 1], "toggle button")
+                .unwrap()
+                .toggle,
+            Some("indeterminate")
+        );
+        assert_eq!(accessible_state(&[0], "text").unwrap().toggle, None);
+        assert!(!accessible_state(&[0], "text").unwrap().enabled);
+        assert!(accessible_state(&[], "text").is_none());
+        assert!(accessible_state(&[bits | 1 << 6], "text").is_none());
+    }
 
     #[test]
     fn encodes_and_decodes_atspi_element_ids() {

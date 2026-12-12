@@ -1,11 +1,8 @@
-use std::collections::HashMap;
-use std::sync::Mutex;
-
 use crunch_mouse_core::{
     CaptureResult, CaptureStatus, CaptureTarget, RectI32, WindowId, WindowInfo,
 };
 use crunch_mouse_runtime::{
-    crop_rgba, finalize_capture, finalize_capture_with_prev, CaptureOptions, RgbaImage,
+    client_bounds, invalid_crop, CaptureOptions, FrameCache, FrameRequest, RgbaImage,
 };
 use x11rb::connection::Connection;
 use x11rb::protocol::composite::{self, ConnectionExt as CompositeExt, Redirect};
@@ -17,7 +14,7 @@ use crate::x11_window::X11Client;
 /// windows) + `GetImage` RGBA8 conversion and per-window clean-frame caching for diffs.
 #[derive(Default)]
 pub struct X11CaptureCache {
-    last_frames: Mutex<HashMap<WindowId, RgbaImage>>,
+    last_frames: FrameCache,
 }
 
 impl X11CaptureCache {
@@ -26,13 +23,11 @@ impl X11CaptureCache {
     }
 
     pub fn invalidate(&self, window_id: WindowId) {
-        if let Ok(mut g) = self.last_frames.lock() {
-            g.remove(&window_id);
-        }
+        self.last_frames.invalidate(window_id);
     }
 
     pub fn active_count(&self) -> usize {
-        self.last_frames.lock().map(|g| g.len()).unwrap_or(0)
+        self.last_frames.active_count()
     }
 
     pub fn capture_target(
@@ -42,6 +37,17 @@ impl X11CaptureCache {
         target: &CaptureTarget,
         options: &CaptureOptions,
     ) -> CaptureResult {
+        self.capture_for_delivery(client, window, target, options, &FrameRequest::full(target))
+    }
+
+    pub fn capture_for_delivery(
+        &self,
+        client: &X11Client,
+        window: Option<&WindowInfo>,
+        target: &CaptureTarget,
+        options: &CaptureOptions,
+        request: &FrameRequest,
+    ) -> CaptureResult {
         match target {
             CaptureTarget::Window | CaptureTarget::Client => {
                 let Some(win) = window else {
@@ -49,7 +55,7 @@ impl X11CaptureCache {
                         reason: "window capture requires window_id".into(),
                     });
                 };
-                self.capture_window(client, win, options)
+                self.capture_window_for_delivery(client, win, options, request)
             }
             CaptureTarget::SubRect { rect } => {
                 let Some(win) = window else {
@@ -59,7 +65,7 @@ impl X11CaptureCache {
                 };
                 let mut opts = options.clone();
                 opts.crop_rect = Some(*rect);
-                self.capture_window(client, win, &opts)
+                self.capture_window_for_delivery(client, win, &opts, request)
             }
             CaptureTarget::Desktop => {
                 let screen = &client.conn.setup().roots[client.screen_num];
@@ -67,7 +73,8 @@ impl X11CaptureCache {
                 let h = u32::from(screen.height_in_pixels);
                 let rect = RectI32::new(0, 0, w as i32, h as i32);
                 match grab_drawable_rgba(client, client.root, 0, 0, w, h) {
-                    Ok(img) => finalize_capture(
+                    Ok(img) => self.last_frames.render(
+                        request,
                         img,
                         "x11_root_get_image".into(),
                         WindowId::new(0, 0, 0),
@@ -99,7 +106,8 @@ impl X11CaptureCache {
                     mon.rect.width().max(1) as u32,
                     mon.rect.height().max(1) as u32,
                 ) {
-                    Ok(img) => finalize_capture(
+                    Ok(img) => self.last_frames.render(
+                        request,
                         img,
                         "x11_monitor_get_image".into(),
                         WindowId::new(0, 0, 0),
@@ -112,10 +120,26 @@ impl X11CaptureCache {
                     Err(reason) => CaptureResult::failed(CaptureStatus::Unavailable { reason }),
                 }
             }
-            CaptureTarget::UiElement { .. } => {
-                CaptureResult::failed(CaptureStatus::Unavailable {
-                    reason: "UiElement capture is not yet supported on X11; use Region or Window capture".into(),
-                })
+            CaptureTarget::UiElement { element_id } => {
+                let Some(win) = window else {
+                    return invalid_crop();
+                };
+                let Ok(rect) = crate::atspi::AtSpi2Backend::element_bounds(win, element_id) else {
+                    return invalid_crop();
+                };
+                let mut opts = options.clone();
+                opts.crop_rect = Some(RectI32::new(
+                    rect.left - win.client_rect.left,
+                    rect.top - win.client_rect.top,
+                    rect.right - win.client_rect.left,
+                    rect.bottom - win.client_rect.top,
+                ));
+                let result = self.capture_window_for_delivery(client, win, &opts, request);
+                if crate::atspi::AtSpi2Backend::element_bounds(win, element_id).ok() != Some(rect) {
+                    self.invalidate(win.window_id);
+                    return invalid_crop();
+                }
+                result
             }
         }
     }
@@ -125,6 +149,21 @@ impl X11CaptureCache {
         client: &X11Client,
         win: &WindowInfo,
         options: &CaptureOptions,
+    ) -> CaptureResult {
+        self.capture_window_for_delivery(
+            client,
+            win,
+            options,
+            &FrameRequest::full(&CaptureTarget::Window),
+        )
+    }
+
+    pub fn capture_window_for_delivery(
+        &self,
+        client: &X11Client,
+        win: &WindowInfo,
+        options: &CaptureOptions,
+        request: &FrameRequest,
     ) -> CaptureResult {
         if win.minimized {
             return CaptureResult::failed(CaptureStatus::Minimized);
@@ -140,40 +179,20 @@ impl X11CaptureCache {
             });
         }
 
-        let (mut img, method) = match capture_window_rgba(client, xwin) {
+        let capture_rect = match options.crop_rect {
+            Some(crop) => match client_bounds(win, crop) {
+                Some(rect) => rect,
+                None => return invalid_crop(),
+            },
+            None => win.window_rect,
+        };
+        let (img, method) = match capture_region(client, xwin, options.crop_rect) {
             Ok(pair) => pair,
             Err(reason) => return CaptureResult::failed(CaptureStatus::Unavailable { reason }),
         };
-
-        let capture_rect = if let Some(crop) = options.crop_rect {
-            let cx = crop.left.max(0) as u32;
-            let cy = crop.top.max(0) as u32;
-            let cw = crop.width().max(1) as u32;
-            let ch = crop.height().max(1) as u32;
-            if let Some(cropped) = crop_rgba(&img, cx, cy, cw, ch) {
-                img = cropped;
-                RectI32::new(
-                    win.client_rect.left + cx as i32,
-                    win.client_rect.top + cy as i32,
-                    win.client_rect.left + cx as i32 + img.width as i32,
-                    win.client_rect.top + cy as i32 + img.height as i32,
-                )
-            } else {
-                win.window_rect
-            }
-        } else {
-            win.window_rect
-        };
-
-        let prev_clean = self
-            .last_frames
-            .lock()
-            .ok()
-            .and_then(|g| g.get(&win.window_id).cloned());
-
-        let (result, clean_img) = finalize_capture_with_prev(
+        self.last_frames.render(
+            request,
             img,
-            prev_clean.as_ref(),
             method,
             win.window_id,
             win.window_rect,
@@ -181,16 +200,7 @@ impl X11CaptureCache {
             capture_rect,
             win.dpi,
             options,
-        );
-
-        if let Ok(mut g) = self.last_frames.lock() {
-            if g.len() >= 16 && !g.contains_key(&win.window_id) {
-                g.clear();
-            }
-            g.insert(win.window_id, clean_img);
-        }
-
-        result
+        )
     }
 
     pub fn capture_raw_rgba(
@@ -203,23 +213,25 @@ impl X11CaptureCache {
             return None;
         }
         let xwin = u32::try_from(win.native_id()).ok()?;
-        let (img, _) = capture_window_rgba(client, xwin).ok()?;
-        let final_img = if let Some(roi) = client_roi {
-            let cx = roi.left.max(0) as u32;
-            let cy = roi.top.max(0) as u32;
-            let cw = roi.width().max(1) as u32;
-            let ch = roi.height().max(1) as u32;
-            crop_rgba(&img, cx, cy, cw, ch).unwrap_or(img)
-        } else {
-            img
-        };
-        Some((final_img.width, final_img.height, final_img.data))
+        if let Some(rect) = client_roi {
+            client_bounds(win, rect)?;
+        }
+        let (img, _) = capture_region(client, xwin, client_roi).ok()?;
+        Some((img.width, img.height, img.data))
     }
 }
 
 /// Captures a window via `XComposite` offscreen redirect (if available) + `GetImage`,
 /// falling back cleanly to direct `GetImage` on the window drawable.
 pub fn capture_window_rgba(client: &X11Client, win: Window) -> Result<(RgbaImage, String), String> {
+    capture_region(client, win, None)
+}
+
+fn capture_region(
+    client: &X11Client,
+    win: Window,
+    roi: Option<RectI32>,
+) -> Result<(RgbaImage, String), String> {
     let geom = client
         .conn
         .get_geometry(win)
@@ -234,7 +246,19 @@ pub fn capture_window_rgba(client: &X11Client, win: Window) -> Result<(RgbaImage
 
     // Attempt XComposite redirect so occluded windows still have an offscreen backing pixmap.
     let composite_active = try_enable_composite_redirect(client, win);
-    let img = grab_drawable_rgba(client, win, 0, 0, w, h)?;
+    let surface = RectI32::new(0, 0, w as i32, h as i32);
+    let rect = roi.unwrap_or(surface);
+    if surface.intersect(&rect) != Some(rect) {
+        return Err("Invalid region / 取得範囲が無効です".into());
+    }
+    let img = grab_drawable_rgba(
+        client,
+        win,
+        rect.left,
+        rect.top,
+        rect.width() as u32,
+        rect.height() as u32,
+    )?;
     let method = if composite_active {
         "x11_composite_get_image".into()
     } else {
@@ -253,9 +277,9 @@ fn try_enable_composite_redirect(client: &X11Client, win: Window) -> bool {
     if !version_ok {
         return false;
     }
-    let _ = composite::redirect_window(&client.conn, win, Redirect::AUTOMATIC);
-    let _ = client.conn.flush();
-    true
+    composite::redirect_window(&client.conn, win, Redirect::AUTOMATIC)
+        .ok()
+        .is_some_and(|cookie| cookie.check().is_ok())
 }
 
 pub fn grab_drawable_rgba(
@@ -268,8 +292,8 @@ pub fn grab_drawable_rgba(
 ) -> Result<RgbaImage, String> {
     let w_u16 = u16::try_from(width).map_err(|_| "capture width exceeds u16::MAX".to_string())?;
     let h_u16 = u16::try_from(height).map_err(|_| "capture height exceeds u16::MAX".to_string())?;
-    let x_i16 = i16::try_from(x).unwrap_or(0);
-    let y_i16 = i16::try_from(y).unwrap_or(0);
+    let x_i16 = i16::try_from(x).map_err(|_| "Invalid X / X座標が無効です")?;
+    let y_i16 = i16::try_from(y).map_err(|_| "Invalid Y / Y座標が無効です")?;
 
     let reply = client
         .conn

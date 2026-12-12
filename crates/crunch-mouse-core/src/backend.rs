@@ -146,6 +146,77 @@ pub enum InputAction {
 }
 
 impl InputAction {
+    /// Validate both endpoints before preparing a capture or sending any part of a gesture.
+    pub fn validate_client_points(&self, window: &WindowInfo) -> Result<(), CoreError> {
+        let rect = window.client_rect;
+        let inside =
+            |x: i32, y: i32| (0..rect.width()).contains(&x) && (0..rect.height()).contains(&y);
+        let valid = match *self {
+            Self::Move { x, y }
+            | Self::Click { x, y, .. }
+            | Self::DoubleClick { x, y, .. }
+            | Self::MouseDown { x, y, .. }
+            | Self::MouseUp { x, y, .. }
+            | Self::Scroll { x, y, .. } => inside(x, y),
+            Self::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                ..
+            } => inside(from_x, from_y) && inside(to_x, to_y),
+            _ => true,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(CoreError::InvalidCoordinate {
+                reason:
+                    "Outside the client area. No input sent. / 操作領域外のため入力しませんでした。"
+                        .into(),
+            })
+        }
+    }
+
+    pub(crate) fn clipboard_op(&self, held: &[String]) -> Option<AllowedOp> {
+        let (key, modifiers): (&str, &[String]) = match self {
+            Self::PressKey { key, modifiers } => (key, modifiers),
+            Self::KeyDown { key } => (key, &[]),
+            _ => return None,
+        };
+        let has = |names: &[&str]| {
+            modifiers
+                .iter()
+                .chain(held)
+                .any(|m| names.iter().any(|name| m.trim().eq_ignore_ascii_case(name)))
+        };
+        let ctrl = has(&["ctrl", "control", "meta", "cmd", "command", "super", "win"]);
+        let shift = has(&["shift"]);
+        match key.trim().to_ascii_lowercase().as_str() {
+            "c" | "x" | "insert" | "ins" if ctrl => Some(AllowedOp::ClipboardWrite),
+            "v" if ctrl => Some(AllowedOp::ClipboardRead),
+            "insert" | "ins" if shift => Some(AllowedOp::ClipboardRead),
+            "delete" | "del" if shift => Some(AllowedOp::ClipboardWrite),
+            _ => None,
+        }
+    }
+
+    /// Namespaced element references belong to exactly one backend. A stale reference
+    /// must never be reinterpreted as a selector by a different application.
+    pub fn element_backend(&self) -> Option<BackendKind> {
+        let Self::InvokeElement { element_id, .. } = self else {
+            return None;
+        };
+        match element_id.split_once(':')?.0 {
+            "uia" | "aid" | "name" => Some(BackendKind::UiAutomation),
+            "atspi" => Some(BackendKind::AtSpi2),
+            "macax" => Some(BackendKind::MacAx),
+            "ax" | "dom" | "cdp" => Some(BackendKind::Cdp),
+            "adapter" => Some(BackendKind::AppAdapter),
+            _ => None,
+        }
+    }
+
     pub fn required_op(&self) -> AllowedOp {
         match self {
             Self::Move { .. } => AllowedOp::Move,
@@ -242,11 +313,42 @@ pub struct ExecutionOutcome {
     pub diff: Option<ImageDiffResult>,
 }
 
+/// Cooperative cancellation point, including emergency stop and ownership changes.
+pub type DispatchCheck<'a> = dyn Fn() -> Result<(), CoreError> + 'a;
+
+/// Press a chord incrementally and unwind only keys that were sent. Cancellation
+/// and errors must never prevent the best-effort releases in reverse order.
+pub fn dispatch_chord<K: Copy>(
+    modifiers: &[K],
+    main: K,
+    check: &DispatchCheck<'_>,
+    mut send: impl FnMut(bool, K) -> Result<(), CoreError>,
+) -> Result<(), CoreError> {
+    let mut held = Vec::with_capacity(modifiers.len() + 1);
+    let mut result = Ok(());
+    for &key in modifiers.iter().chain(std::iter::once(&main)) {
+        if let Err(err) = check().and_then(|()| send(true, key)) {
+            result = Err(err);
+            break;
+        }
+        held.push(key);
+    }
+    for key in held.into_iter().rev() {
+        result = result.and(send(false, key));
+    }
+    result
+}
+
 /// Common interface implemented by every input backend (FR-005).
 pub trait InputBackend: Send + Sync {
     fn kind(&self) -> BackendKind;
 
     fn capabilities(&self, window: &WindowInfo) -> BackendCapabilities;
+
+    /// Cheap kind filter, before platform capability probes such as accessibility bus discovery.
+    fn supports_action_kind(&self, _action: &InputAction) -> bool {
+        true
+    }
 
     fn is_compatible(&self, window: &WindowInfo, action: &InputAction) -> bool {
         let caps = self.capabilities(window);
@@ -258,6 +360,18 @@ pub trait InputBackend: Send + Sync {
         window: &WindowInfo,
         action: &InputAction,
     ) -> Result<ExecutionOutcome, CoreError>;
+
+    /// Multi-step backends check again between sends. Only report NoCompatibleBackend
+    /// when no input was sent. Other errors are terminal even on legacy backends.
+    fn execute_checked(
+        &self,
+        window: &WindowInfo,
+        action: &InputAction,
+        check: &DispatchCheck<'_>,
+    ) -> Result<ExecutionOutcome, CoreError> {
+        check()?;
+        self.execute(window, action)
+    }
 
     fn verify(
         &self,
@@ -313,8 +427,17 @@ impl BackendSelector {
             .iter()
             .map(|b| b.as_ref())
             .filter(|b| {
+                if !b.supports_action_kind(action)
+                    || action
+                        .element_backend()
+                        .is_some_and(|kind| kind != b.kind())
+                {
+                    return false;
+                }
                 let caps = b.capabilities(window);
-                if mode.forbids_fallback_to_interfering() && !caps.non_interfering {
+                if caps.kind != b.kind()
+                    || (mode.forbids_fallback_to_interfering() && !caps.supports_strict_isolated())
+                {
                     return false;
                 }
                 b.is_compatible(window, action)
@@ -359,7 +482,32 @@ impl BackendSelector {
         window: &WindowInfo,
         action: &InputAction,
     ) -> Result<ExecutionOutcome, CoreError> {
-        let candidates = Self::select_candidates(backends, mode, window, action);
+        Self::execute_checked(backends, mode, window, action, &|| Ok(()))
+    }
+
+    pub fn execute_checked(
+        backends: &[Box<dyn InputBackend>],
+        mode: OperationMode,
+        window: &WindowInfo,
+        action: &InputAction,
+        check: &DispatchCheck<'_>,
+    ) -> Result<ExecutionOutcome, CoreError> {
+        Self::execute_checked_on(backends, mode, window, action, check, None)
+    }
+
+    pub fn execute_checked_on(
+        backends: &[Box<dyn InputBackend>],
+        mode: OperationMode,
+        window: &WindowInfo,
+        action: &InputAction,
+        check: &DispatchCheck<'_>,
+        required_backend: Option<BackendKind>,
+    ) -> Result<ExecutionOutcome, CoreError> {
+        check()?;
+        let mut candidates = Self::select_candidates(backends, mode, window, action);
+        if let Some(kind) = required_backend {
+            candidates.retain(|backend| backend.kind() == kind);
+        }
         if candidates.is_empty() {
             return Err(CoreError::NoCompatibleBackend {
                 reason: format!(
@@ -375,25 +523,32 @@ impl BackendSelector {
         let mut last_err: Option<CoreError> = None;
 
         for backend in candidates {
-            match backend.execute(window, action) {
+            check()?;
+            // Once a backend has control, cancellation may arrive between two sends.
+            // Preserve preflight errors above, but never invite a retry of a partial gesture.
+            let during_dispatch = || {
+                check().map_err(|_| CoreError::DeliveryUncertain {
+                    backend: format!("{:?}", backend.kind()),
+                })
+            };
+            match backend.execute_checked(window, action, &during_dispatch) {
                 Ok(outcome) => {
-                    let succeeded_dispatch = outcome.dispatched
-                        && !matches!(
-                            outcome.verification,
-                            VerificationStatus::Failed { .. } | VerificationStatus::Denied { .. }
-                        );
-                    if succeeded_dispatch {
-                        return Ok(outcome);
-                    }
-                    // Prevent double execution if the action may already have executed.
-                    if outcome.side_effects.may_have_executed {
+                    if outcome.dispatched
+                        || outcome.side_effects.may_have_executed
+                        || outcome.side_effects.dispatched_to_target
+                        || matches!(outcome.verification, VerificationStatus::Denied { .. })
+                    {
                         return Ok(outcome);
                     }
                     last_outcome = Some(outcome);
                 }
-                Err(err) => {
-                    last_err = Some(err);
+                Err(err @ CoreError::NoCompatibleBackend { .. }) => last_err = Some(err),
+                Err(CoreError::BackendExecutionFailed { .. } | CoreError::IoError { .. }) => {
+                    return Err(CoreError::DeliveryUncertain {
+                        backend: format!("{:?}", backend.kind()),
+                    });
                 }
+                Err(err) => return Err(err),
             }
         }
 

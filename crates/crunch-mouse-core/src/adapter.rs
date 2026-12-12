@@ -3,7 +3,7 @@ use std::sync::{Arc, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{
-    BackendCapabilities, BackendKind, ExecutionOutcome, InputAction, InputBackend,
+    BackendCapabilities, BackendKind, DispatchCheck, ExecutionOutcome, InputAction, InputBackend,
 };
 use crate::error::CoreError;
 use crate::permissions::AllowedOp;
@@ -57,6 +57,16 @@ pub trait AppAdapter: Send + Sync {
         window: &WindowInfo,
         action: &InputAction,
     ) -> Result<ExecutionOutcome, CoreError>;
+
+    fn execute_checked(
+        &self,
+        window: &WindowInfo,
+        action: &InputAction,
+        check: &DispatchCheck<'_>,
+    ) -> Result<ExecutionOutcome, CoreError> {
+        check()?;
+        self.execute(window, action)
+    }
 }
 
 /// Dynamic registry of `AppAdapter` plugins that plugs straight into `BackendSelector`
@@ -95,12 +105,17 @@ impl AdapterRegistry {
     }
 
     pub fn find_for_window(&self, window: &WindowInfo) -> Option<Arc<dyn AppAdapter>> {
-        self.adapters
-            .read()
-            .unwrap()
-            .iter()
-            .find(|a| a.matches_window(window))
-            .cloned()
+        self.resolve(window).ok().flatten()
+    }
+
+    pub fn resolve(&self, window: &WindowInfo) -> Result<Option<Arc<dyn AppAdapter>>, CoreError> {
+        let adapters = self.adapters.read().unwrap();
+        let mut matches = adapters.iter().filter(|a| a.matches_window(window));
+        let selected = matches.next().cloned();
+        if matches.next().is_some() {
+            return Err(CoreError::TargetMismatch);
+        }
+        Ok(selected)
     }
 }
 
@@ -150,12 +165,25 @@ impl InputBackend for AppAdapterBackend {
         window: &WindowInfo,
         action: &InputAction,
     ) -> Result<ExecutionOutcome, CoreError> {
+        self.execute_checked(window, action, &|| Ok(()))
+    }
+
+    fn execute_checked(
+        &self,
+        window: &WindowInfo,
+        action: &InputAction,
+        check: &DispatchCheck<'_>,
+    ) -> Result<ExecutionOutcome, CoreError> {
         let adapter =
             self.registry
-                .find_for_window(window)
+                .resolve(window)?
                 .ok_or_else(|| CoreError::NoCompatibleBackend {
                     reason: format!("no AppAdapter matched '{}'", window.app_name),
                 })?;
-        adapter.execute(window, action)
+        let caps = adapter.capabilities(window);
+        if !caps.supports_strict_isolated() || !caps.supported_ops.contains(&action.required_op()) {
+            return Err(CoreError::TargetMismatch);
+        }
+        adapter.execute_checked(window, action, check)
     }
 }

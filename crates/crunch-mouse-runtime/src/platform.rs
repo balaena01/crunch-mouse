@@ -11,6 +11,36 @@ use serde::{Deserialize, Serialize};
 
 use crate::image_ops::CaptureOptions;
 
+/// Environment checks are not evidence that a specific application's action succeeded.
+/// None means the check is target-specific or unavailable without interacting with the desktop.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct EnvironmentReport {
+    pub platform: String,
+    pub architecture: String,
+    pub session: String,
+    pub window_discovery: Option<bool>,
+    pub native_tree: Option<bool>,
+    pub native_capture: Option<bool>,
+    pub native_element_actions: Option<bool>,
+    pub native_coordinates: Option<bool>,
+    pub shared_pointer_injection: bool,
+    pub hotkey_registered: Option<bool>,
+    pub human_monitor_running: Option<bool>,
+    pub guidance: Vec<String>,
+}
+
+impl EnvironmentReport {
+    pub fn new(platform: &str) -> Self {
+        Self {
+            platform: platform.to_owned(),
+            architecture: std::env::consts::ARCH.into(),
+            session: "unknown".into(),
+            guidance: vec!["Checks show prerequisites only. Null means untested. / 前提条件のみを確認しました。null は未確認です。".into()],
+            ..Default::default()
+        }
+    }
+}
+
 /// High-level OS capability summary reported by a `PlatformBackend`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlatformCapabilities {
@@ -98,6 +128,15 @@ pub trait PlatformBackend: Send + Sync + 'static {
     /// Structured capability summary including virtual display isolation support.
     fn platform_capabilities(&self) -> PlatformCapabilities;
 
+    /// A read-only target must not become writable through another backend or plugin.
+    fn observation_only(&self, _window_id: WindowId) -> bool {
+        false
+    }
+
+    fn environment_report(&self) -> EnvironmentReport {
+        EnvironmentReport::new(self.platform_name())
+    }
+
     /// Optional one-time platform initialization (e.g. DPI awareness on Windows).
     fn init(&self) {}
 
@@ -184,6 +223,35 @@ pub trait PlatformBackend: Send + Sync + 'static {
         options: &CaptureOptions,
     ) -> CaptureResult;
 
+    /// Optional optimized pipeline. Existing external backends retain full-image behavior.
+    fn capture_for_delivery(
+        &self,
+        window: Option<&WindowInfo>,
+        target: &CaptureTarget,
+        options: &CaptureOptions,
+        _request: &crate::FrameRequest,
+    ) -> CaptureResult {
+        self.capture(window, target, options)
+    }
+
+    /// Optional window-only streaming path. The platform must check the lease before
+    /// starting, before returning a frame and before falling back to a one-shot read.
+    /// A false lease is a cancellation, not a request to try another capture method.
+    fn capture_acquired_window(
+        &self,
+        window: &WindowInfo,
+        target: &CaptureTarget,
+        options: &CaptureOptions,
+        request: &crate::FrameRequest,
+        _lease: &dyn Fn() -> bool,
+    ) -> CaptureResult {
+        self.capture_for_delivery(Some(window), target, options, request)
+    }
+
+    /// Cancel continuous window capture without waiting for the window's operation turn.
+    /// None stops every stream. One-shot backends need no special handling.
+    fn stop_capture_streams(&self, _agent: Option<&str>) {}
+
     /// Captures a raw RGBA8 buffer of a window or client-relative ROI for pixel-diff verification (FR-012).
     fn capture_raw_rgba(
         &self,
@@ -217,6 +285,19 @@ pub trait PlatformBackend: Send + Sync + 'static {
     }
 
     /// Samples live human activity non-blockingly for human-priority preemption (FR-018).
+    fn poll_human_targets(
+        &self,
+        windows: &[WindowId],
+    ) -> (HumanActivitySample, Vec<Option<WindowInfo>>) {
+        (
+            self.sample_human_activity(),
+            windows
+                .iter()
+                .map(|id| self.resolve_window(*id, &|_| None))
+                .collect(),
+        )
+    }
+
     fn sample_human_activity(&self) -> HumanActivitySample {
         HumanActivitySample::from_platform(
             0,

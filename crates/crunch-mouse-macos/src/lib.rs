@@ -1,6 +1,11 @@
 pub mod model;
 pub mod protocol;
 
+#[cfg(any(test, all(target_os = "macos", feature = "screen-capture-kit")))]
+mod stream;
+#[cfg(all(feature = "screen-capture-kit", any(target_os = "macos", test)))]
+mod sck;
+
 #[cfg(target_os = "macos")]
 pub mod ax;
 #[cfg(target_os = "macos")]

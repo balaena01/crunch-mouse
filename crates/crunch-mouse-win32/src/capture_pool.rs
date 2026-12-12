@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 use crunch_mouse_core::{
     CaptureResult, CaptureStatus, CaptureTarget, RectI32, WindowId, WindowInfo,
 };
+use crunch_mouse_runtime::image_ops::crop_shared;
+use crunch_mouse_runtime::{client_bounds, invalid_crop, FrameCache, FrameRequest};
 use windows::core::{factory, Interface};
 use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
 use windows::Graphics::Capture::{
@@ -26,12 +28,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::capture::{
-    capture_hwnd_print_window, capture_target, create_d3d11_device, crop_rgba,
-    finalize_capture_with_prev, fnv1a_64, readback_d3d11_texture, CaptureOptions, RgbaImage,
-    WinRtGuard,
+    capture_hwnd_print_window, capture_target_for_delivery, create_d3d11_device, fnv1a_64,
+    readback_with_staging, CaptureOptions, RgbaImage, WinRtGuard,
 };
 use crate::dpi::init_dpi_awareness;
-use crate::uia::UiAutomationBackend;
 use crate::window_discovery::u64_to_hwnd;
 
 const DEFAULT_MAX_SESSIONS: usize = 8;
@@ -39,7 +39,7 @@ const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(30);
 
 struct LatestFrame {
     seq: u64,
-    image: Option<RgbaImage>,
+    image: Option<Arc<RgbaImage>>,
 }
 
 struct PooledWgcSession {
@@ -157,6 +157,7 @@ impl PooledWgcSession {
         let latest_cb = Arc::clone(&latest);
         let device_cb = d3d_device.clone();
         let ctx_cb = d3d_ctx.clone();
+        let staging = Mutex::new(None);
 
         let token = frame_pool
             .FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, _>::new(
@@ -171,14 +172,17 @@ impl PooledWgcSession {
                                     if let Ok(tex) =
                                         unsafe { access.GetInterface::<ID3D11Texture2D>() }
                                     {
-                                        if let Ok(img) =
-                                            readback_d3d11_texture(&device_cb, &ctx_cb, &tex)
-                                        {
+                                        if let Ok(img) = readback_with_staging(
+                                            &device_cb,
+                                            &ctx_cb,
+                                            &tex,
+                                            &mut staging.lock().unwrap(),
+                                        ) {
                                             ever_received_frame_cb.store(true, Ordering::Release);
                                             let (lock, cvar) = &*latest_cb;
                                             if let Ok(mut guard) = lock.lock() {
                                                 guard.seq += 1;
-                                                guard.image = Some(img);
+                                                guard.image = Some(Arc::new(img));
                                                 cvar.notify_all();
                                             }
                                         }
@@ -217,7 +221,7 @@ impl PooledWgcSession {
         &mut self,
         wait_new_frame_ms: u64,
         cold_timeout_ms: u64,
-    ) -> Result<RgbaImage, String> {
+    ) -> Result<Arc<RgbaImage>, String> {
         self.last_used = Instant::now();
         let (lock, cvar) = &*self.latest;
         let mut guard = lock
@@ -244,11 +248,7 @@ impl PooledWgcSession {
         guard
             .image
             .as_ref()
-            .map(|img| RgbaImage {
-                width: img.width,
-                height: img.height,
-                data: img.data.clone(),
-            })
+            .map(Arc::clone)
             .ok_or_else(|| "timed out waiting for pooled WGC frame".to_string())
     }
 }
@@ -258,7 +258,7 @@ enum PoolCmd {
         window_id: WindowId,
         expected_size: (i32, i32),
         wait_new_frame_ms: u64,
-        reply: mpsc::Sender<Result<(RgbaImage, String), String>>,
+        reply: mpsc::Sender<Result<(Arc<RgbaImage>, String), String>>,
     },
     Invalidate {
         window_id: WindowId,
@@ -274,7 +274,7 @@ enum PoolCmd {
 pub struct WgcSessionPool {
     tx: Mutex<mpsc::Sender<PoolCmd>>,
     active_count: Arc<AtomicUsize>,
-    last_frames: Mutex<HashMap<WindowId, RgbaImage>>,
+    last_frames: FrameCache,
     worker_done: Arc<(Mutex<bool>, Condvar)>,
     handle: Option<JoinHandle<()>>,
 }
@@ -315,7 +315,7 @@ impl WgcSessionPool {
         Self {
             tx: Mutex::new(tx),
             active_count,
-            last_frames: Mutex::new(HashMap::new()),
+            last_frames: FrameCache::default(),
             worker_done,
             handle,
         }
@@ -329,9 +329,7 @@ impl WgcSessionPool {
         if let Ok(tx) = self.tx.lock() {
             let _ = tx.send(PoolCmd::Invalidate { window_id });
         }
-        if let Ok(mut frames) = self.last_frames.lock() {
-            frames.remove(&window_id);
-        }
+        self.last_frames.invalidate(window_id);
     }
 
     /// Captures a window/client/sub-rect/UI element using the pooled WGC session when possible,
@@ -342,10 +340,20 @@ impl WgcSessionPool {
         target: &CaptureTarget,
         options: &CaptureOptions,
     ) -> CaptureResult {
+        self.capture_for_delivery(window, target, options, &FrameRequest::full(target))
+    }
+
+    pub fn capture_for_delivery(
+        &self,
+        window: Option<&WindowInfo>,
+        target: &CaptureTarget,
+        options: &CaptureOptions,
+        request: &FrameRequest,
+    ) -> CaptureResult {
         init_dpi_awareness();
         match target {
             CaptureTarget::Desktop | CaptureTarget::Monitor { .. } => {
-                return capture_target(window, target, options);
+                return capture_target_for_delivery(window, target, options, request);
             }
             _ => {}
         }
@@ -377,14 +385,17 @@ impl WgcSessionPool {
         }
 
         if options.force_print_window {
-            return capture_target(Some(win), target, options);
+            return capture_target_for_delivery(Some(win), target, options, request);
         }
 
-        let (mut img, method) = match self.grab_raw_window_rgba(win, 0) {
+        let Some(desired) = crate::capture::desired_bounds(win, target, options) else {
+            return invalid_crop();
+        };
+        let (img, method) = match self.grab_raw_window_rgba(win, 0) {
             Ok((image, method)) => (image, method),
             Err(wgc_err) => match capture_hwnd_print_window(hwnd, win.window_rect) {
                 Ok(image) => (
-                    image,
+                    Arc::new(image),
                     format!("print_window_fallback (wgc_pool: {wgc_err})"),
                 ),
                 Err(pw_err) => {
@@ -397,96 +408,25 @@ impl WgcSessionPool {
             },
         };
 
-        let desired_abs_rect = if let Some(crop) = options.crop_rect {
-            RectI32::new(
-                win.client_rect.left + crop.left,
-                win.client_rect.top + crop.top,
-                win.client_rect.left + crop.right,
-                win.client_rect.top + crop.bottom,
-            )
-        } else {
-            match target {
-                CaptureTarget::Window => win.window_rect,
-                CaptureTarget::Client => {
-                    if win.client_rect.is_empty() {
-                        win.window_rect
-                    } else {
-                        win.client_rect
-                    }
-                }
-                CaptureTarget::SubRect { rect } => RectI32::new(
-                    win.client_rect.left + rect.left,
-                    win.client_rect.top + rect.top,
-                    win.client_rect.left + rect.right,
-                    win.client_rect.top + rect.bottom,
-                ),
-                CaptureTarget::UiElement { element_id } => {
-                    match UiAutomationBackend::get_element_rect(win, element_id) {
-                        Ok(r) if !r.is_empty() => r,
-                        Ok(_) => {
-                            return CaptureResult::failed(CaptureStatus::Unavailable {
-                                reason: format!(
-                                    "UI element '{element_id}' has empty bounding rect"
-                                ),
-                            });
-                        }
-                        Err(e) => {
-                            return CaptureResult::failed(CaptureStatus::Unavailable {
-                                reason: format!("failed to locate UI element '{element_id}': {e}"),
-                            });
-                        }
-                    }
-                }
-                CaptureTarget::Desktop | CaptureTarget::Monitor { .. } => unreachable!(),
-            }
+        if matches!(target, CaptureTarget::UiElement { .. })
+            && crate::capture::desired_bounds(win, target, options) != Some(desired)
+        {
+            return invalid_crop();
+        }
+        let Some(img) = crop_shared(img, win.window_rect, desired) else {
+            return invalid_crop();
         };
-
-        let capture_rect = if desired_abs_rect != win.window_rect {
-            let crop_x = (desired_abs_rect.left - win.window_rect.left).max(0) as u32;
-            let crop_y = (desired_abs_rect.top - win.window_rect.top).max(0) as u32;
-            let crop_w = desired_abs_rect.width().max(1) as u32;
-            let crop_h = desired_abs_rect.height().max(1) as u32;
-            if let Some(cropped) = crop_rgba(&img, crop_x, crop_y, crop_w, crop_h) {
-                img = cropped;
-                RectI32::new(
-                    win.window_rect.left + crop_x as i32,
-                    win.window_rect.top + crop_y as i32,
-                    win.window_rect.left + crop_x as i32 + img.width as i32,
-                    win.window_rect.top + crop_y as i32 + img.height as i32,
-                )
-            } else {
-                win.window_rect
-            }
-        } else {
-            win.window_rect
-        };
-
-        let prev_clean = self
-            .last_frames
-            .lock()
-            .ok()
-            .and_then(|g| g.get(&win.window_id).cloned());
-
-        let (result, clean_img) = finalize_capture_with_prev(
+        self.last_frames.render(
+            request,
             img,
-            prev_clean.as_ref(),
             method,
             win.window_id,
             win.window_rect,
             win.client_rect,
-            capture_rect,
+            desired,
             win.dpi,
             options,
-        );
-
-        if let Ok(mut frames) = self.last_frames.lock() {
-            if frames.len() >= 16 && !frames.contains_key(&win.window_id) {
-                frames.clear();
-            }
-            frames.insert(win.window_id, clean_img);
-        }
-
-        result
+        )
     }
 
     /// Captures a raw RGBA8 buffer of a window or client-relative ROI without encoding (FR-012 / Phase 4).
@@ -503,20 +443,21 @@ impl WgcSessionPool {
         {
             return None;
         }
+        let mut affinity = 0;
+        if unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) }.is_ok()
+            && (affinity == WDA_MONITOR.0 || affinity == WDA_EXCLUDEFROMCAPTURE.0)
+        {
+            return None;
+        }
+        let rect = match client_roi {
+            Some(roi) => client_bounds(win, roi)?,
+            None => win.window_rect,
+        };
         let img = capture_hwnd_print_window(hwnd, win.window_rect)
+            .map(Arc::new)
             .or_else(|_| self.grab_raw_window_rgba(win, 25).map(|(i, _)| i))
             .ok()?;
-        let cropped = if let Some(roi) = client_roi {
-            let abs_left = win.client_rect.left + roi.left;
-            let abs_top = win.client_rect.top + roi.top;
-            let cx = (abs_left - win.window_rect.left).max(0) as u32;
-            let cy = (abs_top - win.window_rect.top).max(0) as u32;
-            let cw = roi.width().max(1) as u32;
-            let ch = roi.height().max(1) as u32;
-            crop_rgba(&img, cx, cy, cw, ch).unwrap_or(img)
-        } else {
-            img
-        };
+        let cropped = Arc::unwrap_or_clone(crop_shared(img, win.window_rect, rect)?);
         Some((cropped.width, cropped.height, cropped.data))
     }
 
@@ -530,7 +471,7 @@ impl WgcSessionPool {
         &self,
         win: &WindowInfo,
         wait_new_frame_ms: u64,
-    ) -> Result<(RgbaImage, String), String> {
+    ) -> Result<(Arc<RgbaImage>, String), String> {
         let (reply_tx, reply_rx) = mpsc::channel();
         {
             let tx = self

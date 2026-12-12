@@ -65,10 +65,21 @@ pub struct LinuxBackend {
 impl LinuxBackend {
     pub fn new() -> Self {
         let registry = Arc::new(VirtualDisplayRegistry::new());
-        let initial_display = std::env::var("CRUNCH_MOUSE_ISOLATED_DISPLAY")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| std::env::var("DISPLAY").ok().filter(|s| !s.trim().is_empty()));
+        let initial_display = match std::env::var("CRUNCH_MOUSE_ISOLATED_DISPLAY") {
+            Ok(display) if !display.trim().is_empty() => {
+                let name = display.trim();
+                if registry.is_isolated(name)
+                    && X11Client::connect(Some(name)).is_ok_and(|client| registry.verify(&client))
+                {
+                    Some(name.to_string())
+                } else {
+                    None
+                }
+            }
+            _ => std::env::var("DISPLAY")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+        };
         Self {
             active_display: Arc::new(RwLock::new(initial_display)),
             registry,
@@ -97,8 +108,20 @@ impl LinuxBackend {
 
     /// Registers an existing external isolated display and points this backend at it.
     pub fn attach_isolated_display(&self, display: &str) {
+        let _ = self.try_attach_isolated_display(display);
+    }
+
+    pub fn try_attach_isolated_display(&self, display: &str) -> Result<(), CoreError> {
+        let display = display.trim();
         self.registry.register_external_isolated(display);
-        *self.active_display.write().unwrap() = Some(display.trim().to_string());
+        let verified = self.registry.is_isolated(display)
+            && X11Client::connect(Some(display)).is_ok_and(|client| self.registry.verify(&client));
+        *self.active_display.write().unwrap() = verified.then(|| display.to_string());
+        if verified {
+            Ok(())
+        } else {
+            Err(CoreError::TargetMismatch)
+        }
     }
 
     pub fn active_display(&self) -> Option<String> {
@@ -110,7 +133,7 @@ impl LinuxBackend {
             .read()
             .unwrap()
             .as_deref()
-            .is_some_and(|d| self.registry.is_isolated(d))
+            .is_some_and(|d| self.registry.is_verified(d))
     }
 
     pub fn registry(&self) -> &Arc<VirtualDisplayRegistry> {
@@ -119,7 +142,11 @@ impl LinuxBackend {
 
     fn connect_x11(&self) -> Option<X11Client> {
         let disp = self.active_display.read().unwrap().clone()?;
-        X11Client::connect(Some(&disp)).ok()
+        let client = X11Client::connect(Some(&disp)).ok()?;
+        if self.registry.is_isolated(&disp) && !self.registry.verify(&client) {
+            return None;
+        }
+        Some(client)
     }
 }
 
@@ -140,12 +167,51 @@ impl PlatformBackend for LinuxBackend {
         "linux"
     }
 
+    fn observation_only(&self, window_id: WindowId) -> bool {
+        crate::wayland::is_accessible_window(window_id)
+    }
+
+    fn environment_report(&self) -> crunch_mouse_runtime::EnvironmentReport {
+        let mut report = crunch_mouse_runtime::EnvironmentReport::new("linux");
+        let x11 = self.connect_x11().is_some();
+        let wayland = crate::wayland::wayland_session();
+        let isolated = x11 && self.is_active_display_isolated();
+        let accessible = AtSpi2Backend::is_available();
+        report.session = match (isolated, x11, wayland) {
+            (true, _, _) => "isolated_x11",
+            (_, true, true) => "wayland_x11",
+            (_, false, true) => "wayland",
+            (_, true, false) => "x11",
+            _ => "headless",
+        }
+        .into();
+        report.window_discovery = Some(x11 || (wayland && accessible));
+        report.native_tree = Some((wayland || x11) && accessible);
+        report.native_capture = Some(x11);
+        report.native_element_actions = Some(x11 && accessible);
+        report.native_coordinates = Some(isolated);
+        if !isolated && std::env::var_os("CRUNCH_MOUSE_ISOLATED_DISPLAY").is_some() {
+            report.guidance.push("Isolated server unverified. XTest disabled. / 隔離サーバーを確認できないためXTestを無効にしました。".into());
+        }
+        if wayland && !isolated {
+            report.guidance.push(
+                "Native Wayland windows are read-only. / Wayland固有のウィンドウは参照専用です。"
+                    .into(),
+            );
+        }
+        if !isolated {
+            report.guidance.push("Use an isolated virtual display for XTest. / XTestには隔離ディスプレイが必要です。".into());
+        }
+        report
+    }
+
     fn platform_capabilities(&self) -> PlatformCapabilities {
         let x11_connected = self.connect_x11().is_some();
         let isolated = self.is_active_display_isolated();
         let atspi_ok = AtSpi2Backend::is_available();
-        let wayland_portal_hotkey =
-            !x11_connected && LinuxHotkeyManager::is_wayland_global_shortcuts_available();
+        let wayland = crate::wayland::wayland_session();
+        let wayland_portal_hotkey = (!x11_connected || wayland)
+            && LinuxHotkeyManager::is_wayland_global_shortcuts_available();
         let mut notes = vec![
             "Non-interfering STRICT_ISOLATED on shared desktops uses AT-SPI2, loopback CDP, and AppAdapter (XTest is strictly forbidden on shared desktops).".into(),
             "Coordinate-based XTest automation is permitted only inside managed or explicitly registered Xvfb/Xephyr isolated virtual displays.".into(),
@@ -165,17 +231,17 @@ impl PlatformBackend for LinuxBackend {
                 "AT-SPI2 D-Bus accessibility bus not detected in this session.".into(),
             );
         }
-        if isolated {
-            if let Some(disp) = self.active_display() {
-                notes.push(format!("Active isolated virtual display: {disp}"));
-            }
+        if wayland && !isolated {
+            notes.push("Native Wayland targets expose AT-SPI trees only. Use an isolated display for input. / Wayland 固有の対象は要素参照のみ。入力には隔離ディスプレイを使います。".into());
         }
         PlatformCapabilities {
             platform_name: "linux".into(),
+            // Static implementation support. EnvironmentReport describes live prerequisites.
             supports_native_strict_isolated: true,
             supports_virtual_display_isolation: true,
             supports_overlay: x11_connected && !isolated,
-            supports_global_hotkey: x11_connected || wayland_portal_hotkey,
+            supports_global_hotkey: (x11_connected && !wayland && !isolated)
+                || wayland_portal_hotkey,
             supports_human_monitor: x11_connected && !isolated,
             notes,
         }
@@ -194,11 +260,28 @@ impl PlatformBackend for LinuxBackend {
         exclude_window_ids: &HashSet<u64>,
         owner_lookup: &dyn Fn(WindowId) -> Option<String>,
     ) -> Vec<WindowInfo> {
-        let Some(x11) = self.connect_x11() else {
-            return Vec::new();
-        };
         let isolated = self.is_active_display_isolated();
-        x11.enumerate_windows(include_invisible, exclude_window_ids, isolated, owner_lookup)
+        let mut windows = self
+            .connect_x11()
+            .map(|x11| {
+                x11.enumerate_windows(
+                    include_invisible,
+                    exclude_window_ids,
+                    isolated,
+                    owner_lookup,
+                )
+            })
+            .unwrap_or_default();
+        if !isolated && crate::wayland::wayland_session() {
+            let x11_targets: HashSet<_> =
+                windows.iter().map(|w| (w.pid, w.title.clone())).collect();
+            windows.extend(
+                crate::wayland::list_accessible_windows(None, exclude_window_ids, owner_lookup)
+                    .into_iter()
+                    .filter(|w| !x11_targets.contains(&(w.pid, w.title.clone()))),
+            );
+        }
+        windows
     }
 
     fn resolve_window(
@@ -206,12 +289,30 @@ impl PlatformBackend for LinuxBackend {
         window_id: WindowId,
         owner_lookup: &dyn Fn(WindowId) -> Option<String>,
     ) -> Option<WindowInfo> {
-        let x11 = self.connect_x11()?;
         let isolated = self.is_active_display_isolated();
+        if self.observation_only(window_id) {
+            if isolated {
+                return None;
+            }
+            let mut matches = crate::wayland::list_accessible_windows(
+                Some(window_id),
+                &HashSet::new(),
+                owner_lookup,
+            );
+            return if matches.len() == 1 {
+                matches.pop()
+            } else {
+                None
+            };
+        }
+        let x11 = self.connect_x11()?;
         x11.resolve_window_id(window_id, isolated, owner_lookup)
     }
 
     fn is_window_alive(&self, window_id: WindowId) -> bool {
+        if self.observation_only(window_id) {
+            return self.resolve_window(window_id, &|_| None).is_some();
+        }
         let Some(x11) = self.connect_x11() else {
             return false;
         };
@@ -227,6 +328,9 @@ impl PlatformBackend for LinuxBackend {
     }
 
     fn monitor_for_window(&self, window: &WindowInfo) -> Option<MonitorInfo> {
+        if self.observation_only(window.window_id) {
+            return None;
+        }
         self.connect_x11()?.monitor_for_window(window)
     }
 
@@ -235,6 +339,9 @@ impl PlatformBackend for LinuxBackend {
         parent: &WindowInfo,
         policy: DialogInheritancePolicy,
     ) -> Vec<DialogInfo> {
+        if self.observation_only(parent.window_id) {
+            return Vec::new();
+        }
         let Some(x11) = self.connect_x11() else {
             return Vec::new();
         };
@@ -258,7 +365,7 @@ impl PlatformBackend for LinuxBackend {
             Arc::clone(&self.registry),
         );
         for rel in releases {
-            vdi.release_held_inputs(&rel.pressed_buttons, &rel.held_keys);
+            vdi.release_for_window(rel.target_window, &rel.pressed_buttons, &rel.held_keys);
         }
     }
 
@@ -275,8 +382,8 @@ impl PlatformBackend for LinuxBackend {
         AtSpi2Backend::window_has_password_edit(window)
     }
 
-    fn is_password_element(&self, _window: &WindowInfo, element_id: &str) -> bool {
-        AtSpi2Backend::is_password_element(element_id)
+    fn is_password_element(&self, window: &WindowInfo, element_id: &str) -> bool {
+        AtSpi2Backend::is_password_in_window(window, element_id)
     }
 
     fn compute_ui_tree_digest(&self, window: &WindowInfo) -> Option<u64> {
@@ -289,12 +396,28 @@ impl PlatformBackend for LinuxBackend {
         target: &CaptureTarget,
         options: &CaptureOptions,
     ) -> CaptureResult {
+        self.capture_for_delivery(
+            window,
+            target,
+            options,
+            &crunch_mouse_runtime::FrameRequest::full(target),
+        )
+    }
+
+    fn capture_for_delivery(
+        &self,
+        window: Option<&WindowInfo>,
+        target: &CaptureTarget,
+        options: &CaptureOptions,
+        request: &crunch_mouse_runtime::FrameRequest,
+    ) -> CaptureResult {
         let Some(x11) = self.connect_x11() else {
             return CaptureResult::failed(CaptureStatus::Unavailable {
                 reason: "X11 DISPLAY is unavailable (pure Wayland or headless); register a loopback CDP endpoint or start an isolated Xvfb/Xephyr virtual display".into(),
             });
         };
-        self.capture_cache.capture_target(&x11, window, target, options)
+        self.capture_cache
+            .capture_for_delivery(&x11, window, target, options, request)
     }
 
     fn capture_raw_rgba(
@@ -329,9 +452,34 @@ impl PlatformBackend for LinuxBackend {
         emergency_flag: Arc<AtomicBool>,
         on_trigger: Arc<dyn Fn(&str) + Send + Sync>,
     ) -> Option<Box<dyn HotkeyHost>> {
-        let disp = self.active_display.read().unwrap().clone();
+        let disp = if self.is_active_display_isolated() {
+            std::env::var("DISPLAY")
+                .ok()
+                .filter(|d| !self.registry.is_isolated(d))
+        } else {
+            self.active_display.read().unwrap().clone()
+        };
         LinuxHotkeyManager::start(disp.as_deref(), config, emergency_flag, on_trigger)
             .map(|h| Box::new(h) as Box<dyn HotkeyHost>)
+    }
+
+    fn poll_human_targets(
+        &self,
+        windows: &[WindowId],
+    ) -> (HumanActivitySample, Vec<Option<WindowInfo>>) {
+        let isolated = self.is_active_display_isolated();
+        let x11 = self.connect_x11();
+        let sample = sample_x11_human_activity(x11.as_ref(), isolated);
+        let resolved = windows
+            .iter()
+            .map(|id| {
+                if self.observation_only(*id) {
+                    return self.resolve_window(*id, &|_| None);
+                }
+                x11.as_ref()?.resolve_window_id(*id, isolated, &|_| None)
+            })
+            .collect();
+        (sample, resolved)
     }
 
     fn sample_human_activity(&self) -> HumanActivitySample {
