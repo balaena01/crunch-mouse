@@ -537,7 +537,7 @@ mod tests {
     fn jpeg_rgba_input_matches_the_rgb_reference() {
         let img = synthetic();
         let mut rgb = Vec::new();
-        for pixel in img.data.chunks_exact(4) {
+        for pixel in img.data.as_chunks::<4>().0 {
             rgb.extend_from_slice(&pixel[..3]);
         }
         let mut expected = Vec::new();
