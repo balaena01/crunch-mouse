@@ -17,6 +17,7 @@ struct Script {
     region: Option<RectI32>,
     pixels: AtomicUsize,
     stream_stops: Mutex<Vec<Option<String>>>,
+    dialog_observations: Option<(WindowInfo, WindowInfo)>,
     allow_one_shot: bool,
     barriers: Option<(mpsc::SyncSender<()>, Mutex<mpsc::Receiver<()>>)>,
 }
@@ -85,9 +86,12 @@ impl PlatformBackend for Fixture {
         id: WindowId,
         owner: &dyn Fn(WindowId) -> Option<String>,
     ) -> Option<WindowInfo> {
-        let mut info = [window(), dialog()]
-            .into_iter()
-            .find(|w| w.window_id == id)?;
+        let live = self
+            .0
+            .dialog_observations
+            .as_ref()
+            .map_or_else(dialog, |(_, w)| w.clone());
+        let mut info = [window(), live].into_iter().find(|w| w.window_id == id)?;
         info.owner_agent = owner(id);
         Some(info)
     }
@@ -96,7 +100,11 @@ impl PlatformBackend for Fixture {
         parent: &WindowInfo,
         _: DialogInheritancePolicy,
     ) -> Vec<DialogInfo> {
-        let w = dialog();
+        let w = self
+            .0
+            .dialog_observations
+            .as_ref()
+            .map_or_else(dialog, |(w, _)| w.clone());
         vec![DialogInfo {
             window_id: w.window_id,
             canonical_id: w.canonical_id,
@@ -106,7 +114,7 @@ impl PlatformBackend for Fixture {
             title: w.title,
             class_name: w.class_name,
             kind: DialogKind::ConfirmDialog,
-            is_elevated: Some(false),
+            is_elevated: w.is_elevated,
             is_system_dialog: false,
             eligible_for_inheritance: true,
             denial_reason: None,
@@ -391,6 +399,68 @@ fn replacing_an_adapter_invalidates_a_tree_even_with_identical_controls() {
     ));
     assert_eq!(replacement.sends.load(Ordering::SeqCst), 0);
     assert_eq!(previous.sends.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn dialog_elevation_requires_matching_known_observations_before_assignment() {
+    let parent = window().window_id;
+    let child = dialog().window_id;
+    let check = |discovered, live, expected| {
+        let (rt, cid) = setup(Arc::new(Script {
+            dialog_observations: Some((discovered, live)),
+            ..Default::default()
+        }));
+        for enabled in [false, true] {
+            rt.set_dialog_policy(DialogInheritancePolicy {
+                enabled,
+                ..Default::default()
+            });
+            let locks = rt.list_locks();
+            let checks = rt.kernel_status().checks_total;
+            let err = rt
+                .inherit_dialog("agent", parent, child, Some(&cid))
+                .unwrap_err();
+            assert_eq!(err, expected);
+            assert_eq!(rt.kernel_status().checks_total, checks);
+            assert_eq!(rt.list_locks(), locks);
+            assert!(rt.resolve_window(child).unwrap().owner_agent.is_none());
+        }
+    };
+    let elevated = WindowInfo {
+        is_elevated: Some(true),
+        ..dialog()
+    };
+    let unknown = WindowInfo {
+        is_elevated: None,
+        ..dialog()
+    };
+    check(
+        elevated.clone(),
+        elevated.clone(),
+        CoreError::DialogInheritanceDenied {
+            parent_window: parent,
+            dialog_window: child,
+            reason: "elevated dialogs never inherit permissions automatically".into(),
+        },
+    );
+    for (discovered, live) in [
+        (unknown.clone(), unknown.clone()),
+        (unknown.clone(), dialog()),
+        (dialog(), unknown.clone()),
+        (unknown.clone(), elevated.clone()),
+        (elevated.clone(), unknown),
+        (dialog(), elevated.clone()),
+        (elevated.clone(), dialog()),
+        (
+            elevated.clone(),
+            WindowInfo {
+                class_name: "Other".into(),
+                ..elevated
+            },
+        ),
+    ] {
+        check(discovered, live, CoreError::TargetMismatch);
+    }
 }
 
 #[test]

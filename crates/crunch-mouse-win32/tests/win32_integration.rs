@@ -526,37 +526,64 @@ fn phase2_human_preemption_dialog_inheritance_target_close_and_wgc_pool() {
         .find(|d| d.window_id == dlg_wid)
         .expect("owned dialog discovered");
     assert!(!found.eligible_for_inheritance, "disabled by default");
-    assert!(matches!(
-        runtime.inherit_dialog("p2-agent", wid, dlg_wid, None),
-        Err(CoreError::DialogInheritanceDenied { .. })
-    ));
+    let live = runtime.resolve_window(dlg_wid).unwrap();
+    // Rule out all other identity mismatches before expecting the live elevation guard.
+    assert_ne!(wid, dlg_wid);
+    assert_eq!(found.owner_window_id, Some(wid));
+    assert_eq!(
+        wid.process_start_time_100ns,
+        dlg_wid.process_start_time_100ns
+    );
+    assert_eq!(wid.pid, live.pid);
+    assert_eq!(found.pid, live.pid);
+    assert_eq!(found.app_name, live.app_name);
+    assert_eq!(found.class_name, live.class_name);
+    assert_eq!(found.is_elevated, live.is_elevated);
+    assert!(live.owner_agent.is_none());
+    // Only a confirmed elevation has a definitive policy denial.
+    let expected = match live.is_elevated {
+        Some(false) => CoreError::DialogInheritanceDenied {
+            parent_window: wid,
+            dialog_window: dlg_wid,
+            reason: "dialog inheritance is disabled (opt-in required)".into(),
+        },
+        Some(true) => CoreError::DialogInheritanceDenied {
+            parent_window: wid,
+            dialog_window: dlg_wid,
+            reason: "elevated dialogs never inherit permissions automatically".into(),
+        },
+        None => CoreError::TargetMismatch,
+    };
+    assert_eq!(found.denial_reason, Some(expected.to_string()));
+    let assert_denied = || {
+        let locks = runtime.list_locks();
+        let checks = runtime.kernel_status().checks_total;
+        let err = runtime
+            .inherit_dialog("p2-agent", wid, dlg_wid, None)
+            .expect_err("a denied dialog must not be inherited");
+        assert_eq!(err, expected, "live elevation: {:?}", live.is_elevated);
+        assert_eq!(runtime.kernel_status().checks_total, checks);
+        assert_eq!(runtime.list_locks(), locks);
+        let after = runtime.resolve_window(dlg_wid).unwrap();
+        assert_eq!(after.is_elevated, live.is_elevated);
+        assert!(after.owner_agent.is_none());
+    };
+    assert_denied();
 
     runtime.set_dialog_policy(DialogInheritancePolicy {
         enabled: true,
         allow_owned_dialogs: true,
         allow_popup_menus: true,
     });
-    if found.is_elevated == Some(true) {
-        // Elevated runners (e.g. GitHub Actions Administrator) verify on a live
-        // Win32 dialog that elevated dialogs are NEVER auto-inherited even with opt-in enabled.
+    if live.is_elevated != Some(false) {
         let dialogs_enabled = runtime.list_dialogs(wid).unwrap();
         let found_after = dialogs_enabled
             .iter()
             .find(|d| d.window_id == dlg_wid)
             .expect("owned dialog still discovered");
-        assert!(
-            !found_after.eligible_for_inheritance,
-            "elevated dialog must remain ineligible even when dialog policy is enabled"
-        );
-        match runtime.inherit_dialog("p2-agent", wid, dlg_wid, None) {
-            Err(CoreError::DialogInheritanceDenied { reason, .. }) => {
-                assert!(
-                    reason.contains("elevated"),
-                    "expected elevated denial reason, got: {reason}"
-                );
-            }
-            other => panic!("expected DialogInheritanceDenied for elevated dialog, got {other:?}"),
-        }
+        assert!(!found_after.eligible_for_inheritance);
+        assert_eq!(found_after.denial_reason, Some(expected.to_string()));
+        assert_denied();
     } else {
         let inherited = runtime
             .inherit_dialog("p2-agent", wid, dlg_wid, None)

@@ -721,6 +721,7 @@ impl EngineState {
             });
         }
         if let Err(err) = validate_dialog_inheritance(self.dialog_policy, parent_window_id, dialog)
+            .and_then(|()| dialog.validate_live_target(parent_window_id, dialog_window_info))
         {
             self.push_event(EngineEvent::SecurityDenied {
                 agent_id: agent_id.to_string(),

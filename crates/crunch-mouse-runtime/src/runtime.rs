@@ -1383,16 +1383,7 @@ impl<B: PlatformBackend> MouseRuntime<B> {
                 reason: "dialog not found among windows owned by parent".into(),
             })?;
         let dialog_win = self.resolve_window(dialog_window_id)?;
-        if dialog.window_id == parent_window_id
-            || dialog.pid != dialog_win.pid
-            || dialog.app_name != dialog_win.app_name
-            || dialog.class_name != dialog_win.class_name
-            || dialog_win.is_elevated != Some(false)
-            || parent_window_id.process_start_time_100ns
-                != dialog_window_id.process_start_time_100ns
-        {
-            return Err(CoreError::TargetMismatch);
-        }
+        dialog.validate_live_target(parent_window_id, &dialog_win)?;
         let already_owned = {
             let st = self.state.lock().unwrap();
             st.check_agent_not_paused_or_stopped(agent_id)?;

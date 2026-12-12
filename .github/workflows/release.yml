@@ -55,6 +55,16 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Require the isolated X11 fixture
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if ! command -v Xvfb >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends xvfb
+          fi
+          command -v Xvfb
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 

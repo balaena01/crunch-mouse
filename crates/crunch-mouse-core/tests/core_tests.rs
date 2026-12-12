@@ -803,7 +803,10 @@ fn dialog_inheritance_opt_in_and_denies_elevated_and_system_dialogs() {
     let mut engine = EngineState::new(OperationMode::StrictIsolated);
     let parent = sample_window(0x1000, 88, 5000, "myapp.exe");
     let child_win = sample_window(0x1001, 88, 5000, "myapp.exe");
-    let elev_win = sample_window(0x1002, 88, 5000, "myapp.exe");
+    let elev_win = WindowInfo {
+        is_elevated: Some(true),
+        ..sample_window(0x1002, 88, 5000, "myapp.exe")
+    };
     let uac_win = sample_window(0x1003, 99, 5001, "consent.exe");
 
     let c = engine.create_cursor("agent-d", None, None, None).unwrap();
@@ -818,7 +821,7 @@ fn dialog_inheritance_opt_in_and_denies_elevated_and_system_dialogs() {
         pid: parent.pid,
         app_name: "myapp.exe".into(),
         title: "Confirm Save".into(),
-        class_name: "#32770".into(),
+        class_name: child_win.class_name.clone(),
         kind: DialogKind::ConfirmDialog,
         is_elevated: Some(false),
         is_system_dialog: false,
@@ -838,6 +841,18 @@ fn dialog_inheritance_opt_in_and_denies_elevated_and_system_dialogs() {
         allow_owned_dialogs: true,
         allow_popup_menus: true,
     });
+    // Direct engine callers must not acquire a changed or unverified window.
+    for is_elevated in [Some(true), None] {
+        let live = WindowInfo {
+            is_elevated,
+            ..child_win.clone()
+        };
+        assert_eq!(
+            engine.inherit_dialog("agent-d", parent.window_id, &owned_dialog, &live, None),
+            Err(CoreError::TargetMismatch)
+        );
+        assert_eq!(engine.owner_of(live.window_id), None);
+    }
     engine
         .inherit_dialog("agent-d", parent.window_id, &owned_dialog, &child_win, None)
         .unwrap();
@@ -851,7 +866,7 @@ fn dialog_inheritance_opt_in_and_denies_elevated_and_system_dialogs() {
         pid: parent.pid,
         app_name: "myapp.exe".into(),
         title: "Admin Settings".into(),
-        class_name: "#32770".into(),
+        class_name: elev_win.class_name.clone(),
         kind: DialogKind::ElevatedOrSystem,
         is_elevated: Some(true),
         is_system_dialog: true,

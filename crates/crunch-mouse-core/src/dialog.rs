@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::window::WindowId;
+use crate::window::{WindowId, WindowInfo};
 
 /// Classification of child/owned dialogs spawned by an acquired application (FR-015).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -30,6 +30,32 @@ pub struct DialogInfo {
     pub is_system_dialog: bool,
     pub eligible_for_inheritance: bool,
     pub denial_reason: Option<String>,
+}
+
+impl DialogInfo {
+    /// Bind discovery to a live window before assigning ownership. Only a known,
+    /// unchanged elevation can be evaluated by the inheritance policy.
+    pub fn validate_live_target(
+        &self,
+        parent: WindowId,
+        live: &WindowInfo,
+    ) -> Result<(), CoreError> {
+        if self.window_id == parent
+            || self.window_id != live.window_id
+            || self.window_id.native_id() != live.native_id()
+            || self.window_id.process_start_time_100ns != live.process_start_time_100ns
+            || self.window_id.pid != live.pid
+            || self.pid != live.pid
+            || self.app_name != live.app_name
+            || self.class_name != live.class_name
+            || live.is_elevated.is_none()
+            || live.is_elevated != self.is_elevated
+            || parent.process_start_time_100ns != self.window_id.process_start_time_100ns
+        {
+            return Err(CoreError::TargetMismatch);
+        }
+        Ok(())
+    }
 }
 
 /// Opt-in policy controlling whether an agent holding a parent window may inherit
@@ -69,18 +95,22 @@ pub fn validate_dialog_inheritance(
     parent_window_id: WindowId,
     dialog: &DialogInfo,
 ) -> Result<(), CoreError> {
-    if !policy.enabled {
-        return Err(CoreError::DialogInheritanceDenied {
-            parent_window: parent_window_id,
-            dialog_window: dialog.window_id,
-            reason: "dialog inheritance is disabled (opt-in required)".into(),
-        });
-    }
+    // Opting in cannot override elevation. Report the permanent denial first.
     if dialog.is_elevated == Some(true) {
         return Err(CoreError::DialogInheritanceDenied {
             parent_window: parent_window_id,
             dialog_window: dialog.window_id,
             reason: "elevated dialogs never inherit permissions automatically".into(),
+        });
+    }
+    if dialog.is_elevated.is_none() {
+        return Err(CoreError::TargetMismatch);
+    }
+    if !policy.enabled {
+        return Err(CoreError::DialogInheritanceDenied {
+            parent_window: parent_window_id,
+            dialog_window: dialog.window_id,
+            reason: "dialog inheritance is disabled (opt-in required)".into(),
         });
     }
     if dialog.is_system_dialog || dialog.kind == DialogKind::ElevatedOrSystem {

@@ -2,6 +2,9 @@ use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 
+use x11rb::connection::Connection;
+use x11rb::rust_connection::RustConnection;
+
 use crunch_mouse_core::{
     CaptureResult, CaptureStatus, CaptureTarget, CoreError, DialogInfo, DialogInheritancePolicy,
     HeldInputRelease, HumanActivitySample, InputBackend, MonitorInfo, PointI32, RectI32,
@@ -140,6 +143,25 @@ impl LinuxBackend {
         &self.registry
     }
 
+    // Emergency shortcuts belong to the human's host, even during isolated input.
+    // None selects the portal path in LinuxHotkeyManager::start.
+    fn hotkey_display(&self) -> Option<String> {
+        let active = self.active_display()?;
+        if !self.registry.is_isolated(&active) {
+            return Some(active);
+        }
+        let host = std::env::var("DISPLAY").ok()?;
+        // The registry accepts both :N and :N.0 for a local isolated server.
+        let server = host.trim().strip_suffix(".0").unwrap_or(host.trim());
+        if server.is_empty()
+            || self.registry.is_isolated(server)
+            || self.registry.is_isolated(&format!("{server}.0"))
+        {
+            return None;
+        }
+        Some(host)
+    }
+
     fn connect_x11(&self) -> Option<X11Client> {
         let disp = self.active_display.read().unwrap().clone()?;
         let client = X11Client::connect(Some(&disp)).ok()?;
@@ -210,8 +232,19 @@ impl PlatformBackend for LinuxBackend {
         let isolated = self.is_active_display_isolated();
         let atspi_ok = AtSpi2Backend::is_available();
         let wayland = crate::wayland::wayland_session();
-        let wayland_portal_hotkey = (!x11_connected || wayland)
+        // Probe the same route as start_hotkey without grabbing the key. The
+        // runtime reports actual grab success in EnvironmentReport.hotkey_registered.
+        let hotkey_display = self.hotkey_display();
+        let wayland_portal_hotkey = (wayland || hotkey_display.is_none())
             && LinuxHotkeyManager::is_wayland_global_shortcuts_available();
+        let x11_hotkey = !wayland
+            && hotkey_display.as_deref().is_some_and(|display| {
+                if self.active_display().as_deref() == Some(display) {
+                    return x11_connected;
+                }
+                RustConnection::connect(Some(display))
+                    .is_ok_and(|(conn, screen)| screen < conn.setup().roots.len())
+            });
         let mut notes = vec![
             "Non-interfering STRICT_ISOLATED on shared desktops uses AT-SPI2, loopback CDP, and AppAdapter (XTest is strictly forbidden on shared desktops).".into(),
             "Coordinate-based XTest automation is permitted only inside managed or explicitly registered Xvfb/Xephyr isolated virtual displays.".into(),
@@ -240,8 +273,7 @@ impl PlatformBackend for LinuxBackend {
             supports_native_strict_isolated: true,
             supports_virtual_display_isolation: true,
             supports_overlay: x11_connected && !isolated,
-            supports_global_hotkey: (x11_connected && !wayland && !isolated)
-                || wayland_portal_hotkey,
+            supports_global_hotkey: x11_hotkey || wayland_portal_hotkey,
             supports_human_monitor: x11_connected && !isolated,
             notes,
         }
@@ -452,13 +484,7 @@ impl PlatformBackend for LinuxBackend {
         emergency_flag: Arc<AtomicBool>,
         on_trigger: Arc<dyn Fn(&str) + Send + Sync>,
     ) -> Option<Box<dyn HotkeyHost>> {
-        let disp = if self.is_active_display_isolated() {
-            std::env::var("DISPLAY")
-                .ok()
-                .filter(|d| !self.registry.is_isolated(d))
-        } else {
-            self.active_display.read().unwrap().clone()
-        };
+        let disp = self.hotkey_display();
         LinuxHotkeyManager::start(disp.as_deref(), config, emergency_flag, on_trigger)
             .map(|h| Box::new(h) as Box<dyn HotkeyHost>)
     }
