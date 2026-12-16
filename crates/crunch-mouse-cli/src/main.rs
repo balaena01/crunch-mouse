@@ -197,6 +197,14 @@ fn main() {
                 ..Default::default()
             }));
 
+            #[cfg(windows)]
+            if let Some(ports) = std::env::var_os("CRUNCH_MOUSE_CHROME_CDP_PORTS") {
+                for port in ports.to_string_lossy().split(',') {
+                    if crunch_mouse_win32::cdp::register_chrome_port(&runtime, port).is_err() {
+                        eprintln!("Skipped an unavailable Chrome port. Mouse will continue. / 確認できないChromeのポートを除外し、Mouseを起動します。");
+                    }
+                }
+            }
             if let Some(port) = http_port {
                 let effective_token = auth_token
                     .or_else(|| std::env::var("CRUNCH_MOUSE_TOKEN").ok())

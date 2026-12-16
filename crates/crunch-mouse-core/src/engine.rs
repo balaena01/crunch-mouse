@@ -220,6 +220,7 @@ pub struct EngineState {
     emergency_stop_reason: Option<String>,
     cursors: HashMap<String, VirtualCursor>,
     window_owners: HashMap<WindowId, String>,
+    focus_checks: HashSet<WindowId>,
     resources: ResourceManager,
     paused_agents: HashSet<String>,
     stop_generation: u64,
@@ -251,6 +252,7 @@ impl EngineState {
             emergency_stop_reason: None,
             cursors: HashMap::new(),
             window_owners: HashMap::new(),
+            focus_checks: HashSet::new(),
             resources: ResourceManager::new(),
             paused_agents: HashSet::new(),
             stop_generation: 0,
@@ -546,6 +548,7 @@ impl EngineState {
             if let ResourceKind::Window { window_id } = resource {
                 if self.window_owners.get(window_id).map(String::as_str) == Some(agent_id) {
                     self.window_owners.remove(window_id);
+                    self.focus_checks.remove(window_id);
                     self.snapshots.retain(|_, s| s.window_id != *window_id);
                 }
             }
@@ -747,6 +750,7 @@ impl EngineState {
         match self.window_owners.get(&window_id) {
             Some(owner) if owner == agent_id => {
                 self.window_owners.remove(&window_id);
+                self.focus_checks.remove(&window_id);
                 self.snapshots.retain(|_, s| s.window_id != window_id);
                 let win_res = ResourceKind::Window { window_id };
                 let _ = self.resources.release(agent_id, &win_res);
@@ -1062,6 +1066,10 @@ impl EngineState {
         )?;
         self.window_owners
             .insert(window.window_id, to_agent_id.to_string());
+        if self.focus_checks.contains(&window.window_id) {
+            self.interrupt(from_agent_id);
+            self.interrupt(to_agent_id);
+        }
         self.snapshots
             .retain(|_, s| s.window_id != window.window_id);
         self.touch_agent(to_agent_id);
@@ -1189,6 +1197,29 @@ impl EngineState {
         *n = n.wrapping_add(1);
     }
 
+    /// Expire queued sends without changing the manual or human pause state.
+    pub fn require_focus_check(&mut self, agent: &str, id: WindowId) -> Vec<HeldInputRelease> {
+        if self.owner_of(id) != Some(agent) {
+            return Vec::new();
+        }
+        self.interrupt(agent);
+        self.focus_checks.insert(id);
+        self.snapshots.retain(|_, s| s.window_id != id);
+        self.human_preemption.require_explicit_resume(agent);
+        self.take_held_inputs(agent, None)
+    }
+
+    pub fn needs_focus_check(&self, id: WindowId) -> bool {
+        self.focus_checks.contains(&id)
+    }
+
+    pub fn complete_focus_check(&mut self, agent: &str, id: WindowId) {
+        if self.owner_of(id) == Some(agent) && self.focus_checks.remove(&id) {
+            // Requests queued during the recovery must not follow the first new step.
+            self.interrupt(agent);
+        }
+    }
+
     pub fn take_held_inputs(
         &mut self,
         agent_id: &str,
@@ -1264,9 +1295,24 @@ impl EngineState {
         sample: HumanActivitySample,
         live_targets: &[(String, AcquiredWindowTarget)],
     ) -> Vec<PreemptionTransition> {
-        let transitions = self
-            .human_preemption
-            .evaluate_sample_with_mode(self.mode, sample, live_targets);
+        let mut transitions =
+            self.human_preemption
+                .evaluate_sample_with_mode(self.mode, sample, live_targets);
+        for tr in &mut transitions {
+            if let PreemptionTransition::PausedByHuman {
+                agent_id, policy, ..
+            } = tr
+            {
+                if self
+                    .focus_checks
+                    .iter()
+                    .any(|id| self.owner_of(*id) == Some(agent_id))
+                    && self.human_preemption.require_explicit_resume(agent_id)
+                {
+                    *policy = ResumePolicy::ExplicitResume;
+                }
+            }
+        }
 
         for tr in &transitions {
             match tr {
@@ -1368,6 +1414,7 @@ impl EngineState {
             .collect();
         for wid in owned_wins {
             self.window_owners.remove(&wid);
+            self.focus_checks.remove(&wid);
             self.snapshots.retain(|_, s| s.window_id != wid);
             self.push_event(EngineEvent::WindowReleased {
                 window_id: wid,
@@ -1424,6 +1471,7 @@ impl EngineState {
 
     /// Cleans up locks, ownership, and held drag/button states when a target window closes mid-operation (FR-019).
     pub fn cleanup_closed_window(&mut self, window_id: WindowId) -> Vec<HeldInputRelease> {
+        self.focus_checks.remove(&window_id);
         self.snapshots.retain(|_, s| s.window_id != window_id);
         let mut releases = Vec::new();
         if let Some(owner) = self.window_owners.remove(&window_id) {

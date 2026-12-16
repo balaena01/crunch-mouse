@@ -11,6 +11,8 @@ use serde_json::Value;
 use crate::server::{handle_jsonrpc_message, handle_queued_message, jsonrpc_error};
 
 const PENDING_LIMIT: usize = 16;
+// Four independent agents can slide at once (FR-002). This does not limit cursor count.
+const WORKER_COUNT: usize = 4;
 const MAX_LINE: usize = 1024 * 1024;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -107,7 +109,7 @@ impl Lane {
     fn conflicts(a: &Option<Self>, b: &Option<Self>) -> bool {
         match (a, b) {
             (Some(a), Some(b)) => {
-                // Reserve the second worker for the holder. Lock waits must not block
+                // Allow only one lock waiter. Lock waits must not block
                 // its release, even when the waiter refers to the same window.
                 if a.control || b.control || (a.waiting && b.waiting) {
                     return true;
@@ -192,7 +194,7 @@ pub fn serve_stdio_responsive<B: PlatformBackend, R: BufRead, W: Write + Send>(
             }
             Ok(())
         });
-        for _ in 0..2 {
+        for _ in 0..WORKER_COUNT {
             let shared = &shared;
             let out = out.clone();
             scope.spawn(move || loop {
@@ -473,11 +475,110 @@ mod tests {
         (Lane::for_request(&msg), msg)
     }
 
+    fn register_window(rt: &MouseRuntime<StubPlatformBackend>, hwnd: u64, title: &str) -> WindowId {
+        use crunch_mouse_core::{BackendKind, RectI32, WindowInfo};
+        let id = WindowId::new(hwnd, 2, 3);
+        rt.backend().register_window(WindowInfo {
+            window_id: id,
+            canonical_id: id.canonical(),
+            hwnd,
+            pid: id.pid,
+            process_start_time_100ns: id.process_start_time_100ns,
+            app_name: "fixture".into(),
+            class_name: "fake".into(),
+            title: title.into(),
+            visible: true,
+            minimized: false,
+            window_rect: RectI32::new(0, 0, 80, 60),
+            client_rect: RectI32::new(0, 0, 80, 60),
+            owner_agent: None,
+            available_backends: vec![BackendKind::AppAdapter],
+            dpi: 96,
+            is_elevated: Some(false),
+        });
+        id
+    }
+
+    #[test]
+    fn four_independent_slides_overlap_and_stop_before_dispatch() {
+        let rt = MouseRuntime::with_backend(
+            StubPlatformBackend::new("fixture"),
+            RuntimeConfig::default(),
+        );
+        let (input, lines) = mpsc::channel();
+        let (output, replies) = mpsc::channel();
+        thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                serve_stdio_responsive(
+                    &rt,
+                    io::BufReader::new(Pipe(lines)),
+                    Replies(Vec::new(), output),
+                )
+            });
+            let mut moves = Vec::new();
+            for id in 1..=4 {
+                let agent = format!("run-{id}");
+                let window = register_window(&rt, id, "same title");
+                let (cursor, _) = rt
+                    .assign_window(&agent, window, None, None, None, None, true)
+                    .unwrap();
+                moves.push(json!({"id":id,"jsonrpc":"2.0","method":"tools/call",
+                    "params":{"name":"move","arguments":{"agent_id":agent,
+                    "window_id":window.canonical(),"cursor_id":cursor.cursor_id,
+                    "x":id,"y":5,"duration_ms":3000}}}));
+            }
+            for msg in moves {
+                input.send(format!("{msg}\n")).unwrap();
+            }
+            // Inspect the runtime directly: get_state on stdio is itself a barrier.
+            // All four must leave the center before any reaches its destination.
+            let deadline = std::time::Instant::now() + Duration::from_secs(6);
+            loop {
+                let state = rt.get_state();
+                if state.cursors.len() == 4
+                    && state
+                        .cursors
+                        .iter()
+                        .all(|c| c.visible && c.position.x < 40 && c.position.x > 4)
+                {
+                    break;
+                }
+                assert!(
+                    replies.try_recv().is_err(),
+                    "a move finished before all started"
+                );
+                assert!(std::time::Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(2));
+            }
+            let stop = json!({"id":5,"jsonrpc":"2.0","method":"tools/call",
+                "params":{"name":"emergency_stop","arguments":{"reason":"fixture"}}});
+            input.send(format!("{stop}\n")).unwrap();
+            let mut ids = HashSet::new();
+            for _ in 0..5 {
+                let r = replies.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(ids.insert(r["id"].as_u64().unwrap()));
+                if r["id"] == 5 {
+                    assert_ne!(r["result"]["isError"], true);
+                } else {
+                    assert_eq!(r["result"]["isError"], true);
+                }
+            }
+            assert!(rt.is_emergency_stopped());
+            assert!(rt.get_state().cursors.iter().all(|c| c.position.x > 4));
+            drop(input);
+            server.join().unwrap().unwrap();
+        });
+        let state = rt.get_state();
+        assert!(state.cursors.is_empty());
+        assert!(state.locks.is_empty());
+        assert!(state.window_owners.is_empty());
+    }
+
     #[test]
     fn same_agent_can_use_an_independent_window_while_verifying_the_first() {
         use crunch_mouse_core::{
             AdapterInfo, AllowedOp, AppAdapter, BackendKind, CoreError, ExecutionOutcome,
-            InputAction, RectI32, SideEffectReport, VerificationStatus, WindowInfo,
+            InputAction, SideEffectReport, VerificationStatus, WindowInfo,
         };
         use std::sync::Arc;
         use std::time::Instant;
@@ -532,28 +633,7 @@ mod tests {
         );
         let (sent, clicks) = mpsc::channel();
         rt.register_adapter(Arc::new(Fixture(sent)));
-        let register = |hwnd, title: &str| {
-            let id = WindowId::new(hwnd, 2, 3);
-            rt.backend().register_window(WindowInfo {
-                window_id: id,
-                canonical_id: id.canonical(),
-                hwnd,
-                pid: id.pid,
-                process_start_time_100ns: id.process_start_time_100ns,
-                app_name: "fixture".into(),
-                class_name: "fake".into(),
-                title: title.into(),
-                visible: true,
-                minimized: false,
-                window_rect: RectI32::new(0, 0, 80, 60),
-                client_rect: RectI32::new(0, 0, 80, 60),
-                owner_agent: None,
-                available_backends: vec![BackendKind::AppAdapter],
-                dpi: 96,
-                is_elevated: Some(false),
-            });
-            id
-        };
+        let register = |hwnd, title: &str| register_window(&rt, hwnd, title);
         let bind = |id| {
             let cursor = rt.create_cursor("a", None, None, None).unwrap().cursor_id;
             rt.acquire_window("a", id, Some(&cursor)).unwrap();

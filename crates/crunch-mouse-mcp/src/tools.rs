@@ -27,7 +27,7 @@ pub fn tool_definitions() -> Value {
             let props = &mut tool["inputSchema"]["properties"];
             props["operation_id"] = json!({
                 "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._:-]+$",
-                "description": "Reuse this ID on retries. Duplicate input is suppressed for 10 minutes per agent in this runtime. / 再要求には同じIDを指定します。同じ実行環境とエージェントで10分間は重複入力を防ぎます。"
+                "description": "One ID per step. Duplicates suppressed for 10 minutes per agent in this runtime. Never retry uncertain input. Observe first. / 操作ごとにIDを指定。同じ実行環境・担当で10分間は重複を防止。実行不明なら再送せず結果を確認してください。"
             });
             props["snapshot_id"] = json!({ "type": "string", "minLength": 1 });
             props["expect"] = json!({
@@ -682,8 +682,16 @@ impl From<crunch_mouse_core::CoreError> for ToolFailure {
         match error {
             CoreError::DeliveryUncertain { .. } => Self(json!({
                 "error": message, "delivery": "uncertain",
+                "next_step": "observe_before_new_action",
                 "may_have_executed": true, "retry_automatically": false
             })),
+            CoreError::PermissionDenied { operation, .. } if operation == "focus_recheck" => {
+                Self(json!({
+                    "error": message, "delivery": "not_sent",
+                    "next_step": "observe_only_until_background",
+                    "retry_automatically": false
+                }))
+            }
             CoreError::PermissionDenied { operation, .. } if operation == "duplicate_operation" => {
                 Self(json!({
                     "error": message, "delivery": "duplicate_suppressed",
@@ -1048,7 +1056,7 @@ fn dispatch_inner<B: PlatformBackend>(
                 )
                 .map_err(|e| e.to_string())?;
 
-            let meta_json = json!({
+            let mut meta_json = json!({
                 "untrusted_external_data": true,
                 "status": cap.status,
                 "transfer": transfer,
@@ -1061,6 +1069,17 @@ fn dispatch_inner<B: PlatformBackend>(
                 "image_bytes_len": cap.png_bytes.len(),
             });
 
+            if let Some(meta) = &cap.meta {
+                recovery_hint(
+                    &mut meta_json,
+                    runtime.recovery_observation(
+                        agent_id,
+                        meta.window_id,
+                        Some(&meta.snapshot_id),
+                        None,
+                    ),
+                );
+            }
             let mut content = vec![json!({
                 "type": "text",
                 "text": meta_json.to_string(),
@@ -1097,11 +1116,12 @@ fn dispatch_inner<B: PlatformBackend>(
                     agent_id, cursor_id, window_id, max_depth, max_nodes, generation,
                 )
                 .map_err(|e| e.to_string())?;
+            let recovery = runtime.recovery_observation(agent_id, window_id, None, Some(&tree_id));
             if compact {
                 let mut total_nodes = 0usize;
                 let mut elements = Vec::new();
                 collect_compact_ui_elements(&tree.root, &mut total_nodes, &mut elements);
-                let payload = json!({
+                let mut payload = json!({
                     "window_id": tree.window_id,
                     "tree_id": tree_id,
                     "captured_at_ms": tree.captured_at_ms,
@@ -1111,10 +1131,12 @@ fn dispatch_inner<B: PlatformBackend>(
                     "shown_nodes": elements.len(),
                     "elements": elements,
                 });
+                recovery_hint(&mut payload, recovery);
                 Ok(text_result(&payload))
             } else {
                 let mut payload = json!(tree);
                 payload["tree_id"] = json!(tree_id);
+                recovery_hint(&mut payload, recovery);
                 Ok(text_result(&payload))
             }
         }
@@ -1163,7 +1185,7 @@ fn dispatch_inner<B: PlatformBackend>(
                 &options,
                 generation,
             )?;
-            Ok(text_result(&json!(outcome)))
+            Ok(text_result(&action_result(json!(outcome))))
         }
         "click" => {
             let agent_id = req_str(args, "agent_id")?;
@@ -1229,7 +1251,7 @@ fn dispatch_inner<B: PlatformBackend>(
                 &options,
                 generation,
             )?;
-            let mut out_val = json!(outcome);
+            let mut out_val = action_result(json!(outcome));
             if wait_after_ms > 0 && outcome.dispatched {
                 if runtime
                     .wait_for_agent_if_current(
@@ -1289,7 +1311,7 @@ fn dispatch_inner<B: PlatformBackend>(
                 &options,
                 generation,
             )?;
-            Ok(text_result(&json!(outcome)))
+            Ok(text_result(&action_result(json!(outcome))))
         }
         "scroll" => {
             let agent_id = req_str(args, "agent_id")?;
@@ -1323,7 +1345,7 @@ fn dispatch_inner<B: PlatformBackend>(
                 &options,
                 generation,
             )?;
-            Ok(text_result(&json!(outcome)))
+            Ok(text_result(&action_result(json!(outcome))))
         }
         "type_text" => {
             let agent_id = req_str(args, "agent_id")?;
@@ -1346,7 +1368,7 @@ fn dispatch_inner<B: PlatformBackend>(
                 &options,
                 generation,
             )?;
-            Ok(text_result(&json!(outcome)))
+            Ok(text_result(&action_result(json!(outcome))))
         }
         "press_key" => {
             let agent_id = req_str(args, "agent_id")?;
@@ -1374,7 +1396,7 @@ fn dispatch_inner<B: PlatformBackend>(
                 &options,
                 generation,
             )?;
-            Ok(text_result(&json!(outcome)))
+            Ok(text_result(&action_result(json!(outcome))))
         }
         "invoke_element" => {
             let agent_id = req_str(args, "agent_id")?;
@@ -1415,7 +1437,7 @@ fn dispatch_inner<B: PlatformBackend>(
                 &options,
                 generation,
             )?;
-            Ok(text_result(&json!(outcome)))
+            Ok(text_result(&action_result(json!(outcome))))
         }
         "get_state" => {
             let state = runtime.get_state();
@@ -1805,6 +1827,27 @@ fn validate_registration(args: &Value) -> Result<(), ToolFailure> {
         }
     }
     Ok(())
+}
+
+fn recovery_hint(value: &mut Value, observed: Option<bool>) {
+    if let Some(background) = observed {
+        value["retry_automatically"] = json!(false);
+        value["next_step"] = if background {
+            json!("verify_then_finish_or_take_new_step")
+        } else {
+            json!("observe_only")
+        };
+    }
+}
+
+fn action_result(mut value: Value) -> Value {
+    if value["side_effects"]["changed_foreground_window"] == true
+        && value["side_effects"]["focus_warning"].is_string()
+    {
+        value["retry_automatically"] = json!(false);
+        value["next_step"] = json!("observe_only_until_background");
+    }
+    value
 }
 
 fn text_result(val: &Value) -> Value {

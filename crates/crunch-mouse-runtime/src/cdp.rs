@@ -121,6 +121,14 @@ pub fn validate_loopback_host(host: &str) -> Result<String, CoreError> {
     }
 }
 
+/// A dedicated browser must still own its listener, even after a reconnect.
+pub type ListenerOwner = fn(u16) -> Option<(u32, u64)>;
+
+struct Registration {
+    config: CdpEndpointConfig,
+    process: Option<(u32, u64, ListenerOwner)>,
+}
+
 /// Non-interfering Chrome DevTools Protocol (CDP) backend for Chrome/Edge/VS Code/Electron (Phase 4).
 ///
 /// Connects exclusively over loopback (`127.0.0.1` / `localhost` / `::1`), discovers targets via
@@ -128,7 +136,7 @@ pub fn validate_loopback_host(host: &str) -> Result<String, CoreError> {
 /// and `DOM.getDocument` commands over RFC 6455 WebSocket without touching physical cursor or focus.
 #[derive(Clone)]
 pub struct CdpBackend {
-    endpoints: Arc<RwLock<Vec<CdpEndpointConfig>>>,
+    endpoints: Arc<RwLock<Vec<Registration>>>,
     bindings: Arc<Mutex<HashMap<WindowId, (String, String)>>>,
     idle: Arc<Mutex<HashMap<WindowId, (Instant, WsClient)>>>,
     viewports: Arc<Mutex<HashMap<WindowId, Viewport>>>,
@@ -163,32 +171,68 @@ impl CdpBackend {
     }
 
     pub fn register_endpoint(&self, cfg: CdpEndpointConfig) -> Result<CdpEndpointConfig, CoreError> {
+        self.register(cfg, None)
+    }
+
+    pub fn register_process_endpoint(
+        &self,
+        cfg: CdpEndpointConfig,
+        owner: ListenerOwner,
+    ) -> Result<CdpEndpointConfig, CoreError> {
+        if cfg.host != "127.0.0.1" || cfg.port == 0 {
+            return Err(CoreError::TargetMismatch);
+        }
+        let (pid, start) = owner(cfg.port).ok_or(CoreError::TargetMismatch)?;
+        if pid == 0 || start == 0 {
+            return Err(CoreError::TargetMismatch);
+        }
+        self.register(cfg, Some((pid, start, owner)))
+    }
+
+    fn register(
+        &self,
+        cfg: CdpEndpointConfig,
+        process: Option<(u32, u64, ListenerOwner)>,
+    ) -> Result<CdpEndpointConfig, CoreError> {
         let cfg = cfg.normalized()?;
         let mut guard = self.endpoints.write().unwrap();
+        if guard.iter().any(|e| {
+            e.config.endpoint_id == cfg.endpoint_id && (e.process.is_some() || process.is_some())
+        }) {
+            return Err(CoreError::TargetMismatch);
+        }
         if self
             .bindings
             .lock()
             .unwrap()
             .values()
             .any(|(id, _)| id == &cfg.endpoint_id)
-            && !guard.iter().any(|e| e == &cfg)
+            && !guard.iter().any(|e| e.config == cfg)
         {
             return Err(CoreError::TargetMismatch);
         }
-        guard.retain(|e| e.endpoint_id != cfg.endpoint_id);
-        guard.push(cfg.clone());
+        guard.retain(|e| e.config.endpoint_id != cfg.endpoint_id);
+        guard.push(Registration {
+            config: cfg.clone(),
+            process,
+        });
         Ok(cfg)
     }
 
     pub fn unregister_endpoint(&self, endpoint_id: &str) -> bool {
         let mut guard = self.endpoints.write().unwrap();
         let before = guard.len();
-        guard.retain(|e| e.endpoint_id != endpoint_id);
+        guard.retain(|e| e.config.endpoint_id != endpoint_id);
         guard.len() < before
     }
 
     pub fn list_endpoints(&self) -> Vec<CdpEndpointConfig> {
-        self.endpoints.read().unwrap().clone()
+        self.endpoints
+            .read()
+            .unwrap()
+            .iter()
+            .map(|e| e.config.clone())
+            .collect()
     }
 
     pub fn match_endpoint(&self, window: &WindowInfo) -> Option<CdpEndpointConfig> {
@@ -200,8 +244,24 @@ impl CdpBackend {
         window: &WindowInfo,
     ) -> Result<Option<CdpEndpointConfig>, CoreError> {
         let endpoints = self.endpoints.read().unwrap();
-        let mut candidates = endpoints.iter().filter(|e| e.matches_window(window));
-        let result = candidates.next().cloned();
+        let mut candidates = endpoints.iter().filter(|e| {
+            e.config.matches_window(window)
+                && e.process.is_none_or(|(pid, start, _)| {
+                    pid == window.window_id.pid
+                        && start == window.window_id.process_start_time_100ns
+                })
+        });
+        let hit = candidates.next();
+        if let Some(Registration {
+            config,
+            process: Some((pid, start, owner)),
+        }) = hit
+        {
+            if owner(config.port) != Some((*pid, *start)) {
+                return Err(CoreError::TargetMismatch);
+            }
+        }
+        let result = hit.map(|e| e.config.clone());
         if candidates.next().is_some()
             || self
                 .bindings
@@ -310,6 +370,7 @@ impl CdpBackend {
             .ok_or(CoreError::TargetMismatch)?;
         let (host, port) = parse_host_port(authority, 9222)?;
         if validate_loopback_host(&host).is_err()
+            || (ep.host == "127.0.0.1" && host != ep.host)
             || port != ep.port
             || ws_url.contains(['\r', '\n'])
         {
@@ -326,9 +387,13 @@ impl CdpBackend {
             }) {
                 return Err(CoreError::TargetMismatch);
             }
-            pins.insert(window.window_id, (ep.endpoint_id, ws_url.clone()));
+            pins.insert(window.window_id, (ep.endpoint_id.clone(), ws_url.clone()));
         }
-        WsClient::connect(&ws_url)
+        let ws = WsClient::connect(&ws_url)?;
+        if self.resolve_endpoint(window)?.as_ref() != Some(&ep) {
+            return Err(CoreError::TargetMismatch);
+        }
+        Ok(ws)
     }
 
     fn recycle(&self, window: &WindowInfo, ws: WsClient) {
@@ -451,11 +516,11 @@ impl CdpBackend {
         } else {
             json!({"format":"png","captureBeyondViewport":false})
         };
-        if rect.is_some() || options.max_width.is_some() || options.max_height.is_some() {
-            params["clip"] = view
-                .clip(win, capture, options.max_width, options.max_height)
-                .ok_or(CoreError::TargetMismatch)?;
-        }
+        // Unclipped screenshots can include browser scrollbars. Match the CSS
+        // viewport used by map_point even when no resize or crop was requested.
+        params["clip"] = view
+            .clip(win, capture, options.max_width, options.max_height)
+            .ok_or(CoreError::TargetMismatch)?;
         let res = self.send_cdp(&mut ws, "Page.captureScreenshot", params)?;
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(res["data"].as_str().ok_or(CoreError::TargetMismatch)?)
@@ -526,10 +591,16 @@ impl CdpBackend {
             .ok()
             .as_ref()
             .and_then(Viewport::parse);
-        let params = match format {
+        let mut params = match format {
             ImageFormat::Png => json!({ "format": "png" }),
             ImageFormat::Jpeg => json!({ "format": "jpeg", "quality": quality.clamp(10, 100) }),
         };
+        if let Some(view) = viewport {
+            params["captureBeyondViewport"] = json!(false);
+            params["clip"] = view
+                .clip(window, window.client_rect, None, None)
+                .ok_or(CoreError::TargetMismatch)?;
+        }
         let res = self.send_cdp(&mut ws, "Page.captureScreenshot", params)?;
         let b64 = res
             .get("data")
@@ -590,26 +661,47 @@ impl CdpBackend {
         let max_depth = max_depth.clamp(1, 32);
         let max_elements = max_elements.clamp(1, 2000);
 
-        let (root, count) = match self.send_cdp(
+        // Layout is optional. Never infer visibility from an AX role or an enabled flag.
+        let mut ignored = HashSet::new();
+        let (mut root, count, frame) = match self.send_cdp(
             &mut ws,
             "Accessibility.getFullAXTree",
             json!({ "depth": max_depth }),
         ) {
-            Ok(val) if val.get("nodes").and_then(Value::as_array).is_some() => build_ax_tree(
-                val.get("nodes").unwrap().as_array().unwrap(),
-                max_depth,
-                max_elements,
-            ),
+            Ok(val) if val.get("nodes").and_then(Value::as_array).is_some() => {
+                let ax = val["nodes"].as_array().unwrap();
+                let frame = ax.first().and_then(|n| n["frameId"].as_str());
+                for n in ax {
+                    if n["ignored"] == true
+                        || n["frameId"].as_str().is_some_and(|id| Some(id) != frame)
+                        || n["properties"].as_array().is_some_and(|props| {
+                            props
+                                .iter()
+                                .any(|p| p["name"] == "hidden" && p["value"]["value"] == true)
+                        })
+                    {
+                        if let Some(id) = n["backendDOMNodeId"].as_u64() {
+                            ignored.insert(id);
+                        }
+                    }
+                }
+                let (tree, count) = build_ax_tree(ax, max_depth, max_elements);
+                (tree, count, frame.map(str::to_owned))
+            }
             _ => {
                 let dom = self.send_cdp(
                     &mut ws,
                     "DOM.getDocument",
                     json!({ "depth": max_depth as i64 }),
                 )?;
-                let root_node = dom.get("root").cloned().unwrap_or(Value::Null);
+                let root_node = &dom["root"];
                 let mut count = 0usize;
-                let tree = build_dom_tree(&root_node, 0, max_depth, max_elements, &mut count, None);
-                (tree, count)
+                let tree = build_dom_tree(root_node, 0, max_depth, max_elements, &mut count, None);
+                (
+                    tree,
+                    count,
+                    root_node["frameId"].as_str().map(str::to_owned),
+                )
             }
         };
 
@@ -625,6 +717,20 @@ impl CdpBackend {
             }
             pending.extend(&node.children);
         }
+        if !nodes.is_empty() && !window.client_rect.is_empty() && !window.minimized {
+            // Never log or cache the DOM snapshot: it can include form data.
+            if let Ok((snapshot, metrics)) = self.tree_geometry(&mut ws) {
+                if let Some(layout) = TreeLayout::parse(
+                    &snapshot,
+                    &metrics,
+                    window.client_rect,
+                    frame.as_deref(),
+                    &root,
+                ) {
+                    layout.apply(&mut root, &ignored);
+                }
+            }
+        }
         self.nodes.lock().unwrap().insert(window.window_id, nodes);
         self.recycle(window, ws);
         Ok(UiTreeSnapshot {
@@ -635,11 +741,31 @@ impl CdpBackend {
             root,
         })
     }
+
+    fn tree_geometry(&self, ws: &mut WsClient) -> Result<(Value, Value), CoreError> {
+        let snapshot = self.send_cdp(
+            ws,
+            "DOMSnapshot.captureSnapshot",
+            json!({"computedStyles": TREE_STYLES}),
+        )?;
+        let metrics = self.send_cdp(ws, "Page.getLayoutMetrics", json!({}))?;
+        Ok((snapshot, metrics))
+    }
 }
 
 impl InputBackend for CdpBackend {
     fn kind(&self) -> BackendKind {
         BackendKind::Cdp
+    }
+
+    fn matches_capabilities(
+        &self,
+        _window: &WindowInfo,
+        action: &InputAction,
+        caps: &BackendCapabilities,
+    ) -> bool {
+        // connect_for_window independently revalidates the listener and page before use.
+        caps.supported_ops.contains(&action.required_op())
     }
 
     fn capabilities(&self, window: &WindowInfo) -> BackendCapabilities {
@@ -1047,6 +1173,17 @@ impl Viewport {
         }))
     }
 
+    fn map_axis(point: i32, client: i32, css: f64) -> f64 {
+        // resolve_point rounds to an integer client position. Chromium truncates
+        // fractional mouse coordinates, so round back to the nearest CSS pixel.
+        let scaled = f64::from(point) * css / f64::from(client);
+        if css < f64::from(client) {
+            scaled.round().min(css.ceil() - 1.0)
+        } else {
+            scaled
+        }
+    }
+
     fn map_point(self, window: &WindowInfo, x: i32, y: i32) -> Result<(f64, f64), CoreError> {
         let w = window.client_rect.width();
         let h = window.client_rect.height();
@@ -1054,8 +1191,8 @@ impl Viewport {
             return Err(CoreError::TargetMismatch);
         }
         Ok((
-            f64::from(x) * self.width / f64::from(w),
-            f64::from(y) * self.height / f64::from(h),
+            Self::map_axis(x, w, self.width),
+            Self::map_axis(y, h, self.height),
         ))
     }
 }
@@ -1367,6 +1504,216 @@ fn parse_image_dimensions(bytes: &[u8], format: ImageFormat) -> Option<(u32, u32
     }
 }
 
+// DOMSnapshot uses document CSS pixels. Map through the same visual viewport
+// as CDP capture, not the native window frame or the encoded image dimensions.
+const TREE_STYLES: [&str; 10] = [
+    "visibility",
+    "display",
+    "opacity",
+    "content-visibility",
+    "overflow-x",
+    "overflow-y",
+    "clip-path",
+    "clip",
+    "filter",
+    "pointer-events",
+];
+
+struct TreeLayout<'a> {
+    strings: &'a Value,
+    doc: &'a Value,
+    indices: HashMap<u64, usize>,
+    rows: HashMap<usize, usize>,
+    viewport: Viewport,
+    client: RectI32,
+}
+
+fn indexed_string<'a>(strings: &'a Value, index: &Value) -> Option<&'a str> {
+    strings
+        .get(usize::try_from(index.as_u64()?).ok()?)?
+        .as_str()
+}
+
+impl<'a> TreeLayout<'a> {
+    fn parse(
+        snapshot: &'a Value,
+        metrics: &Value,
+        client: RectI32,
+        frame: Option<&str>,
+        root: &UiElementNode,
+    ) -> Option<Self> {
+        let viewport = Viewport::parse(metrics)?;
+        let css = metrics
+            .get("cssVisualViewport")
+            .or_else(|| metrics.get("cssLayoutViewport"))?;
+        let strings = snapshot.get("strings")?;
+        // Do not flatten child documents into the top-level viewport.
+        let doc = snapshot["documents"].as_array()?.first()?;
+        let ids = doc["nodes"]["backendNodeId"].as_array()?;
+        let document_id = ids.first()?.as_u64()?;
+        let root_id = root
+            .element_id
+            .strip_prefix("cdp:")
+            .and_then(|v| v.parse::<u64>().ok());
+        if client.is_empty()
+            || document_id == 0
+            || (root_id.is_none() && frame.is_none())
+            || root_id.is_some_and(|id| id != document_id)
+            || frame.is_some_and(|id| indexed_string(strings, &doc["frameId"]) != Some(id))
+        {
+            return None;
+        }
+        // Reject a scroll race. A zoomed visual viewport can be offset inside the layout viewport.
+        for (axis, scroll, offset) in [
+            ("pageX", "scrollOffsetX", "offsetX"),
+            ("pageY", "scrollOffsetY", "offsetY"),
+        ] {
+            let page = css[axis].as_f64()?;
+            let delta = css.get(offset).map_or(Some(0.0), Value::as_f64)?;
+            if (page - delta - doc[scroll].as_f64()?).abs() > 1.0 {
+                return None;
+            }
+        }
+        let mut indices = HashMap::new();
+        for (index, id) in ids.iter().enumerate() {
+            if let Some(id) = id.as_u64().filter(|id| *id != 0) {
+                if indices.insert(id, index).is_some() {
+                    return None;
+                }
+            }
+        }
+        let mut rows = HashMap::new();
+        for (row, id) in doc["layout"]["nodeIndex"].as_array()?.iter().enumerate() {
+            let index = usize::try_from(id.as_u64()?).ok()?;
+            if index >= ids.len() || rows.insert(index, row).is_some() {
+                return None;
+            }
+        }
+        Some(Self {
+            strings,
+            doc,
+            indices,
+            rows,
+            viewport,
+            client,
+        })
+    }
+
+    fn apply(&self, node: &mut UiElementNode, ignored: &HashSet<u64>) {
+        let id = node
+            .element_id
+            .strip_prefix("cdp:")
+            .and_then(|v| v.parse::<u64>().ok());
+        let rect = id.and_then(|id| {
+            self.visible_rect(*self.indices.get(&id)?, node)
+                .filter(|_| !ignored.contains(&id))
+        });
+        if let Some(rect) = rect {
+            node.bounding_rect = rect;
+            node.offscreen = false;
+        }
+        for child in &mut node.children {
+            self.apply(child, ignored);
+        }
+    }
+
+    fn visible_rect(&self, index: usize, node: &mut UiElementNode) -> Option<RectI32> {
+        let nodes = &self.doc["nodes"];
+        let layout = &self.doc["layout"];
+        let vp = self.viewport;
+        let (mut left, mut top) = (vp.scroll_x, vp.scroll_y);
+        let (mut right, mut bottom) = (left + vp.width, top + vp.height);
+        let mut current = index;
+        // Bound traversal even for malformed parent links and extremely deep pages.
+        for _ in 0..128 {
+            if current == 0 {
+                break;
+            }
+            let attrs = nodes["attributes"][current].as_array()?;
+            let (pairs, tail) = attrs.as_chunks::<2>();
+            if !tail.is_empty() {
+                return None;
+            }
+            let mut hidden = false;
+            for [key, value] in pairs {
+                let key = indexed_string(self.strings, key)?;
+                if matches!(key, "hidden" | "inert")
+                    || (key == "aria-hidden"
+                        && indexed_string(self.strings, value)?.eq_ignore_ascii_case("true"))
+                {
+                    hidden = true;
+                }
+                if key == "disabled"
+                    || (key == "aria-disabled"
+                        && indexed_string(self.strings, value)?.eq_ignore_ascii_case("true"))
+                {
+                    node.enabled = false;
+                }
+                if key == "type"
+                    && indexed_string(self.strings, value)?.eq_ignore_ascii_case("password")
+                {
+                    node.value = None;
+                }
+            }
+            if hidden {
+                return None;
+            }
+            let row = *self.rows.get(&current)?;
+            let style = |i: usize| indexed_string(self.strings, &layout["styles"][row][i]);
+            let opacity = style(2)?.parse::<f64>().ok()?;
+            if style(0)? != "visible"
+                || matches!(style(1)?, "" | "none")
+                || !opacity.is_finite()
+                || opacity <= 0.0
+                || !matches!(style(3)?, "visible" | "auto")
+                || style(6)? != "none"
+                || style(7)? != "auto"
+                || style(8)? != "none"
+            {
+                return None;
+            }
+            if current == index && style(9)? == "none" {
+                node.enabled = false;
+            }
+            let bounds = &layout["bounds"][row];
+            let x = bounds[0].as_f64()?;
+            let y = bounds[1].as_f64()?;
+            let w = bounds[2].as_f64()?;
+            let h = bounds[3].as_f64()?;
+            if current == index || style(4)? != "visible" {
+                left = left.max(x);
+                right = right.min(x + w);
+            }
+            if current == index || style(5)? != "visible" {
+                top = top.max(y);
+                bottom = bottom.min(y + h);
+            }
+            if right <= left || bottom <= top {
+                return None;
+            }
+            let parent = usize::try_from(nodes["parentIndex"][current].as_u64()?).ok()?;
+            if parent >= current {
+                return None;
+            }
+            current = parent;
+        }
+        if current != 0 || index == 0 {
+            return None;
+        }
+        let c = self.client;
+        let x = |v: f64| f64::from(c.left) + (v - vp.scroll_x) * f64::from(c.width()) / vp.width;
+        let y = |v: f64| f64::from(c.top) + (v - vp.scroll_y) * f64::from(c.height()) / vp.height;
+        // Round inward so subpixel remnants cannot create a fictitious target.
+        RectI32::new(
+            x(left).ceil() as i32,
+            y(top).ceil() as i32,
+            x(right).floor() as i32,
+            y(bottom).floor() as i32,
+        )
+        .intersect(&c)
+    }
+}
+
 fn build_ax_tree(
     nodes: &[Value],
     max_depth: usize,
@@ -1405,8 +1752,8 @@ fn build_ax_node(
             automation_id: node_id.into(),
             class_name: "AXNode".into(),
             bounding_rect: RectI32::new(0, 0, 0, 0),
-            enabled: true,
-            offscreen: false,
+            enabled: false,
+            offscreen: true,
             value: None,
             toggle_state: None,
             supported_patterns: Vec::new(),
@@ -1489,7 +1836,7 @@ fn build_ax_node(
         class_name: "AXNode".into(),
         bounding_rect: RectI32::new(0, 0, 0, 0),
         enabled: property("disabled").and_then(Value::as_bool) != Some(true),
-        offscreen: false,
+        offscreen: true,
         value,
         toggle_state: toggle,
         supported_patterns: if backend.is_some() {
@@ -1573,7 +1920,7 @@ fn build_dom_tree(
         class_name: "DOMNode".into(),
         bounding_rect: RectI32::new(0, 0, 0, 0),
         enabled,
-        offscreen: false,
+        offscreen: true,
         value,
         toggle_state: match attribute("aria-checked") {
             Some("true") => Some("on".into()),
@@ -1594,6 +1941,138 @@ fn build_dom_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn layout_fixture() -> (Value, Value, RectI32) {
+        let styles = json!([1, 2, 3, 1, 1, 1, 4, 5, 4, 5]);
+        let snapshot = json!({
+            "strings":["main","visible","block","1","none","auto","hidden","0",
+                       "disabled","type","password","fixture-secret","aria-hidden","true"],
+            "documents":[{
+                "frameId":0,"scrollOffsetX":10,"scrollOffsetY":100,
+                "nodes":{"backendNodeId":[1,2,7],"parentIndex":[-1,0,1],
+                         "attributes":[[],[],[]],"inputValue":{"index":[2],"value":[11]}},
+                "layout":{"nodeIndex":[1,2],"bounds":[[0,0,1000,500],[20,120,60,20]],
+                          "styles":[styles,styles]}
+            },{"nodes":{"backendNodeId":[77]}}]
+        });
+        let metrics = json!({"cssVisualViewport":{
+            "pageX":10,"pageY":110,"offsetY":10,"clientWidth":100,"clientHeight":50,
+            "scale":1.5,"zoom":2
+        }});
+        (snapshot, metrics, RectI32::new(-100, 30, 100, 180))
+    }
+
+    fn layout_ax() -> UiElementNode {
+        build_ax_tree(
+            &[
+                json!({"nodeId":"root","backendDOMNodeId":1,"childIds":["a","frame"]}),
+                json!({"nodeId":"a","backendDOMNodeId":7,"role":{"value":"button"}}),
+                json!({"nodeId":"frame","backendDOMNodeId":77}),
+            ],
+            4,
+            8,
+        )
+        .0
+    }
+
+    #[test]
+    fn tree_bounds_follow_visual_viewport_and_clip_to_scrolling_parent() {
+        let (mut snap, metrics, client) = layout_fixture();
+        let mut root = layout_ax();
+        TreeLayout::parse(&snap, &metrics, client, Some("main"), &root)
+            .unwrap()
+            .apply(&mut root, &HashSet::new());
+        assert_eq!(
+            root.children[0].bounding_rect,
+            RectI32::new(-80, 60, 40, 120)
+        );
+        assert!(!root.children[0].offscreen);
+        assert!(root.children[1].offscreen && root.children[1].bounding_rect.is_empty());
+        assert!(!serde_json::to_string(&root)
+            .unwrap()
+            .contains("fixture-secret"));
+
+        let layout = &mut snap["documents"][0]["layout"];
+        layout["styles"][0][4] = json!(6);
+        layout["bounds"][0] = json!([0, 0, 45, 500]);
+        layout["bounds"][1] = json!([0, 90, 60, 35]);
+        let mut root = layout_ax();
+        TreeLayout::parse(&snap, &metrics, client, None, &root)
+            .unwrap()
+            .apply(&mut root, &HashSet::new());
+        assert_eq!(
+            root.children[0].bounding_rect,
+            RectI32::new(-100, 30, -30, 75)
+        );
+    }
+
+    #[test]
+    fn tree_layout_fails_closed_for_missing_hidden_or_mismatched_geometry() {
+        let (snap, metrics, client) = layout_fixture();
+        for (path, value) in [
+            ("/layout/bounds/1", json!([120, 120, 60, 20])),
+            ("/layout/bounds/1", json!([20, 120, 0, 20])),
+            ("/layout/bounds/1", json!([20, 120, 60])),
+            ("/layout/styles/0/2", json!(7)),
+            ("/layout/styles/1/0", json!(6)),
+            ("/layout/styles/1/0", json!(999)),
+            ("/nodes/parentIndex/2", json!(2)),
+            ("/nodes/attributes/1", json!([6, 1])),
+            ("/nodes/attributes/1", json!([12, 13])),
+        ] {
+            let mut s = snap.clone();
+            *s["documents"][0].pointer_mut(path).unwrap() = value;
+            let mut root = layout_ax();
+            TreeLayout::parse(&s, &metrics, client, None, &root)
+                .unwrap()
+                .apply(&mut root, &HashSet::new());
+            assert!(
+                root.children[0].offscreen && root.children[0].bounding_rect.is_empty(),
+                "{path}"
+            );
+        }
+        let mut root = layout_ax();
+        assert!(TreeLayout::parse(&snap, &metrics, client, Some("other"), &root).is_none());
+        assert!(TreeLayout::parse(&snap, &Value::Null, client, None, &root).is_none());
+        let mut moved = metrics.clone();
+        moved["cssVisualViewport"]["pageY"] = json!(200);
+        assert!(TreeLayout::parse(&snap, &moved, client, None, &root).is_none());
+        TreeLayout::parse(&snap, &metrics, client, None, &root)
+            .unwrap()
+            .apply(&mut root, &HashSet::from([7]));
+        assert!(root.children[0].offscreen && root.children[0].bounding_rect.is_empty());
+    }
+
+    #[test]
+    fn dom_layout_preserves_disabled_and_protected_states_without_ax() {
+        let (mut snap, metrics, client) = layout_fixture();
+        snap["documents"][0]["nodes"]["attributes"][2] = json!([8, 1, 9, 10]);
+        let dom = json!({"backendNodeId":1,"children":[
+            {"nodeName":"INPUT","backendNodeId":7,"nodeValue":"fixture-secret"}
+        ]});
+        let mut root = build_dom_tree(&dom, 0, 4, 8, &mut 0, None);
+        assert!(root.children[0].offscreen);
+        TreeLayout::parse(&snap, &metrics, client, None, &root)
+            .unwrap()
+            .apply(&mut root, &HashSet::new());
+        let input = &root.children[0];
+        assert!(!input.offscreen && !input.enabled && !input.bounding_rect.is_empty());
+        assert_eq!(input.value, None);
+    }
+
+    #[test]
+    fn capture_pixels_round_trip_without_scrollbar_drift() {
+        for (client, css) in [(784, 769), (632, 474)] {
+            for pixel in 0..css {
+                let point = (f64::from(pixel * client) / f64::from(css)).round() as i32;
+                assert_eq!(
+                    Viewport::map_axis(point, client, f64::from(css)),
+                    f64::from(pixel)
+                );
+            }
+        }
+        assert_eq!(Viewport::map_axis(799, 800, 300.0), 299.0);
+    }
 
     #[test]
     fn cdp_tree_states_do_not_leak_protected_values_or_claim_disabled_targets() {

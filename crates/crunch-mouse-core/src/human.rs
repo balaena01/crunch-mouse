@@ -196,6 +196,16 @@ impl HumanPreemptionTracker {
         self.paused_records.get(agent_id)
     }
 
+    pub(crate) fn require_explicit_resume(&mut self, agent: &str) -> bool {
+        if let Some(record) = self.paused_records.get_mut(agent) {
+            if matches!(record.policy, ResumePolicy::AutoAfterIdleMs { .. }) {
+                record.policy = ResumePolicy::ExplicitResume;
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn clear_agent(&mut self, agent_id: &str) -> Option<HumanPauseRecord> {
         self.paused_records.remove(agent_id)
     }

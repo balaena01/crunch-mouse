@@ -243,6 +243,64 @@ impl InputBackend for MockBackend {
 }
 
 #[test]
+fn chrome_strict_blocks_native_first_send_and_fallback_only_for_risky_routes() {
+    let mut win = sample_window(1, 2, 3, "CHROME.EXE");
+    win.class_name = "Chrome_WidgetWin_1".into();
+    let click = InputAction::Click {
+        x: 10,
+        y: 10,
+        button: MouseButton::Left,
+    };
+    let strict = OperationMode::StrictIsolated;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut routes: Vec<Box<dyn InputBackend>> = vec![Box::new(MockBackend {
+        kind: BackendKind::Win32Message,
+        non_interfering: true,
+        succeeds: true,
+        may_have_executed: true,
+        calls: calls.clone(),
+    })];
+    assert!(matches!(
+        BackendSelector::execute_with_fallback(&routes, strict, &win, &click),
+        Err(CoreError::NoCompatibleBackend { reason }) if reason.contains("focus")
+    ));
+    assert!(BackendKind::Win32Message
+        .strict_input_denial(&win, AllowedOp::Move)
+        .is_none());
+    assert!(BackendKind::UiAutomation
+        .strict_input_denial(&win, AllowedOp::InvokeElement)
+        .is_some());
+    assert!(BackendKind::UiAutomation
+        .strict_input_denial(&win, AllowedOp::ReadUiTree)
+        .is_none());
+    for succeeds in [false, true] {
+        let remote = Arc::new(AtomicUsize::new(0));
+        routes.push(Box::new(MockBackend {
+            kind: BackendKind::Cdp,
+            non_interfering: true,
+            succeeds,
+            may_have_executed: succeeds,
+            calls: remote.clone(),
+        }));
+        let result = BackendSelector::execute_with_fallback(&routes, strict, &win, &click).unwrap();
+        assert_eq!(result.backend, BackendKind::Cdp);
+        assert_eq!(result.dispatched, succeeds);
+        assert_eq!(remote.load(Ordering::SeqCst), 1);
+        routes.pop();
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    BackendSelector::execute_with_fallback(&routes, OperationMode::Cooperative, &win, &click)
+        .unwrap();
+    win.app_name = "pid-2".into();
+    assert!(BackendSelector::select_candidates(&routes, strict, &win, &click).is_empty());
+    for exe in ["electron.exe", "code.exe", "app.exe"] {
+        win.app_name = exe.into();
+        BackendSelector::execute_with_fallback(&routes, strict, &win, &click).unwrap();
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+}
+
+#[test]
 fn backend_selector_forbids_sendinput_in_strict_isolated_and_prevents_double_exec() {
     let win = sample_window(1, 2, 3, "app.exe");
     let click = InputAction::Click {

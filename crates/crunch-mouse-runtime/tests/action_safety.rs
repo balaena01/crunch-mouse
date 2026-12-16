@@ -14,6 +14,9 @@ struct Script {
     reads: AtomicUsize,
     renamed: AtomicBool,
     focus_changed: bool,
+    back_in_background: AtomicBool,
+    steps: Mutex<Vec<(u64, &'static str)>>,
+    chrome_foreground: bool,
     region: Option<RectI32>,
     pixels: AtomicUsize,
     stream_stops: Mutex<Vec<Option<String>>>,
@@ -59,7 +62,13 @@ struct Fixture(Arc<Script>);
 
 impl SideEffectProbe for Script {
     fn foreground_window(&self) -> Option<u64> {
-        (self.focus_changed && self.sends.load(Ordering::SeqCst) > 0).then_some(window().hwnd)
+        if self.back_in_background.load(Ordering::SeqCst) {
+            Some(999)
+        } else {
+            (self.chrome_foreground
+                || (self.focus_changed && self.sends.load(Ordering::SeqCst) > 0))
+                .then_some(window().hwnd)
+        }
     }
 }
 
@@ -92,6 +101,9 @@ impl PlatformBackend for Fixture {
             .as_ref()
             .map_or_else(dialog, |(_, w)| w.clone());
         let mut info = [window(), live].into_iter().find(|w| w.window_id == id)?;
+        if self.0.chrome_foreground {
+            info.app_name = "chrome.exe".into();
+        }
         info.owner_agent = owner(id);
         Some(info)
     }
@@ -140,6 +152,23 @@ impl PlatformBackend for Fixture {
         lease: &dyn Fn() -> bool,
     ) -> CaptureResult {
         assert!(lease());
+        if self.0.focus_changed {
+            return FrameCache::default().render(
+                request,
+                RgbaImage {
+                    width: 100,
+                    height: 100,
+                    data: vec![self.0.sends.load(Ordering::SeqCst) as u8; 40_000],
+                },
+                "fixture".into(),
+                win.window_id,
+                win.window_rect,
+                win.client_rect,
+                win.client_rect,
+                win.dpi,
+                options,
+            );
+        }
         let (started, resume) = self.0.barriers.as_ref().unwrap();
         started.send(()).unwrap();
         resume
@@ -232,7 +261,7 @@ impl AppAdapter for Script {
         AdapterInfo {
             adapter_id: "script".into(),
             name: "script".into(),
-            matched_apps: vec!["fixture".into()],
+            matched_apps: vec!["fixture".into(), "chrome.exe".into()],
             endpoint: None,
             non_interfering: true,
             semantic_actions: vec![],
@@ -249,7 +278,7 @@ impl AppAdapter for Script {
     }
     fn execute_checked(
         &self,
-        _: &WindowInfo,
+        win: &WindowInfo,
         action: &InputAction,
         check: &DispatchCheck<'_>,
     ) -> Result<ExecutionOutcome, CoreError> {
@@ -261,6 +290,7 @@ impl AppAdapter for Script {
             self.releases.fetch_add(1, Ordering::SeqCst);
         }
         self.sends.fetch_add(1, Ordering::SeqCst);
+        self.steps.lock().unwrap().push((win.hwnd, action.name()));
         if let Some((started, proceed)) = &self.barriers {
             started.send(()).unwrap();
             proceed
@@ -278,7 +308,8 @@ impl AppAdapter for Script {
                 evidence: "receipt".into(),
             },
             side_effects: SideEffectReport {
-                changed_foreground_window: self.focus_changed,
+                changed_foreground_window: self.focus_changed
+                    && !self.back_in_background.load(Ordering::SeqCst),
                 dispatched_to_target: true,
                 may_have_executed: true,
                 ..Default::default()
@@ -650,27 +681,203 @@ fn waiting_resource_wakes_on_release_or_stop() {
 }
 
 #[test]
-fn target_becoming_foreground_pauses_without_retry_or_replay() {
+fn foreground_chrome_is_refused_even_with_an_adapter() {
+    let script = Arc::new(Script {
+        chrome_foreground: true,
+        ..Default::default()
+    });
+    let (rt, cursor) = setup(script.clone());
+    assert!(matches!(
+        invoke(&rt, &cursor, &ActionOptions::default()),
+        Err(CoreError::PermissionDenied { reason, .. }) if reason.contains("foreground")
+    ));
+    assert_eq!(script.sends.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn target_activation_requires_fresh_observation_then_finishes_without_resume() {
     let script = Arc::new(Script {
         focus_changed: true,
         ..Default::default()
     });
     let (rt, cid) = setup(script.clone());
+    let id = window().window_id;
+    let before = rt.interruption_generation("agent");
+    let shot = || {
+        rt.screenshot(
+            "agent",
+            Some(&cid),
+            Some(id),
+            CaptureTarget::Client,
+            Default::default(),
+        )
+        .unwrap()
+        .meta
+        .unwrap()
+        .snapshot_id
+    };
+    let old = shot();
     let receipt = invoke(&rt, &cid, &ActionOptions::default()).unwrap();
     assert!(receipt.dispatched && receipt.side_effects.focus_warning.is_some());
     assert!(matches!(
         receipt.verification,
         VerificationStatus::Unverified { .. }
     ));
-    assert!(matches!(
-        invoke(&rt, &cid, &ActionOptions::default()),
-        Err(CoreError::AgentNotActive { .. })
-    ));
+    assert!(rt.get_state().paused_agents.is_empty());
+    let front = shot();
+    assert_eq!(
+        rt.recovery_observation("agent", id, Some(&front), None),
+        Some(false)
+    );
+    let click = |sid: &str, generation| {
+        rt.execute_action_if_current(
+            "agent",
+            &cid,
+            id,
+            InputAction::Click {
+                x: 35,
+                y: 45,
+                button: MouseButton::Left,
+            },
+            Some(sid),
+            false,
+            None,
+            &ActionOptions::default(),
+            generation,
+        )
+    };
+    let now = rt.interruption_generation("agent");
+    assert_ne!(before, now);
+    assert!(click(&front, now).is_err());
     assert_eq!(script.sends.load(Ordering::SeqCst), 1);
     assert!(rt
         .get_audit_log(None, 20)
         .iter()
         .all(|e| e.action_payload.is_none()));
+    let other = rt.create_cursor("other", None, None, None).unwrap();
+    rt.acquire_window("other", dialog().window_id, Some(&other.cursor_id))
+        .unwrap();
+    rt.execute_action(
+        "other",
+        &other.cursor_id,
+        dialog().window_id,
+        InputAction::Click {
+            x: 8,
+            y: 9,
+            button: MouseButton::Left,
+        },
+        None,
+        false,
+    )
+    .unwrap();
+    script.back_in_background.store(true, Ordering::SeqCst);
+    let superseded = shot();
+    let refocused = shot();
+    assert!(click(&superseded, now).is_err());
+    script.back_in_background.store(false, Ordering::SeqCst);
+    assert!(click(&refocused, now).is_err());
+    script.back_in_background.store(true, Ordering::SeqCst);
+    assert!(click(&refocused, now).is_err());
+    let fresh = shot();
+    assert_eq!(
+        rt.recovery_observation("agent", id, Some(&fresh), None),
+        Some(true)
+    );
+    assert!(click(&old, now).is_err());
+    assert!(click(&front, now).is_err());
+    assert!(click(&fresh, before).is_err());
+    assert!(invoke(&rt, &cid, &ActionOptions::default()).is_err());
+    assert!(click(&fresh, now).unwrap().dispatched);
+    assert_eq!(
+        rt.recovery_observation("agent", id, Some(&fresh), None),
+        None
+    );
+    assert!(click(&fresh, now).is_err());
+    rt.execute_action(
+        "agent",
+        &cid,
+        id,
+        InputAction::PressKey {
+            key: "Enter".into(),
+            modifiers: vec![],
+        },
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        *script.steps.lock().unwrap(),
+        [
+            (101, "invoke_element"),
+            (102, "click"),
+            (101, "click"),
+            (101, "press_key")
+        ]
+    );
+}
+
+#[test]
+fn activation_never_overrides_human_stop_or_handoff() {
+    for intervention in ["human", "pause", "stop", "handoff", "none"] {
+        let script = Arc::new(Script {
+            focus_changed: true,
+            ..Default::default()
+        });
+        let (rt, cid) = setup(script.clone());
+        let id = window().window_id;
+        rt.execute_action(
+            "agent",
+            &cid,
+            id,
+            InputAction::Click {
+                x: 8,
+                y: 9,
+                button: MouseButton::Left,
+            },
+            None,
+            false,
+        )
+        .unwrap();
+        script.back_in_background.store(true, Ordering::SeqCst);
+        let (_, token) = rt.inspect_tree("agent", Some(&cid), id, 3, 100).unwrap();
+        match intervention {
+            "human" => {
+                for tick in [1, 2, 3, 4, 5, 6000, 16000] {
+                    rt.inject_human_sample(HumanActivitySample {
+                        last_input_tick_ms: tick.min(5),
+                        foreground_hwnd: if tick <= 5 { id.hwnd } else { 999 },
+                        cursor_root_hwnd: if tick <= 5 { id.hwnd } else { 999 },
+                        cursor_pos: PointI32::new(10, 10),
+                        sampled_at_ms: tick.into(),
+                    });
+                }
+                assert_eq!(rt.get_state().human_paused_agents.len(), 1);
+            }
+            "pause" => rt.pause("agent"),
+            "stop" => {
+                rt.emergency_stop("fixture");
+            }
+            "handoff" => {
+                rt.create_cursor("second", None, None, None).unwrap();
+                rt.handoff_window("agent", "second", id, None, None, None, None)
+                    .unwrap();
+            }
+            _ => {}
+        }
+        let result = invoke(
+            &rt,
+            &cid,
+            &ActionOptions {
+                tree_id: Some(token),
+                ..Default::default()
+            },
+        );
+        assert_eq!(result.is_ok(), intervention == "none", "{intervention}");
+        assert_eq!(
+            script.sends.load(Ordering::SeqCst),
+            if intervention == "none" { 2 } else { 1 }
+        );
+    }
 }
 
 #[test]
