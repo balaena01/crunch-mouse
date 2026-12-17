@@ -989,7 +989,7 @@ impl InputBackend for CdpBackend {
     }
 }
 
-fn cdp_button(btn: MouseButton) -> &'static str {
+pub(crate) fn cdp_button(btn: MouseButton) -> &'static str {
     match btn {
         MouseButton::Left => "left",
         MouseButton::Right => "right",
@@ -997,7 +997,7 @@ fn cdp_button(btn: MouseButton) -> &'static str {
     }
 }
 
-fn cdp_modifier_bits(mods: &[String]) -> u32 {
+pub(crate) fn cdp_modifier_bits(mods: &[String]) -> u32 {
     let mut bits = 0u32;
     for m in mods {
         match m.trim().to_ascii_lowercase().as_str() {
@@ -1165,6 +1165,15 @@ fn select_target_ws_url(
 }
 
 pub(crate) fn connect_loopback(host: &str, port: u16) -> Result<TcpStream, CoreError> {
+    connect_loopback_with_timeout(host, port, IO_TIMEOUT, IO_TIMEOUT)
+}
+
+pub(crate) fn connect_loopback_with_timeout(
+    host: &str,
+    port: u16,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> Result<TcpStream, CoreError> {
     let host = validate_loopback_host(host)?;
     let addr_str = if host.contains(':') {
         format!("[{host}]:{port}")
@@ -1181,11 +1190,11 @@ pub(crate) fn connect_loopback(host: &str, port: u16) -> Result<TcpStream, CoreE
         operation: "connect_loopback".into(),
         reason: format!("resolved address for '{host}' is not loopback"),
     })?;
-    let stream = TcpStream::connect_timeout(&addr, IO_TIMEOUT)
+    let stream = TcpStream::connect_timeout(&addr, connect_timeout)
         .map_err(|e| cdp_err(format!("connect {addr}: {e}")))?;
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(io_timeout));
+    let _ = stream.set_write_timeout(Some(io_timeout));
     Ok(stream)
 }
 
@@ -1210,14 +1219,34 @@ fn http_get_loopback(host: &str, port: u16, path: &str) -> Result<String, CoreEr
 }
 
 /// Minimal RFC 6455 loopback WebSocket client for CDP messaging.
-struct WsClient {
-    url: String,
+pub(crate) struct WsClient {
+    pub(crate) url: String,
     stream: TcpStream,
     mask_seed: u64,
 }
 
 impl WsClient {
-    fn connect(ws_url: &str) -> Result<Self, CoreError> {
+    pub(crate) fn connect(ws_url: &str) -> Result<Self, CoreError> {
+        Self::connect_with_timeout(ws_url, IO_TIMEOUT, IO_TIMEOUT)
+    }
+
+    pub(crate) fn connect_with_timeout(
+        ws_url: &str,
+        connect_timeout: Duration,
+        io_timeout: Duration,
+    ) -> Result<Self, CoreError> {
+        Self::connect_with_timeouts(ws_url, connect_timeout, io_timeout, io_timeout)
+    }
+
+    /// Connects to a loopback WebSocket using a dedicated `handshake_timeout` while waiting for
+    /// the HTTP `101 Switching Protocols` response (e.g. while the user clicks "Allow" on
+    /// Chrome's remote debugging approval dialog), then switches the socket to `io_timeout`.
+    pub(crate) fn connect_with_timeouts(
+        ws_url: &str,
+        connect_timeout: Duration,
+        handshake_timeout: Duration,
+        io_timeout: Duration,
+    ) -> Result<Self, CoreError> {
         let stripped = ws_url
             .strip_prefix("ws://")
             .ok_or_else(|| cdp_err(format!("unsupported WebSocket URL '{ws_url}' (expected ws://)")))?;
@@ -1227,7 +1256,7 @@ impl WsClient {
         };
         let (host, port) = parse_host_port(authority, 9222)?;
         let host = validate_loopback_host(&host)?;
-        let mut stream = connect_loopback(&host, port)?;
+        let mut stream = connect_loopback_with_timeout(&host, port, connect_timeout, io_timeout)?;
 
         let nonce = EngineState::now_ms().to_le_bytes();
         let mut key_bytes = [0u8; 16];
@@ -1242,6 +1271,7 @@ impl WsClient {
             .write_all(handshake.as_bytes())
             .map_err(|e| cdp_err(format!("WS handshake write failed: {e}")))?;
 
+        let _ = stream.set_read_timeout(Some(handshake_timeout));
         let mut header_buf = Vec::with_capacity(512);
         let mut byte = [0u8; 1];
         while !header_buf.ends_with(b"\r\n\r\n") {
@@ -1258,6 +1288,9 @@ impl WsClient {
         if !first_line.contains(" 101 ") && !first_line.ends_with(" 101") {
             return Err(cdp_err(format!("WS upgrade rejected: '{first_line}'")));
         }
+
+        let _ = stream.set_read_timeout(Some(io_timeout));
+        let _ = stream.set_write_timeout(Some(io_timeout));
 
         Ok(Self {
             url: ws_url.into(),
@@ -1294,11 +1327,11 @@ impl WsClient {
             .map_err(|e| cdp_err(format!("WS send failed: {e}")))
     }
 
-    fn send_text(&mut self, text: &str) -> Result<(), CoreError> {
+    pub(crate) fn send_text(&mut self, text: &str) -> Result<(), CoreError> {
         self.send_frame(0x1, text.as_bytes())
     }
 
-    fn read_text(&mut self) -> Result<String, CoreError> {
+    pub(crate) fn read_text(&mut self) -> Result<String, CoreError> {
         let mut assembled = Vec::new();
         loop {
             let mut hdr = [0u8; 2];
@@ -2019,5 +2052,58 @@ mod tests {
         assert_eq!(root.element_id, node.element_id);
         assert_eq!(root.value, None);
         assert_eq!(root.toggle_state.as_deref(), Some("on"));
+    }
+
+    #[test]
+    fn ws_client_uses_handshake_timeout_then_restores_io_timeout() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut b = [0u8; 1];
+            while !req.ends_with(b"\r\n\r\n") {
+                sock.read_exact(&mut b).unwrap();
+                req.push(b[0]);
+            }
+            // Delay the HTTP 101 Upgrade response (100ms > 30ms io_timeout, < 500ms handshake_timeout).
+            std::thread::sleep(Duration::from_millis(100));
+            sock.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .unwrap();
+            // Hold the connection open silently until client verifies post-handshake io_timeout.
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+        });
+
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/delayed-approval");
+        let io_timeout = Duration::from_millis(30);
+        let mut client = WsClient::connect_with_timeouts(
+            &ws_url,
+            Duration::from_millis(200),
+            Duration::from_millis(500),
+            io_timeout,
+        )
+        .expect("delayed 101 upgrade must succeed within handshake_timeout");
+
+        assert_eq!(client.stream.read_timeout().unwrap(), Some(io_timeout));
+        assert_eq!(client.stream.write_timeout().unwrap(), Some(io_timeout));
+
+        // Post-handshake read must use the short io_timeout (not the long handshake_timeout).
+        let t0 = Instant::now();
+        assert!(client.read_text().is_err());
+        assert!(
+            t0.elapsed() < Duration::from_millis(350),
+            "post-handshake read should time out promptly at io_timeout, elapsed={:?}",
+            t0.elapsed()
+        );
+
+        let _ = done_tx.send(());
+        drop(client);
+        server.join().unwrap();
     }
 }

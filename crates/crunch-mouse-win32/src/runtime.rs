@@ -16,6 +16,7 @@ use crunch_mouse_runtime::{
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
 use crate::capture_pool::WgcSessionPool;
+use crate::cdp::AutoChromeCdpBackend;
 use crate::dialog::discover_owned_dialogs;
 use crate::dpi::{init_dpi_awareness, list_monitors, monitor_for_window};
 use crate::hotkey::EmergencyStopHotkey;
@@ -49,6 +50,7 @@ impl SideEffectProbe for Win32SideEffectProbe {
 /// Native Windows Win32 / WinRT / COM implementation of `PlatformBackend`.
 pub struct Win32Backend {
     capture_pool: Arc<WgcSessionPool>,
+    auto_cdp: Arc<AutoChromeCdpBackend>,
 }
 
 impl Win32Backend {
@@ -58,6 +60,7 @@ impl Win32Backend {
                 wgc_pool_max_sessions,
                 wgc_pool_idle_ttl,
             )),
+            auto_cdp: Arc::new(AutoChromeCdpBackend::new()),
         }
     }
 
@@ -150,6 +153,7 @@ impl PlatformBackend for Win32Backend {
 
     fn native_input_backends(&self) -> Vec<Box<dyn InputBackend>> {
         vec![
+            Box::new((*self.auto_cdp).clone()),
             Box::new(Win32MessageBackend::new()),
             Box::new(UiAutomationBackend::new()),
         ]
@@ -163,6 +167,7 @@ impl PlatformBackend for Win32Backend {
             let Some(live) = resolve_window_id(win_id, &|_| None) else {
                 continue;
             };
+            self.auto_cdp.release_held(&live, rel);
             let client_x = rel.position.x.saturating_sub(live.client_rect.left).max(0);
             let client_y = rel.position.y.saturating_sub(live.client_rect.top).max(0);
             Win32MessageBackend::release_checked(

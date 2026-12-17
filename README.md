@@ -163,6 +163,12 @@ $env:CRUNCH_MOUSE_TOKEN = "replace-with-strong-random-token"
 
 Binds strictly to `127.0.0.1` and requires `Authorization: Bearer <token>` on every request. On stdio client disconnect (EOF), all cursors, locks, and held inputs owned by that session are automatically cleaned up.
 
+## Everyday Chrome & Automatic CDP (Zero Focus Theft)
+
+Normal Chrome, Edge, and Brave windows work out of the box on Windows via `Win32Message` + `UiAutomation` without any special launch flags or dedicated browser profiles.
+
+If you enable remote debugging in your regular browser at **`chrome://inspect/#remote-debugging`**, `crunch-mouse` automatically detects the loopback `DevToolsActivePort` file, matches each browser window by bounds (supporting multiple windows with identical titles), and routes web-content input through CDP so Chrome stays in the background without stealing focus. Browser chrome actions (tab bar / address bar) or windows without remote debugging automatically fall back to `Win32Message`.
+
 ## Exposed MCP Tools (Phase 1–4 — 36 Tools)
 
 | Tool | Purpose |

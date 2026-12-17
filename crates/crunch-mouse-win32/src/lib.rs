@@ -24,6 +24,7 @@ pub use crunch_mouse_runtime::{
 
 pub use capture::capture_target;
 pub use capture_pool::WgcSessionPool;
+pub use cdp::AutoChromeCdpBackend;
 pub use dialog::discover_owned_dialogs;
 pub use dpi::{init_dpi_awareness, list_monitors, monitor_for_window, window_dpi};
 pub use hotkey::{clear_ctrl_c_handler, install_ctrl_c_handler, EmergencyStopHotkey};

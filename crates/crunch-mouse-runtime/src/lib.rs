@@ -1,4 +1,5 @@
 pub mod app_adapter;
+pub mod browser_cdp;
 pub mod cdp;
 mod frames;
 mod held;
