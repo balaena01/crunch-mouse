@@ -410,8 +410,13 @@ fn capture_hwnd_wgc(hwnd: HWND) -> Result<(RgbaImage, &'static str), String> {
     let frame_res = match rx.recv_timeout(Duration::from_millis(800)) {
         Ok(res) => {
             let _ = frame_pool.RemoveFrameArrived(token);
-            let _ = session.Close();
-            let _ = frame_pool.Close();
+            let _ = std::thread::Builder::new()
+                .name("crunch-mouse-wgc-oneshot-reap".into())
+                .spawn(move || {
+                    let _ = session.Close();
+                    let _ = frame_pool.Close();
+                    drop(item);
+                });
             res
         }
         Err(_) => {

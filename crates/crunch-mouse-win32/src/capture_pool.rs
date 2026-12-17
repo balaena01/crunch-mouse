@@ -64,37 +64,24 @@ impl Drop for PooledWgcSession {
         if let Some(pool) = self.frame_pool.as_ref() {
             let _ = pool.RemoveFrameArrived(self.token);
         }
-        let alive = !self.item_closed.load(Ordering::SeqCst)
-            && unsafe { IsWindow(u64_to_hwnd(self.hwnd)) }.as_bool();
-        let had_frame = self.ever_received_frame.load(Ordering::Acquire);
-        if alive && had_frame {
-            if let Some(sess) = self.session.take() {
-                let _ = sess.Close();
-            }
-            if let Some(pool) = self.frame_pool.take() {
-                let _ = pool.Close();
-            }
-            let _ = self.item.take();
-        } else {
-            // Offload WinRT/DWM teardown to a detached reaper thread when the target
-            // window is dead OR WGC never produced a frame (e.g. headless CI / WARP stall),
-            // avoiding synchronous `Close()` hangs on the WGC pool worker thread.
-            let sess = self.session.take();
-            let pool = self.frame_pool.take();
-            let item = self.item.take();
-            if sess.is_some() || pool.is_some() || item.is_some() {
-                let _ = thread::Builder::new()
-                    .name("crunch-mouse-wgc-reap".into())
-                    .spawn(move || {
-                        if let Some(s) = sess {
-                            let _ = s.Close();
-                        }
-                        if let Some(p) = pool {
-                            let _ = p.Close();
-                        }
-                        drop(item);
-                    });
-            }
+        // Always offload WinRT/DWM Close() to a detached reaper thread so WARP/DWM teardown
+        // after minimize, occlusion, or window destruction can never hang the WGC pool worker.
+        let _ = (self.hwnd, self.item_closed.load(Ordering::Relaxed), self.ever_received_frame.load(Ordering::Relaxed));
+        let sess = self.session.take();
+        let pool = self.frame_pool.take();
+        let item = self.item.take();
+        if sess.is_some() || pool.is_some() || item.is_some() {
+            let _ = thread::Builder::new()
+                .name("crunch-mouse-wgc-reap".into())
+                .spawn(move || {
+                    if let Some(s) = sess {
+                        let _ = s.Close();
+                    }
+                    if let Some(p) = pool {
+                        let _ = p.Close();
+                    }
+                    drop(item);
+                });
         }
     }
 }

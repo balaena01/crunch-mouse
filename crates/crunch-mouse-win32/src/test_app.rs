@@ -14,14 +14,15 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, MoveWindow, PostMessageW,
-    PostQuitMessage, PostThreadMessageW, RegisterClassExW, SendMessageTimeoutW, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CS_DBLCLKS,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, MSG, SMTO_ABORTIFHUNG, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_USER, WNDCLASSEXW, WS_BORDER, WS_CHILD,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    GetWindowLongPtrW, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW,
+    SendMessageTimeoutW, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
+    TranslateMessage, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, HWND_TOPMOST, MSG, SMTO_ABORTIFHUNG, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONUP,
+    WM_USER, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::dpi::init_dpi_awareness;
@@ -422,16 +423,39 @@ impl TestWin32App {
         if eh.0.is_null() {
             return String::new();
         }
-        let len = unsafe { GetWindowTextLengthW(eh) };
-        if len <= 0 {
+        let mut len_res = 0usize;
+        let ok_len = unsafe {
+            SendMessageTimeoutW(
+                eh,
+                WM_GETTEXTLENGTH,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                500,
+                Some(&mut len_res),
+            )
+        };
+        if ok_len.0 == 0 || len_res == 0 {
             return String::new();
         }
-        let mut buf = vec![0u16; (len + 1) as usize];
-        let copied = unsafe { GetWindowTextW(eh, &mut buf) };
-        if copied <= 0 {
+        let cap = len_res.min(65_535) + 1;
+        let mut buf = vec![0u16; cap];
+        let mut copied = 0usize;
+        let ok_txt = unsafe {
+            SendMessageTimeoutW(
+                eh,
+                WM_GETTEXT,
+                WPARAM(buf.len()),
+                LPARAM(buf.as_mut_ptr() as isize),
+                SMTO_ABORTIFHUNG,
+                500,
+                Some(&mut copied),
+            )
+        };
+        if ok_txt.0 == 0 || copied == 0 {
             return String::new();
         }
-        String::from_utf16_lossy(&buf[..copied as usize])
+        String::from_utf16_lossy(&buf[..copied.min(buf.len())])
     }
 
     /// Returns the current `(start, end)` UTF-16 character selection range of the Edit control (`EM_GETSEL`).
@@ -499,18 +523,28 @@ impl TestWin32App {
     }
 
     pub fn move_and_resize(&self, x: i32, y: i32, w: i32, h: i32) {
-        let _ = unsafe { MoveWindow(u64_to_hwnd(self.hwnd), x, y, w, h, true) };
-        thread::sleep(Duration::from_millis(40));
+        let _ = unsafe {
+            SetWindowPos(
+                u64_to_hwnd(self.hwnd),
+                HWND::default(),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
+            )
+        };
+        thread::sleep(Duration::from_millis(60));
     }
 
     pub fn minimize(&self) {
-        let _ = unsafe { ShowWindow(u64_to_hwnd(self.hwnd), SW_SHOWMINNOACTIVE) };
-        thread::sleep(Duration::from_millis(60));
+        let _ = unsafe { ShowWindowAsync(u64_to_hwnd(self.hwnd), SW_SHOWMINNOACTIVE) };
+        thread::sleep(Duration::from_millis(80));
     }
 
     pub fn restore_noactivate(&self) {
-        let _ = unsafe { ShowWindow(u64_to_hwnd(self.hwnd), SW_SHOWNOACTIVATE) };
-        thread::sleep(Duration::from_millis(60));
+        let _ = unsafe { ShowWindowAsync(u64_to_hwnd(self.hwnd), SW_SHOWNOACTIVATE) };
+        thread::sleep(Duration::from_millis(80));
     }
 
     /// Closes this test window immediately (simulates target window terminating mid-operation, FR-019).
