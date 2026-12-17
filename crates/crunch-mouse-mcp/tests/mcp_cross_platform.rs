@@ -62,7 +62,7 @@ fn mcp_cross_platform_stub_backend_lifecycle_and_capabilities() {
         &runtime,
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
     );
-    assert_eq!(list_tools["result"]["tools"].as_array().unwrap().len(), 35);
+    assert_eq!(list_tools["result"]["tools"].as_array().unwrap().len(), 36);
     assert_eq!(
         list_tools["result"]["tools"]
             .as_array()
@@ -70,7 +70,7 @@ fn mcp_cross_platform_stub_backend_lifecycle_and_capabilities() {
             .iter()
             .filter(|tool| tool["inputSchema"]["properties"]["operation_id"].is_object())
             .count(),
-        7
+        8
     );
 
     // 2. get_capabilities surfaces platform summary + cross-platform backends.
@@ -253,31 +253,8 @@ fn mcp_cross_platform_stub_backend_lifecycle_and_capabilities() {
         }
     }
     assert_eq!(bridge.0.load(Ordering::SeqCst), 1);
+    // A negative acknowledgement with possible effects is also unsafe to retry.
     repeated["operation_id"] = json!("once-3");
-    let denied = click(&repeated);
-    assert_eq!(denied["isError"], true);
-    let detail: Value =
-        serde_json::from_str(denied["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(detail["delivery"], "not_sent");
-    assert_eq!(detail["retry_automatically"], false);
-    assert_eq!(bridge.0.load(Ordering::SeqCst), 1);
-
-    // A negative acknowledgement on an independent window is also unsafe to retry.
-    let mut second = runtime.resolve_window(wid).unwrap();
-    let id = WindowId::from_native(wid.native_id() + 1, wid.pid, wid.process_start_time_100ns);
-    second.window_id = id;
-    second.hwnd = id.native_id();
-    second.canonical_id = id.canonical();
-    second.owner_agent = None;
-    runtime.backend().register_window(second);
-    let cursor = runtime.create_cursor("second", None, None, None).unwrap();
-    runtime
-        .acquire_window("second", id, Some(&cursor.cursor_id))
-        .unwrap();
-    repeated["agent_id"] = json!("second");
-    repeated["cursor_id"] = json!(cursor.cursor_id);
-    repeated["window_id"] = json!(id.canonical());
-    repeated["operation_id"] = json!("once-4");
     let reply = click(&repeated);
     assert_eq!(reply["isError"], true);
     let detail: Value =

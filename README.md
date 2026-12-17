@@ -24,8 +24,8 @@ The workspace is structured into four crates with clean seams for Phase 2–4 ex
   - `EngineState` enforcing exclusive window ownership, per-agent permissions, abnormal-exit/closed-window cleanup (FR-019), emergency-stop latching, structured events (FR-023), and `[REDACTED]` audit logging (FR-029).
 - **`crates/crunch-mouse-win32`** — Native Windows Win32 / WinRT / COM implementation:
   - Per-Monitor V2 DPI awareness and window discovery (`window_discovery.rs`, `dpi.rs`).
-  - `Win32MessageBackend` (`PostMessageW` / `SendMessageTimeoutW`, including UTF-16 `WM_CHAR` on compatible controls). Chrome has additional restrictions in `STRICT_ISOLATED` (see below).
-  - `UiAutomationBackend` reads structured UI trees and detects password fields. Element actions use UI Automation patterns without calling `SetFocus`, but an application can still activate itself. Chrome element actions through this backend are blocked in `STRICT_ISOLATED`.
+  - Non-interfering `Win32MessageBackend` (`PostMessageW` / `SendMessageTimeoutW`, including UTF-16 `WM_CHAR` for ASCII & Japanese Unicode).
+  - Non-interfering `UiAutomationBackend` (`IUIAutomation` structured UI tree, `IsPassword` detection, and `Invoke`/`Value`/`Toggle`/`ExpandCollapse`/`Scroll`/`SelectionItem` patterns without `SetFocus`).
   - Non-interfering loopback-only `CdpBackend` (`127.0.0.1` / `localhost` / `::1`) for Chrome, Edge, VS Code, and Electron (`Input.dispatchMouseEvent`, `Input.insertText`, `Input.dispatchKeyEvent`, `Page.captureScreenshot`, `Accessibility.getFullAXTree` / `DOM.getDocument` tagged `untrusted_external_data = true`).
   - Pluggable `AppAdapter` architecture (`AdapterRegistry`, `AppAdapterBackend`) with loopback JSON-RPC 2.0 `JsonRpcAppAdapter` and `blender_ipc` preset for OpenGL/Vulkan/CAD apps.
   - Pooled Windows Graphics Capture (`WgcSessionPool` on a dedicated WinRT MTA worker for 1–30+ FPS warm captures with D3D11 hardware + WARP software fallback and `PrintWindow(PW_RENDERFULLCONTENT)` fallback), VLM-optimized JPEG/PNG + downscale + crop + diff overlay capture, pixel-level SSIM/SAD/bounding-box diff verification (`compute_image_diff`), and explicit `Minimized` / `ProtectedContent` / `Unavailable` reporting.
@@ -163,15 +163,7 @@ $env:CRUNCH_MOUSE_TOKEN = "replace-with-strong-random-token"
 
 Binds strictly to `127.0.0.1` and requires `Authorization: Bearer <token>` on every request. On stdio client disconnect (EOF), all cursors, locks, and held inputs owned by that session are automatically cleaned up.
 
-### Background Chrome on Windows (STRICT_ISOLATED)
-
-Ordinary Chrome supports observation and background pointer moves where available. Native button, wheel, keyboard and UI Automation element actions are blocked before dispatch because Chrome can activate another window or misroute input. Human input takes priority. Leave the target in the background and stop on intervention. Never retry a click just because a screenshot is unchanged.
-
-1. Start two dedicated Chrome processes before Mouse. Give each a different empty `--user-data-dir`, `--remote-debugging-address=127.0.0.1` and a distinct `--remote-debugging-port` (for example 9223 and 9224). Keep personal data out of debug profiles. For identical page titles, use one target page per process.
-2. Set `CRUNCH_MOUSE_CHROME_CDP_PORTS=9223,9224` in the Windows MCP client's launch environment. Start one `crunch-mouse mcp --kernel kernel/.lake/build/bin/crunch-mouse-kernel.exe`. Check `get_kernel_status`, `get_state` (including the stop hotkey) and `list_adapters`. Unavailable ports are skipped at startup. A replacement process needs fresh registration at the next launch.
-3. To reproduce locally, open the same offline test page with a click counter and scrollable content in both profiles. Keep a third window active. Use distinct agent IDs to `assign_window` by window ID, then `screenshot` each client. Send concurrent clicks at different points using each agent's cursor, `coord_space="capture_image"` and its own `snapshot_id`. Capture again before each new click or scroll. Check page counters, scroll distances and keyboard focus. Always `unassign_window` in cleanup and check that ownership and locks are clear.
-
-## Exposed MCP Tools (Phase 1–4 — 35 Tools)
+## Exposed MCP Tools (Phase 1–4 — 36 Tools)
 
 | Tool | Purpose |
 | --- | --- |
@@ -184,6 +176,7 @@ Ordinary Chrome supports observation and background pointer moves where availabl
 | `move` / `click` / `drag` / `scroll` | Non-interfering mouse actions across any coordinate space with smooth `duration_ms`, `wait_after_ms`, stale-snapshot & SSIM/pixel-diff verification |
 | `type_text` / `press_key` | Non-interfering Unicode text and key delivery (auto-redacted on sensitive / password fields) |
 | `invoke_element` | Direct UI Automation / CDP / AppAdapter element action (`invoke`, `set_value`, `toggle`, `expand`, `collapse`, `scroll`, `select`; reports UWP `focus_warning` when needed) |
+| `batch_actions` | Execute up to 20 ordered steps (`move`, `click`, `drag`, `scroll`, `type_text`, `press_key`, `invoke_element`, `sleep`) in a single MCP round-trip with full per-step runtime/kernel safety gates |
 | `get_state` | Inspect mode, kernel mode, emergency stop latch, cursors, window owners, locks, and human-paused agents |
 | `pause` / `resume` | Pause and resume a specific agent |
 | `emergency_stop` | Immediately latch global stop and release held virtual mouse/key states |

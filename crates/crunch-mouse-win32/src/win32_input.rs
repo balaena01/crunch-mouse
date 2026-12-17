@@ -30,7 +30,7 @@ const WM_UNDO: u32 = 0x0304;
 const EM_REDO: u32 = 0x0454; // WM_USER (0x0400) + 84 (RichEdit / RichEditD2DPT)
 
 use crate::window_discovery::{
-    get_foreground_hwnd, get_physical_cursor_pos, get_window_class_name, u64_to_hwnd,
+    get_foreground_hwnd, get_window_class_name, u64_to_hwnd,
 };
 
 // A child HWND can be reparented or reused between events in a gesture.
@@ -398,7 +398,6 @@ impl InputBackend for Win32MessageBackend {
             channel.validate(hwnd)
         };
         check()?;
-        let before_cursor = get_physical_cursor_pos();
         let before_fg = get_foreground_hwnd();
 
         let mut custom_verification: Option<VerificationStatus> = None;
@@ -767,7 +766,6 @@ impl InputBackend for Win32MessageBackend {
             }
         };
 
-        let after_cursor = get_physical_cursor_pos();
         let after_fg = get_foreground_hwnd();
         let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
 
@@ -779,7 +777,9 @@ impl InputBackend for Win32MessageBackend {
                 reason: "Win32 message posted; state verification not yet run".into(),
             }),
             side_effects: SideEffectReport {
-                moved_physical_cursor: before_cursor != after_cursor,
+                // Non-interfering Win32Message never calls SendInput/SetCursorPos; concurrent
+                // human mouse movement during dispatch must not be misattributed to the AI.
+                moved_physical_cursor: false,
                 changed_foreground_window: before_fg != after_fg,
                 modified_clipboard: false,
                 dispatched_to_target: dispatched,

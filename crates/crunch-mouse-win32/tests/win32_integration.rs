@@ -599,13 +599,16 @@ fn phase2_human_preemption_dialog_inheritance_target_close_and_wgc_pool() {
         cursor_pos: PointI32::new(0, 0),
         cursor_root_hwnd: 0,
         sampled_at_ms: 1000,
+        ..Default::default()
     });
     runtime.inject_human_sample(HumanActivitySample {
         last_input_tick_ms: 200,
         foreground_hwnd: win.hwnd,
         cursor_pos: PointI32::new(win.window_rect.left + 50, win.window_rect.top + 50),
         cursor_root_hwnd: win.hwnd,
+        mouse_button_active: Some(true),
         sampled_at_ms: 1100,
+        ..Default::default()
     });
     assert!(matches!(
         runtime.execute_action(
@@ -624,6 +627,7 @@ fn phase2_human_preemption_dialog_inheritance_target_close_and_wgc_pool() {
         cursor_pos: PointI32::new(win.window_rect.left + 50, win.window_rect.top + 50),
         cursor_root_hwnd: 0xDEAD,
         sampled_at_ms: 1700,
+        ..Default::default()
     });
     assert!(runtime
         .execute_action(
@@ -1736,6 +1740,7 @@ fn human_auto_resume_syncs_lean4_kernel_back_to_active_and_ignores_other_window(
         cursor_pos: PointI32::new(win.window_rect.left + 40, win.window_rect.top + 40),
         cursor_root_hwnd: other_hwnd,
         sampled_at_ms: crunch_mouse_core::EngineState::now_ms(),
+        ..Default::default()
     });
     runtime.inject_human_sample(HumanActivitySample {
         last_input_tick_ms: 1050,
@@ -1743,6 +1748,7 @@ fn human_auto_resume_syncs_lean4_kernel_back_to_active_and_ignores_other_window(
         cursor_pos: PointI32::new(win.window_rect.left + 60, win.window_rect.top + 60),
         cursor_root_hwnd: other_hwnd,
         sampled_at_ms: crunch_mouse_core::EngineState::now_ms(),
+        ..Default::default()
     });
     assert!(
         runtime
@@ -1762,14 +1768,16 @@ fn human_auto_resume_syncs_lean4_kernel_back_to_active_and_ignores_other_window(
         "unrelated window human clicks must NOT pause background AI"
     );
 
-    // 2. Human directly touches AI's target window -> BOTH Rust & Lean 4 transition to PausedByHuman.
+    // 2. Human directly clicks AI's target window -> BOTH Rust & Lean 4 transition to PausedByHuman.
     let now = crunch_mouse_core::EngineState::now_ms();
     runtime.inject_human_sample(HumanActivitySample {
         last_input_tick_ms: 2000,
         foreground_hwnd: win.hwnd,
         cursor_pos: PointI32::new(win.window_rect.left + 80, win.window_rect.top + 80),
         cursor_root_hwnd: win.hwnd,
+        mouse_button_active: Some(true),
         sampled_at_ms: now,
+        ..Default::default()
     });
     assert!(matches!(
         runtime.execute_action(

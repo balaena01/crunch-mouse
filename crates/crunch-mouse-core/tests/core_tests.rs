@@ -243,61 +243,163 @@ impl InputBackend for MockBackend {
 }
 
 #[test]
-fn chrome_strict_blocks_native_first_send_and_fallback_only_for_risky_routes() {
+fn chrome_strict_isolated_allows_win32_message_and_uia_without_sendinput() {
+    struct OpBackend {
+        kind: BackendKind,
+        ops: Vec<AllowedOp>,
+        non_interfering: bool,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl InputBackend for OpBackend {
+        fn kind(&self) -> BackendKind {
+            self.kind
+        }
+
+        fn capabilities(&self, _window: &WindowInfo) -> BackendCapabilities {
+            BackendCapabilities {
+                kind: self.kind,
+                supported_ops: self.ops.clone(),
+                non_interfering: self.non_interfering,
+                supports_unicode_text: self.kind == BackendKind::Win32Message,
+                supports_background_window: self.non_interfering,
+                notes: vec![],
+            }
+        }
+
+        fn execute(
+            &self,
+            _window: &WindowInfo,
+            _action: &InputAction,
+        ) -> Result<ExecutionOutcome, CoreError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ExecutionOutcome {
+                backend: self.kind,
+                dispatched: true,
+                verification: VerificationStatus::Verified {
+                    evidence: "mock".into(),
+                },
+                side_effects: SideEffectReport {
+                    moved_physical_cursor: !self.non_interfering,
+                    changed_foreground_window: !self.non_interfering,
+                    modified_clipboard: false,
+                    dispatched_to_target: true,
+                    may_have_executed: true,
+                    focus_warning: None,
+                },
+                latency_ms: 0.5,
+                diff: None,
+            })
+        }
+    }
+
     let mut win = sample_window(1, 2, 3, "CHROME.EXE");
     win.class_name = "Chrome_WidgetWin_1".into();
-    let click = InputAction::Click {
-        x: 10,
-        y: 10,
-        button: MouseButton::Left,
-    };
     let strict = OperationMode::StrictIsolated;
-    let calls = Arc::new(AtomicUsize::new(0));
-    let mut routes: Vec<Box<dyn InputBackend>> = vec![Box::new(MockBackend {
-        kind: BackendKind::Win32Message,
-        non_interfering: true,
+    let win32_calls = Arc::new(AtomicUsize::new(0));
+    let uia_calls = Arc::new(AtomicUsize::new(0));
+    let send_calls = Arc::new(AtomicUsize::new(0));
+    let routes: Vec<Box<dyn InputBackend>> = vec![
+        Box::new(OpBackend {
+            kind: BackendKind::SendInput,
+            ops: vec![AllowedOp::Click],
+            non_interfering: false,
+            calls: send_calls.clone(),
+        }),
+        Box::new(OpBackend {
+            kind: BackendKind::Win32Message,
+            ops: vec![
+                AllowedOp::Move,
+                AllowedOp::Click,
+                AllowedOp::DoubleClick,
+                AllowedOp::MouseDownUp,
+                AllowedOp::Drag,
+                AllowedOp::Scroll,
+                AllowedOp::TypeText,
+                AllowedOp::PressKey,
+                AllowedOp::KeyCombo,
+            ],
+            non_interfering: true,
+            calls: win32_calls.clone(),
+        }),
+        Box::new(OpBackend {
+            kind: BackendKind::UiAutomation,
+            ops: vec![AllowedOp::ReadUiTree, AllowedOp::InvokeElement],
+            non_interfering: true,
+            calls: uia_calls.clone(),
+        }),
+    ];
+
+    let win32_actions = [
+        InputAction::Move { x: 5, y: 6 },
+        InputAction::Click {
+            x: 10,
+            y: 10,
+            button: MouseButton::Left,
+        },
+        InputAction::DoubleClick {
+            x: 10,
+            y: 10,
+            button: MouseButton::Left,
+        },
+        InputAction::Drag {
+            from_x: 1,
+            from_y: 2,
+            to_x: 20,
+            to_y: 25,
+            button: MouseButton::Left,
+            steps: 2,
+        },
+        InputAction::Scroll {
+            x: 10,
+            y: 10,
+            delta_x: 0,
+            delta_y: -120,
+        },
+        InputAction::TypeText {
+            text: "hello".into(),
+            sensitive: false,
+        },
+        InputAction::PressKey {
+            key: "Enter".into(),
+            modifiers: vec![],
+        },
+    ];
+    for action in &win32_actions {
+        let out = BackendSelector::execute_with_fallback(&routes, strict, &win, action).unwrap();
+        assert_eq!(out.backend, BackendKind::Win32Message);
+        assert!(out.dispatched);
+    }
+    assert_eq!(win32_calls.load(Ordering::SeqCst), win32_actions.len());
+
+    let invoke = InputAction::InvokeElement {
+        element_id: "uia:submit".into(),
+        element_action: crunch_mouse_core::ElementAction::Invoke,
+    };
+    let out = BackendSelector::execute_with_fallback(&routes, strict, &win, &invoke).unwrap();
+    assert_eq!(out.backend, BackendKind::UiAutomation);
+    assert!(out.dispatched);
+    assert_eq!(uia_calls.load(Ordering::SeqCst), 1);
+
+    // SendInput must remain strictly forbidden in StrictIsolated even for Chrome.
+    assert_eq!(send_calls.load(Ordering::SeqCst), 0);
+    let only_send: Vec<Box<dyn InputBackend>> = vec![Box::new(MockBackend {
+        kind: BackendKind::SendInput,
+        non_interfering: false,
         succeeds: true,
         may_have_executed: true,
-        calls: calls.clone(),
+        calls: send_calls.clone(),
     })];
     assert!(matches!(
-        BackendSelector::execute_with_fallback(&routes, strict, &win, &click),
-        Err(CoreError::NoCompatibleBackend { reason }) if reason.contains("focus")
+        BackendSelector::execute_with_fallback(&only_send, strict, &win, &win32_actions[1]),
+        Err(CoreError::NoCompatibleBackend { .. })
     ));
-    assert!(BackendKind::Win32Message
-        .strict_input_denial(&win, AllowedOp::Move)
-        .is_none());
-    assert!(BackendKind::UiAutomation
-        .strict_input_denial(&win, AllowedOp::InvokeElement)
-        .is_some());
-    assert!(BackendKind::UiAutomation
-        .strict_input_denial(&win, AllowedOp::ReadUiTree)
-        .is_none());
-    for succeeds in [false, true] {
-        let remote = Arc::new(AtomicUsize::new(0));
-        routes.push(Box::new(MockBackend {
-            kind: BackendKind::Cdp,
-            non_interfering: true,
-            succeeds,
-            may_have_executed: succeeds,
-            calls: remote.clone(),
-        }));
-        let result = BackendSelector::execute_with_fallback(&routes, strict, &win, &click).unwrap();
-        assert_eq!(result.backend, BackendKind::Cdp);
-        assert_eq!(result.dispatched, succeeds);
-        assert_eq!(remote.load(Ordering::SeqCst), 1);
-        routes.pop();
-    }
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
-    BackendSelector::execute_with_fallback(&routes, OperationMode::Cooperative, &win, &click)
-        .unwrap();
+
+    // Unknown app name with Chrome_WidgetWin class is also allowed on Win32Message.
     win.app_name = "pid-2".into();
-    assert!(BackendSelector::select_candidates(&routes, strict, &win, &click).is_empty());
-    for exe in ["electron.exe", "code.exe", "app.exe"] {
-        win.app_name = exe.into();
-        BackendSelector::execute_with_fallback(&routes, strict, &win, &click).unwrap();
-    }
-    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    let out =
+        BackendSelector::execute_with_fallback(&routes, strict, &win, &win32_actions[1]).unwrap();
+    assert_eq!(out.backend, BackendKind::Win32Message);
 }
 
 #[test]
@@ -747,6 +849,7 @@ fn human_preemption_auto_pause_idle_resume_explicit_and_abort() {
             cursor_pos: PointI32::new(10, 10),
             cursor_root_hwnd: 0x9999,
             sampled_at_ms: 10_000,
+            ..Default::default()
         },
         &target,
     );
@@ -759,7 +862,9 @@ fn human_preemption_auto_pause_idle_resume_explicit_and_abort() {
             foreground_hwnd: win.hwnd,
             cursor_pos: PointI32::new(300, 300),
             cursor_root_hwnd: win.hwnd,
+            mouse_button_active: Some(true),
             sampled_at_ms: 10_200,
+            ..Default::default()
         },
         &target,
     );
@@ -791,6 +896,7 @@ fn human_preemption_auto_pause_idle_resume_explicit_and_abort() {
             cursor_pos: PointI32::new(300, 300),
             cursor_root_hwnd: 0x9999,
             sampled_at_ms: 10_800,
+            ..Default::default()
         },
         &target,
     );
@@ -810,7 +916,9 @@ fn human_preemption_auto_pause_idle_resume_explicit_and_abort() {
             foreground_hwnd: win.hwnd,
             cursor_pos: PointI32::new(320, 320),
             cursor_root_hwnd: win.hwnd,
+            mouse_button_active: Some(true),
             sampled_at_ms: 12_000,
+            ..Default::default()
         },
         &target,
     );
@@ -821,6 +929,7 @@ fn human_preemption_auto_pause_idle_resume_explicit_and_abort() {
             cursor_pos: PointI32::new(320, 320),
             cursor_root_hwnd: 0x9999,
             sampled_at_ms: 20_000,
+            ..Default::default()
         },
         &target,
     );
@@ -842,7 +951,9 @@ fn human_preemption_auto_pause_idle_resume_explicit_and_abort() {
             foreground_hwnd: win.hwnd,
             cursor_pos: PointI32::new(340, 340),
             cursor_root_hwnd: win.hwnd,
+            mouse_button_active: Some(true),
             sampled_at_ms: 21_000,
+            ..Default::default()
         },
         &target,
     );
@@ -1046,11 +1157,73 @@ fn phase4_image_diff_detects_changed_regions_ssim_and_noop() {
     assert_eq!(diff.changed_regions.len(), 1);
     let r = diff.changed_regions[0];
     assert_eq!((r.left, r.top, r.right, r.bottom), (16, 16, 32, 32));
+    assert_eq!((r.width, r.height, r.cx, r.cy, r.changed_pixels), (16, 16, 24, 24, 256));
 
     // Overlay draws magenta outline pixels on the changed region border.
     draw_diff_overlay_rgba(&mut after, w, h, &diff.changed_regions);
     let top_left = ((16 * w + 16) * 4) as usize;
     assert_eq!((after[top_left], after[top_left + 1], after[top_left + 2]), (255, 40, 200));
+}
+
+#[test]
+fn image_diff_clusters_three_circles_accurately_and_filters_noise() {
+    use crunch_mouse_core::compute_image_diff;
+
+    let (w, h) = (400u32, 300u32);
+    let before = [20u8, 24, 30, 255].repeat((w * h) as usize);
+    let mut after = before.clone();
+
+    let paint_circle = |buf: &mut [u8], cx: i32, cy: i32, r: i32, rgb: [u8; 3]| {
+        for y in (cy - r).max(0)..=(cy + r).min(h as i32 - 1) {
+            for x in (cx - r).max(0)..=(cx + r).min(w as i32 - 1) {
+                let dx = x - cx;
+                let dy = y - cy;
+                if dx * dx + dy * dy <= r * r {
+                    let i = ((y as u32 * w + x as u32) * 4) as usize;
+                    buf[i] = rgb[0];
+                    buf[i + 1] = rgb[1];
+                    buf[i + 2] = rgb[2];
+                    buf[i + 3] = 255;
+                }
+            }
+        }
+    };
+
+    // Three distinct targets (largest -> smallest) plus tiny 3x3 = 9px noise (< 16px threshold).
+    paint_circle(&mut after, 95, 85, 24, [240, 80, 60]);
+    paint_circle(&mut after, 250, 145, 18, [80, 220, 120]);
+    paint_circle(&mut after, 340, 235, 12, [90, 170, 250]);
+    for y in 10..13u32 {
+        for x in 10..13u32 {
+            let i = ((y * w + x) * 4) as usize;
+            after[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+    }
+
+    let diff = compute_image_diff(&before, &after, w, h).unwrap();
+    assert!(diff.meaningful_change);
+    assert_eq!(
+        diff.changed_regions.len(),
+        3,
+        "expected exactly 3 clustered circles (excluding 9px noise), got {:?}",
+        diff.changed_regions
+    );
+
+    // Sorted by changed_pixels descending: r=24 -> r=18 -> r=12.
+    assert!(diff.changed_regions[0].changed_pixels > diff.changed_regions[1].changed_pixels);
+    assert!(diff.changed_regions[1].changed_pixels > diff.changed_regions[2].changed_pixels);
+
+    let expected_centers = [(95u32, 85u32), (250, 145), (340, 235)];
+    for (region, (ex, ey)) in diff.changed_regions.iter().zip(expected_centers) {
+        assert!(
+            region.cx.abs_diff(ex) <= 2 && region.cy.abs_diff(ey) <= 2,
+            "region center ({}, {}) drifted from expected ({ex}, {ey}): {region:?}",
+            region.cx,
+            region.cy
+        );
+        assert_eq!(region.width, region.right - region.left);
+        assert_eq!(region.height, region.bottom - region.top);
+    }
 }
 
 #[test]
@@ -1272,6 +1445,7 @@ fn strict_isolated_human_input_on_other_window_never_pauses_background_ai() {
             cursor_pos: PointI32::new(250, 250),
             cursor_root_hwnd: other_app_hwnd,
             sampled_at_ms: 1_000,
+            ..Default::default()
         },
         &targets,
     );
@@ -1287,6 +1461,7 @@ fn strict_isolated_human_input_on_other_window_never_pauses_background_ai() {
                 cursor_pos: PointI32::new(250 + (step as i32) * 10, 260),
                 cursor_root_hwnd: other_app_hwnd,
                 sampled_at_ms: 1_000 + u64::from(step) * 50,
+                ..Default::default()
             },
             &targets,
         );
@@ -1304,14 +1479,16 @@ fn strict_isolated_human_input_on_other_window_never_pauses_background_ai() {
         .authorize_action("othello-ai", &cur.cursor_id, &chrome_win, &click, None)
         .is_ok());
 
-    // Now human directly touches an owned dialog of the agent -> MUST pause!
+    // Now human directly clicks an owned dialog of the agent -> MUST pause!
     let t_pause = engine.process_human_sample(
         HumanActivitySample {
             last_input_tick_ms: 500,
             foreground_hwnd: other_app_hwnd,
             cursor_pos: PointI32::new(300, 300),
             cursor_root_hwnd: dialog_win.hwnd,
+            mouse_button_active: Some(true),
             sampled_at_ms: 2_000,
+            ..Default::default()
         },
         &targets,
     );
@@ -1328,6 +1505,7 @@ fn strict_isolated_human_input_on_other_window_never_pauses_background_ai() {
             cursor_pos: PointI32::new(310, 310),
             cursor_root_hwnd: other_app_hwnd,
             sampled_at_ms: 2_500,
+            ..Default::default()
         },
         &targets,
     );
@@ -1368,6 +1546,7 @@ fn strict_isolated_mouse_move_on_other_window_ignores_foreground_target_while_ke
             cursor_pos: PointI32::new(800, 400),
             cursor_root_hwnd: chrome_hwnd,
             sampled_at_ms: 1_000,
+            ..Default::default()
         },
         &targets,
     );
@@ -1381,6 +1560,7 @@ fn strict_isolated_mouse_move_on_other_window_ignores_foreground_target_while_ke
             cursor_pos: PointI32::new(840, 420),
             cursor_root_hwnd: chrome_hwnd,
             sampled_at_ms: 1_050,
+            ..Default::default()
         },
         &targets,
     );
@@ -1397,6 +1577,7 @@ fn strict_isolated_mouse_move_on_other_window_ignores_foreground_target_while_ke
             cursor_pos: PointI32::new(840, 420),
             cursor_root_hwnd: chrome_hwnd,
             sampled_at_ms: 1_120,
+            ..Default::default()
         },
         &targets,
     );
@@ -1411,21 +1592,657 @@ fn strict_isolated_mouse_move_on_other_window_ignores_foreground_target_while_ke
         CursorStatus::Idle
     );
 
-    // 3. Physical cursor moves directly onto Calculator (even if Chrome is foreground) -> MUST pause!
-    let t3 = engine.process_human_sample(
+    // 3. Simply passing/hovering physical cursor across Calculator (no click/wheel/key) -> MUST NOT pause!
+    let t3_hover = engine.process_human_sample(
         HumanActivitySample {
             last_input_tick_ms: 300,
             foreground_hwnd: chrome_hwnd,
             cursor_pos: PointI32::new(250, 250),
             cursor_root_hwnd: calc_win.hwnd,
+            keyboard_active: Some(false),
+            mouse_button_active: Some(false),
             sampled_at_ms: 1_200,
         },
         &targets,
     );
     assert!(
-        matches!(t3.as_slice(), [PreemptionTransition::PausedByHuman { .. }]),
-        "mouse movement directly on target window must pause agent"
+        t3_hover.is_empty(),
+        "passing hover movement across target window without click/wheel/key must NOT pause agent"
     );
+
+    // 4. Physical mouse click directly on Calculator (even if Chrome is foreground) -> MUST pause!
+    let t4_click = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 350,
+            foreground_hwnd: chrome_hwnd,
+            cursor_pos: PointI32::new(255, 255),
+            cursor_root_hwnd: calc_win.hwnd,
+            keyboard_active: Some(false),
+            mouse_button_active: Some(true),
+            sampled_at_ms: 1_250,
+        },
+        &targets,
+    );
+    assert!(
+        matches!(
+            t4_click.as_slice(),
+            [PreemptionTransition::PausedByHuman { .. }]
+        ),
+        "physical click directly on target window must pause agent"
+    );
+}
+
+#[test]
+fn strict_isolated_hover_pass_through_never_pauses_while_click_wheel_fg_key_pause_and_auto_resume_in_2s() {
+    assert_eq!(
+        ResumePolicy::default(),
+        ResumePolicy::AutoAfterIdleMs { idle_ms: 2_000 }
+    );
+
+    let mut engine = EngineState::new(OperationMode::StrictIsolated);
+    let chrome = sample_window(0x4300, 143, 7300, "chrome.exe");
+    let cur = engine
+        .assign_window("aim-ai", &chrome, None, None, None, None, true)
+        .unwrap();
+    let targets = vec![(
+        "aim-ai".to_string(),
+        AcquiredWindowTarget {
+            window_id: chrome.window_id,
+            window_rect: chrome.window_rect,
+            visible: true,
+            minimized: false,
+        },
+    )];
+
+    // Baseline: maximized Chrome is foreground after an AI click.
+    assert!(engine
+        .process_human_sample(
+            HumanActivitySample {
+                last_input_tick_ms: 100,
+                foreground_hwnd: chrome.hwnd,
+                cursor_pos: PointI32::new(200, 200),
+                cursor_root_hwnd: chrome.hwnd,
+                keyboard_active: Some(false),
+                mouse_button_active: Some(false),
+                sampled_at_ms: 1_000,
+            },
+            &targets,
+        )
+        .is_empty());
+
+    // 1. User moves physical mouse across maximized foreground Chrome to reach another monitor
+    //    (hover only: mouse_button_active == Some(false), keyboard_active == Some(false)) -> MUST NOT pause!
+    for step in 1..=5u32 {
+        let tr = engine.process_human_sample(
+            HumanActivitySample {
+                last_input_tick_ms: 100 + step * 30,
+                foreground_hwnd: chrome.hwnd,
+                cursor_pos: PointI32::new(200 + (step as i32) * 80, 220),
+                cursor_root_hwnd: chrome.hwnd,
+                keyboard_active: Some(false),
+                mouse_button_active: Some(false),
+                sampled_at_ms: 1_000 + u64::from(step) * 30,
+            },
+            &targets,
+        );
+        assert!(
+            tr.is_empty(),
+            "hover movement across maximized target window must NOT pause agent"
+        );
+    }
+
+    // 2. Mouse wheel over target window (!cursor_moved, input_changed, !keyboard) -> MUST pause immediately!
+    let wheel_pause = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 400,
+            foreground_hwnd: chrome.hwnd,
+            cursor_pos: PointI32::new(600, 220),
+            cursor_root_hwnd: chrome.hwnd,
+            keyboard_active: Some(false),
+            mouse_button_active: Some(false),
+            sampled_at_ms: 2_000,
+        },
+        &targets,
+    );
+    assert!(matches!(
+        wheel_pause.as_slice(),
+        [PreemptionTransition::PausedByHuman { .. }]
+    ));
+
+    // 3. Hovering cursor away while paused does NOT extend the 2s timer; after 2_000ms idle
+    //    (even while maximized Chrome stays foreground), agent auto-resumes!
+    let hover_while_paused = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 500,
+            foreground_hwnd: chrome.hwnd,
+            cursor_pos: PointI32::new(720, 220),
+            cursor_root_hwnd: chrome.hwnd,
+            keyboard_active: Some(false),
+            mouse_button_active: Some(false),
+            sampled_at_ms: 3_000,
+        },
+        &targets,
+    );
+    assert!(hover_while_paused.is_empty());
+
+    let auto_resumed = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 500,
+            foreground_hwnd: chrome.hwnd,
+            cursor_pos: PointI32::new(720, 220),
+            cursor_root_hwnd: chrome.hwnd,
+            keyboard_active: Some(false),
+            mouse_button_active: Some(false),
+            sampled_at_ms: 4_000,
+        },
+        &targets,
+    );
+    assert!(
+        matches!(
+            auto_resumed.as_slice(),
+            [PreemptionTransition::AutoResumed { idle_ms: 2_000, .. }]
+        ),
+        "agent must auto-resume after default 2_000ms idle once human releases input"
+    );
+
+    let click = InputAction::Click {
+        x: 50,
+        y: 50,
+        button: MouseButton::Left,
+    };
+    assert!(engine
+        .authorize_action("aim-ai", &cur.cursor_id, &chrome, &click, None)
+        .is_ok());
+
+    // 4. Physical mouse click on target pauses immediately and auto-resumes after 2_000ms idle.
+    let click_pause = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 600,
+            foreground_hwnd: chrome.hwnd,
+            cursor_pos: PointI32::new(725, 225),
+            cursor_root_hwnd: chrome.hwnd,
+            keyboard_active: Some(false),
+            mouse_button_active: Some(true),
+            sampled_at_ms: 5_000,
+        },
+        &targets,
+    );
+    assert!(matches!(
+        click_pause.as_slice(),
+        [PreemptionTransition::PausedByHuman { .. }]
+    ));
+
+    // Not yet resumed at 1_999ms.
+    assert!(engine
+        .process_human_sample(
+            HumanActivitySample {
+                last_input_tick_ms: 600,
+                foreground_hwnd: chrome.hwnd,
+                cursor_pos: PointI32::new(725, 225),
+                cursor_root_hwnd: chrome.hwnd,
+                keyboard_active: Some(false),
+                mouse_button_active: Some(false),
+                sampled_at_ms: 6_999,
+            },
+            &targets,
+        )
+        .is_empty());
+
+    // Resumed at 2_000ms.
+    let resumed_after_click = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 600,
+            foreground_hwnd: chrome.hwnd,
+            cursor_pos: PointI32::new(725, 225),
+            cursor_root_hwnd: chrome.hwnd,
+            keyboard_active: Some(false),
+            mouse_button_active: Some(false),
+            sampled_at_ms: 7_000,
+        },
+        &targets,
+    );
+    assert!(matches!(
+        resumed_after_click.as_slice(),
+        [PreemptionTransition::AutoResumed { idle_ms: 2_000, .. }]
+    ));
+}
+
+#[test]
+fn idle_stuck_keyboard_active_without_input_change_never_pauses_or_blocks_2s_auto_resume() {
+    let mut engine = EngineState::new(OperationMode::StrictIsolated);
+    let chrome = sample_window(0x4400, 144, 7400, "chrome.exe");
+    let cur = engine
+        .assign_window("aim-ai", &chrome, None, None, None, None, true)
+        .unwrap();
+    let targets = vec![(
+        "aim-ai".to_string(),
+        AcquiredWindowTarget {
+            window_id: chrome.window_id,
+            window_rect: chrome.window_rect,
+            visible: true,
+            minimized: false,
+        },
+    )];
+
+    // Baseline: target window is already foreground; OS input tick is stationary at 500.
+    assert!(engine
+        .process_human_sample(
+            HumanActivitySample {
+                last_input_tick_ms: 500,
+                foreground_hwnd: chrome.hwnd,
+                cursor_pos: PointI32::new(100, 100),
+                cursor_root_hwnd: 0x9999,
+                keyboard_active: Some(true),
+                mouse_button_active: Some(false),
+                sampled_at_ms: 1_000,
+            },
+            &targets,
+        )
+        .is_empty());
+
+    // Even if a stuck/IME VK reports keyboard_active == Some(true) every 50ms while
+    // GetLastInputInfo does NOT advance (`!input_changed`), agent MUST NOT pause!
+    for step in 1..=10u64 {
+        let tr = engine.process_human_sample(
+            HumanActivitySample {
+                last_input_tick_ms: 500,
+                foreground_hwnd: chrome.hwnd,
+                cursor_pos: PointI32::new(100, 100),
+                cursor_root_hwnd: 0x9999,
+                keyboard_active: Some(true),
+                mouse_button_active: Some(false),
+                sampled_at_ms: 1_000 + step * 50,
+            },
+            &targets,
+        );
+        assert!(
+            tr.is_empty(),
+            "keyboard_active == Some(true) without input_changed must NEVER pause agent"
+        );
+    }
+
+    // Real physical click pauses immediately.
+    let paused = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 900,
+            foreground_hwnd: chrome.hwnd,
+            cursor_pos: PointI32::new(250, 250),
+            cursor_root_hwnd: chrome.hwnd,
+            keyboard_active: Some(true),
+            mouse_button_active: Some(true),
+            sampled_at_ms: 2_000,
+        },
+        &targets,
+    );
+    assert!(matches!(
+        paused.as_slice(),
+        [PreemptionTransition::PausedByHuman { .. }]
+    ));
+
+    // Human releases mouse and stays idle (`last_input_tick_ms` remains 900).
+    // Even if keyboard_active stays Some(true), timer must NOT be extended and agent auto-resumes at 2_000ms!
+    for step in 1..=39u64 {
+        let tr = engine.process_human_sample(
+            HumanActivitySample {
+                last_input_tick_ms: 900,
+                foreground_hwnd: chrome.hwnd,
+                cursor_pos: PointI32::new(250, 250),
+                cursor_root_hwnd: chrome.hwnd,
+                keyboard_active: Some(true),
+                mouse_button_active: Some(false),
+                sampled_at_ms: 2_000 + step * 50,
+            },
+            &targets,
+        );
+        assert!(tr.is_empty());
+    }
+
+    let resumed = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 900,
+            foreground_hwnd: chrome.hwnd,
+            cursor_pos: PointI32::new(250, 250),
+            cursor_root_hwnd: chrome.hwnd,
+            keyboard_active: Some(true),
+            mouse_button_active: Some(false),
+            sampled_at_ms: 4_000,
+        },
+        &targets,
+    );
+    assert!(
+        matches!(
+            resumed.as_slice(),
+            [PreemptionTransition::AutoResumed { idle_ms: 2_000, .. }]
+        ),
+        "idle stuck keyboard_active without input_changed must not block 2s auto-resume"
+    );
+
+    let click = InputAction::Click {
+        x: 50,
+        y: 50,
+        button: MouseButton::Left,
+    };
+    assert!(engine
+        .authorize_action("aim-ai", &cur.cursor_id, &chrome, &click, None)
+        .is_ok());
+}
+
+#[test]
+fn unrelated_window_click_wheel_and_focus_transition_never_false_pause_owned_agent() {
+    let mut engine = EngineState::new(OperationMode::StrictIsolated);
+    engine.set_default_resume_policy(ResumePolicy::ExplicitResume);
+
+    let aim_chrome = sample_window(0x4000, 140, 7000, "chrome.exe");
+    let _cur = engine
+        .assign_window("aim-ai", &aim_chrome, None, None, None, None, true)
+        .unwrap();
+    let targets = vec![(
+        "aim-ai".to_string(),
+        AcquiredWindowTarget {
+            window_id: aim_chrome.window_id,
+            window_rect: aim_chrome.window_rect,
+            visible: true,
+            minimized: false,
+        },
+    )];
+    let crunch_code_hwnd = 0x7777u64;
+
+    // Baseline: user is working in Crunch Code on the main monitor.
+    assert!(engine
+        .process_human_sample(
+            HumanActivitySample {
+                last_input_tick_ms: 100,
+                foreground_hwnd: crunch_code_hwnd,
+                cursor_pos: PointI32::new(500, 500),
+                cursor_root_hwnd: crunch_code_hwnd,
+                keyboard_active: Some(false),
+                sampled_at_ms: 1_000,
+                ..Default::default()
+            },
+            &targets,
+        )
+        .is_empty());
+
+    // 1. User types in Crunch Code while Crunch Code is foreground -> MUST NOT pause aim-ai.
+    assert!(engine
+        .process_human_sample(
+            HumanActivitySample {
+                last_input_tick_ms: 140,
+                foreground_hwnd: crunch_code_hwnd,
+                cursor_pos: PointI32::new(500, 500),
+                cursor_root_hwnd: crunch_code_hwnd,
+                keyboard_active: Some(true),
+                sampled_at_ms: 1_040,
+                ..Default::default()
+            },
+            &targets,
+        )
+        .is_empty());
+
+    // 2. Focus-transition race: user typed in Crunch Code right as AI click caused Aim Trainer
+    //    Chrome to self-activate during the same 50ms poll -> MUST NOT false-pause aim-ai!
+    assert!(engine
+        .process_human_sample(
+            HumanActivitySample {
+                last_input_tick_ms: 190,
+                foreground_hwnd: aim_chrome.hwnd,
+                cursor_pos: PointI32::new(500, 500),
+                cursor_root_hwnd: crunch_code_hwnd,
+                keyboard_active: Some(true),
+                sampled_at_ms: 1_090,
+                ..Default::default()
+            },
+            &targets,
+        )
+        .is_empty());
+
+    // 3. Aim Trainer Chrome is now foreground, user clicks or scrolls mouse wheel on Crunch Code
+    //    without moving cursor_pos (keyboard_active == Some(false)) -> MUST NOT false-pause aim-ai!
+    assert!(engine
+        .process_human_sample(
+            HumanActivitySample {
+                last_input_tick_ms: 240,
+                foreground_hwnd: aim_chrome.hwnd,
+                cursor_pos: PointI32::new(500, 500),
+                cursor_root_hwnd: crunch_code_hwnd,
+                keyboard_active: Some(false),
+                sampled_at_ms: 1_140,
+                ..Default::default()
+            },
+            &targets,
+        )
+        .is_empty());
+
+    // 4. Genuine keyboard input while Aim Trainer Chrome was already foreground -> MUST pause!
+    let paused_kbd = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 300,
+            foreground_hwnd: aim_chrome.hwnd,
+            cursor_pos: PointI32::new(500, 500),
+            cursor_root_hwnd: crunch_code_hwnd,
+            keyboard_active: Some(true),
+            sampled_at_ms: 1_200,
+            ..Default::default()
+        },
+        &targets,
+    );
+    assert!(matches!(
+        paused_kbd.as_slice(),
+        [PreemptionTransition::PausedByHuman { .. }]
+    ));
+
+    engine.resume_agent("aim-ai").unwrap();
+
+    // 5. Physical mouse click directly over Aim Trainer Chrome -> MUST pause immediately!
+    let paused_mouse = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 360,
+            foreground_hwnd: crunch_code_hwnd,
+            cursor_pos: PointI32::new(2600, 300),
+            cursor_root_hwnd: aim_chrome.hwnd,
+            keyboard_active: Some(false),
+            mouse_button_active: Some(true),
+            sampled_at_ms: 1_260,
+        },
+        &targets,
+    );
+    assert!(matches!(
+        paused_mouse.as_slice(),
+        [PreemptionTransition::PausedByHuman { .. }]
+    ));
+}
+
+#[test]
+fn unassigned_to_reassigned_baseline_sync_prevents_immediate_false_pause() {
+    let mut engine = EngineState::new(OperationMode::StrictIsolated);
+    let win = sample_window(0x4100, 141, 7100, "chrome.exe");
+    let _cur = engine
+        .assign_window("rebind-ai", &win, None, None, None, None, true)
+        .unwrap();
+    let targets = vec![(
+        "rebind-ai".to_string(),
+        AcquiredWindowTarget {
+            window_id: win.window_id,
+            window_rect: win.window_rect,
+            visible: true,
+            minimized: false,
+        },
+    )];
+
+    // Prior session recorded an older input tick & cursor position.
+    assert!(engine
+        .process_human_sample(
+            HumanActivitySample {
+                last_input_tick_ms: 100,
+                foreground_hwnd: win.hwnd,
+                cursor_pos: PointI32::new(10, 10),
+                cursor_root_hwnd: win.hwnd,
+                keyboard_active: Some(false),
+                mouse_button_active: Some(false),
+                sampled_at_ms: 1_000,
+            },
+            &targets,
+        )
+        .is_empty());
+
+    // Window is unassigned; monitor resets baseline while no windows are acquired.
+    engine.unassign_window("rebind-ai", win.window_id).unwrap();
+    engine.reset_human_baseline();
+
+    // Later, after human activity bumped last_input_tick_ms to 9_999 and moved the mouse onto
+    // win.hwnd, the agent re-assigns the window. First monitor poll syncs baseline only.
+    let cur2 = engine
+        .assign_window("rebind-ai", &win, None, None, None, None, true)
+        .unwrap();
+    let fresh = HumanActivitySample {
+        last_input_tick_ms: 9_999,
+        foreground_hwnd: win.hwnd,
+        cursor_pos: PointI32::new(2600, 300),
+        cursor_root_hwnd: win.hwnd,
+        keyboard_active: Some(true),
+        mouse_button_active: Some(false),
+        sampled_at_ms: 50_000,
+    };
+    engine.sync_human_baseline(fresh);
+
+    // Next poll with no new human activity must NOT trigger a 31ms immediate false pause!
+    let tr = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 9_999,
+            foreground_hwnd: win.hwnd,
+            cursor_pos: PointI32::new(2600, 300),
+            cursor_root_hwnd: win.hwnd,
+            keyboard_active: Some(false),
+            mouse_button_active: Some(false),
+            sampled_at_ms: 50_050,
+        },
+        &targets,
+    );
+    assert!(tr.is_empty(), "baseline sync must prevent immediate false pause");
+    let click = InputAction::Click {
+        x: 50,
+        y: 50,
+        button: MouseButton::Left,
+    };
+    assert!(engine
+        .authorize_action("rebind-ai", &cur2.cursor_id, &win, &click, None)
+        .is_ok());
+}
+
+#[test]
+fn stationary_cursor_on_background_target_ignores_other_window_typing_and_does_not_extend_timer() {
+    let mut engine = EngineState::new(OperationMode::StrictIsolated);
+    engine.set_default_resume_policy(ResumePolicy::AutoAfterIdleMs { idle_ms: 400 });
+
+    let aim_chrome = sample_window(0x4200, 142, 7200, "chrome.exe");
+    let cur = engine
+        .assign_window("aim-ai", &aim_chrome, None, None, None, None, true)
+        .unwrap();
+    let targets = vec![(
+        "aim-ai".to_string(),
+        AcquiredWindowTarget {
+            window_id: aim_chrome.window_id,
+            window_rect: aim_chrome.window_rect,
+            visible: true,
+            minimized: false,
+        },
+    )];
+    let other_hwnd = 0x7777u64;
+
+    // Baseline: cursor is parked over background Aim Trainer while Crunch Code is foreground.
+    assert!(engine
+        .process_human_sample(
+            HumanActivitySample {
+                last_input_tick_ms: 100,
+                foreground_hwnd: other_hwnd,
+                cursor_pos: PointI32::new(2600, 300),
+                cursor_root_hwnd: aim_chrome.hwnd,
+                keyboard_active: Some(false),
+                mouse_button_active: Some(false),
+                sampled_at_ms: 1_000,
+            },
+            &targets,
+        )
+        .is_empty());
+
+    // 1. User types continuously in Crunch Code while mouse stays stationary on Aim Trainer -> MUST NOT pause!
+    for step in 1..=5u32 {
+        let tr = engine.process_human_sample(
+            HumanActivitySample {
+                last_input_tick_ms: 100 + step * 50,
+                foreground_hwnd: other_hwnd,
+                cursor_pos: PointI32::new(2600, 300),
+                cursor_root_hwnd: aim_chrome.hwnd,
+                keyboard_active: Some(true),
+                mouse_button_active: Some(false),
+                sampled_at_ms: 1_000 + u64::from(step) * 50,
+            },
+            &targets,
+        );
+        assert!(
+            tr.is_empty(),
+            "typing in another foreground window with stationary cursor on background target must not pause"
+        );
+    }
+
+    // 2. Real mouse click on Aim Trainer pauses immediately.
+    let paused = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 500,
+            foreground_hwnd: other_hwnd,
+            cursor_pos: PointI32::new(2600, 300),
+            cursor_root_hwnd: aim_chrome.hwnd,
+            keyboard_active: Some(false),
+            mouse_button_active: Some(true),
+            sampled_at_ms: 2_000,
+        },
+        &targets,
+    );
+    assert!(matches!(
+        paused.as_slice(),
+        [PreemptionTransition::PausedByHuman { .. }]
+    ));
+
+    // 3. User resumes typing in Crunch Code with cursor still parked on Aim Trainer ->
+    //    must NOT extend last_human_activity_ms, so AutoAfterIdleMs(400ms) still auto-resumes!
+    let mid = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 700,
+            foreground_hwnd: other_hwnd,
+            cursor_pos: PointI32::new(2600, 300),
+            cursor_root_hwnd: aim_chrome.hwnd,
+            keyboard_active: Some(true),
+            mouse_button_active: Some(false),
+            sampled_at_ms: 2_200,
+        },
+        &targets,
+    );
+    assert!(mid.is_empty());
+
+    let resumed = engine.process_human_sample(
+        HumanActivitySample {
+            last_input_tick_ms: 950,
+            foreground_hwnd: other_hwnd,
+            cursor_pos: PointI32::new(2600, 300),
+            cursor_root_hwnd: aim_chrome.hwnd,
+            keyboard_active: Some(true),
+            mouse_button_active: Some(false),
+            sampled_at_ms: 2_450,
+        },
+        &targets,
+    );
+    assert!(
+        matches!(resumed.as_slice(), [PreemptionTransition::AutoResumed { .. }]),
+        "other-window typing must not extend human-pause timer"
+    );
+    let click = InputAction::Click {
+        x: 50,
+        y: 50,
+        button: MouseButton::Left,
+    };
+    assert!(engine
+        .authorize_action("aim-ai", &cur.cursor_id, &aim_chrome, &click, None)
+        .is_ok());
 }
 
 #[test]

@@ -222,7 +222,6 @@ impl AppAdapter for JsonRpcAppAdapter {
         let semantic = self.semantic_request(action)?;
         check()?;
         let start = Instant::now();
-        let before_cursor = self.probe.physical_cursor_pos();
         let before_fg = self.probe.foreground_window();
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -311,7 +310,6 @@ impl AppAdapter for JsonRpcAppAdapter {
                 reason: "Adapter acknowledged the request. Check the result. / アプリが要求を受け付けました。結果は未確認です。".into(),
             });
 
-        let after_cursor = self.probe.physical_cursor_pos();
         let after_fg = self.probe.foreground_window();
         let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
 
@@ -320,7 +318,9 @@ impl AppAdapter for JsonRpcAppAdapter {
             dispatched: true,
             verification,
             side_effects: SideEffectReport {
-                moved_physical_cursor: before_cursor.is_some() && before_cursor != after_cursor,
+                // Non-interfering AppAdapter RPC never moves the physical OS cursor;
+                // concurrent human mouse movement must not be misattributed to the AI.
+                moved_physical_cursor: false,
                 changed_foreground_window: before_fg.is_some() && before_fg != after_fg,
                 modified_clipboard: false,
                 dispatched_to_target: true,

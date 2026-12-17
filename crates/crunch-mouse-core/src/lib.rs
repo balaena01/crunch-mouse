@@ -29,7 +29,7 @@ pub use cursor::{
     ScrollState, VirtualCursor,
 };
 pub use dialog::{validate_dialog_inheritance, DialogInfo, DialogInheritancePolicy, DialogKind};
-pub use diff::{compute_image_diff, draw_diff_overlay_rgba, ImageDiffResult};
+pub use diff::{compute_image_diff, draw_diff_overlay_rgba, ChangedRegion, ImageDiffResult};
 pub use engine::{
     AuditEntry, EngineEvent, EngineSnapshot, EngineState, EventRecord, HandoffOutcome,
     HeldInputRelease,

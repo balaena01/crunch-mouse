@@ -55,7 +55,7 @@ fn mcp_stdio_end_to_end_lifecycle_and_safety_guards() {
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
     );
     let tools = list_tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 35, "must expose all 19 Phase 1 + 7 Phase 2 + 5 Phase 3 + 4 Phase 4 MCP tools");
+    assert_eq!(tools.len(), 36, "must expose all 19 Phase 1 + 7 Phase 2 + 5 Phase 3 + 5 Phase 4 MCP tools");
 
     // 2. list_windows & get_capabilities
     let list_w = rpc_call(

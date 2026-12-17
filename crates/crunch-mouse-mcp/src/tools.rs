@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -14,7 +14,7 @@ use crunch_mouse_runtime::{
 };
 use serde_json::{json, Value};
 
-/// Returns MCP tool schemas for all 35 tools (Phase 1–4, FR-021).
+/// Returns MCP tool schemas for all 36 tools (Phase 1–4, FR-021).
 pub fn tool_definitions() -> Value {
     let mut base = base_tool_definitions();
     if let Some(arr) = base.as_array_mut() {
@@ -23,28 +23,32 @@ pub fn tool_definitions() -> Value {
             .iter_mut()
             .filter(|tool| is_action(tool["name"].as_str().unwrap_or_default()))
         {
-            let invoke = tool["name"] == "invoke_element";
+            let name = tool["name"].as_str().unwrap_or_default().to_string();
+            let invoke = name == "invoke_element";
+            let is_batch = name == "batch_actions";
             let props = &mut tool["inputSchema"]["properties"];
             props["operation_id"] = json!({
                 "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._:-]+$",
                 "description": "One ID per step. Duplicates suppressed for 10 minutes per agent in this runtime. Never retry uncertain input. Observe first. / 操作ごとにIDを指定。同じ実行環境・担当で10分間は重複を防止。実行不明なら再送せず結果を確認してください。"
             });
             props["snapshot_id"] = json!({ "type": "string", "minLength": 1 });
-            props["expect"] = json!({
-                "type": "object", "required": ["kind"], "additionalProperties": false,
-                "description": "Check the requested state without resending input. Never specify secrets. / 入力を再送せず指定状態を確認します。機密値は指定しないでください。",
-                "properties": {
-                    "kind": { "enum": ["title_equals", "title_changed", "element_value", "toggle_state", "element_enabled", "region_changed"] },
-                    "element_id": { "type": "string" },
-                    "value": { "type": ["string", "boolean"] },
-                    "rect": { "type": "object", "required": ["left", "top", "right", "bottom"],
-                        "description": "Client coordinates / クライアント座標",
-                        "properties": { "left": {"type":"integer"}, "top": {"type":"integer"},
-                            "right": {"type":"integer"}, "bottom": {"type":"integer"} } }
-                }
-            });
-            props["timeout_ms"] = json!({ "type": "integer", "minimum": 0, "maximum": 5000,
-                "description": "Observation budget after dispatch / 送信後の確認待ち時間" });
+            if !is_batch {
+                props["expect"] = json!({
+                    "type": "object", "required": ["kind"], "additionalProperties": false,
+                    "description": "Check the requested state without resending input. Never specify secrets. / 入力を再送せず指定状態を確認します。機密値は指定しないでください。",
+                    "properties": {
+                        "kind": { "enum": ["title_equals", "title_changed", "element_value", "toggle_state", "element_enabled", "region_changed"] },
+                        "element_id": { "type": "string" },
+                        "value": { "type": ["string", "boolean"] },
+                        "rect": { "type": "object", "required": ["left", "top", "right", "bottom"],
+                            "description": "Client coordinates / クライアント座標",
+                            "properties": { "left": {"type":"integer"}, "top": {"type":"integer"},
+                                "right": {"type":"integer"}, "bottom": {"type":"integer"} } }
+                    }
+                });
+                props["timeout_ms"] = json!({ "type": "integer", "minimum": 0, "maximum": 5000,
+                    "description": "Observation budget after dispatch / 送信後の確認待ち時間" });
+            }
             if invoke {
                 props["element_id"]["description"] = json!(
                     "Use a tree element or adapter:<id>:<operation> for an explicitly registered bridge action (e.g. set_value for select_layer). / 要素IDまたは登録済みのアプリ操作を指定します。例としてselect_layerにはset_valueでレイヤー名を渡します。"
@@ -111,6 +115,59 @@ fn phase4_tool_definitions() -> Vec<Value> {
                     "path": { "type": "string" },
                     "mode": { "type": "string", "enum": ["visual", "execute"], "default": "visual" },
                     "speed_scale": { "type": "number", "default": 1.0 }
+                }
+            }
+        }),
+        json!({
+            "name": "batch_actions",
+            "description": "Execute a short sequence (1..=20 steps, total wait/sleep/motion budget <= 10,000ms) of non-interfering input actions synchronously on an assigned window in one MCP round trip. Every step passes through the full MouseRuntime, Lean 4 kernel, ownership, STRICT_ISOLATED, emergency stop, and human-preemption gates.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["agent_id", "window_id", "actions"],
+                "properties": {
+                    "agent_id": { "type": "string" },
+                    "window_id": { "type": "string" },
+                    "cursor_id": { "type": "string" },
+                    "coord_space": { "type": "string", "enum": ["desktop_absolute", "monitor", "window", "client", "capture_image", "normalized"], "default": "client" },
+                    "snapshot_id": { "type": "string", "minLength": 1 },
+                    "stop_on_error": { "type": "boolean", "default": true },
+                    "actions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 20,
+                        "items": {
+                            "type": "object",
+                            "required": ["op"],
+                            "properties": {
+                                "op": { "type": "string", "enum": ["move", "click", "drag", "scroll", "type_text", "press_key", "invoke_element", "sleep"] },
+                                "x": { "type": "number" },
+                                "y": { "type": "number" },
+                                "from_x": { "type": "number" },
+                                "from_y": { "type": "number" },
+                                "to_x": { "type": "number" },
+                                "to_y": { "type": "number" },
+                                "button": { "type": "string", "enum": ["left", "right", "middle", "x1", "x2"] },
+                                "double": { "type": "boolean" },
+                                "steps": { "type": "integer" },
+                                "delta_x": { "type": "integer" },
+                                "delta_y": { "type": "integer" },
+                                "text": { "type": "string" },
+                                "sensitive": { "type": "boolean" },
+                                "key": { "type": "string" },
+                                "modifiers": { "type": "array", "items": { "type": "string" } },
+                                "element_id": { "type": "string" },
+                                "action": { "type": "string", "enum": ["invoke", "set_value", "toggle", "expand", "collapse", "scroll", "select"] },
+                                "value": { "type": "string" },
+                                "vertical": { "type": "integer" },
+                                "horizontal": { "type": "integer" },
+                                "tree_id": { "type": "string" },
+                                "coord_space": { "type": "string", "enum": ["desktop_absolute", "monitor", "window", "client", "capture_image", "normalized"] },
+                                "snapshot_id": { "type": "string", "minLength": 1 },
+                                "duration_ms": { "type": "integer", "minimum": 0, "maximum": 3000 },
+                                "wait_after_ms": { "type": "integer", "minimum": 0, "maximum": 5000 }
+                            }
+                        }
+                    }
                 }
             }
         }),
@@ -213,11 +270,16 @@ fn base_tool_definitions() -> Value {
                     },
                     "rect": {
                         "type": "object",
+                        "description": "Capture sub-rectangle. Accepts { left, top, right, bottom }, { left, top, width, height }, { x, y, width, height }, or { x, y, right, bottom } with positive size.",
                         "properties": {
                             "left": { "type": "integer" },
                             "top": { "type": "integer" },
                             "right": { "type": "integer" },
-                            "bottom": { "type": "integer" }
+                            "bottom": { "type": "integer" },
+                            "x": { "type": "integer" },
+                            "y": { "type": "integer" },
+                            "width": { "type": "integer", "minimum": 1 },
+                            "height": { "type": "integer", "minimum": 1 }
                         }
                     },
                     "monitor_id": { "type": "string" },
@@ -228,15 +290,20 @@ fn base_tool_definitions() -> Value {
                     "quality": { "type": "integer", "minimum": 10, "maximum": 100, "default": 80 },
                     "crop_rect": {
                         "type": "object",
+                        "description": "Optional client-relative crop rectangle. Accepts { left, top, right, bottom }, { left, top, width, height }, { x, y, width, height }, or { x, y, right, bottom } with positive size.",
                         "properties": {
                             "left": { "type": "integer" },
                             "top": { "type": "integer" },
                             "right": { "type": "integer" },
-                            "bottom": { "type": "integer" }
+                            "bottom": { "type": "integer" },
+                            "x": { "type": "integer" },
+                            "y": { "type": "integer" },
+                            "width": { "type": "integer", "minimum": 1 },
+                            "height": { "type": "integer", "minimum": 1 }
                         }
                     },
                     "include_diff_overlay": { "type": "boolean", "default": false },
-                    "grid": { "type": "boolean", "default": false, "description": "Overlay a translucent client-coordinate grid with numeric labels on the captured image." },
+                    "grid": { "type": "boolean", "default": false, "description": "Overlay a translucent capture_image pixel-coordinate grid with intersection and edge numeric labels on the final captured image." },
                     "grid_step": { "type": "integer", "minimum": 25, "maximum": 500, "default": 100 },
                     "include_image": { "type": "boolean", "default": true },
                     "include_diff": { "type": "boolean", "default": true },
@@ -542,7 +609,7 @@ fn base_tool_definitions() -> Value {
                 "properties": {
                     "agent_id": { "type": "string" },
                     "policy": { "type": "string", "enum": ["auto_after_idle_ms", "explicit_resume", "replan", "abort"] },
-                    "idle_ms": { "type": "integer", "default": 5000 }
+                    "idle_ms": { "type": "integer", "default": 2000 }
                 }
             }
         },
@@ -660,45 +727,144 @@ pub(crate) fn call_queued_tool<B: PlatformBackend>(
     }
 }
 
-// Retain the original error string for clients that do not read delivery metadata.
+// Retain the original error string for clients that do not read structured error_code or delivery metadata.
 struct ToolFailure(Value);
+
+impl ToolFailure {
+    fn with_code(error_code: &'static str, error: impl Into<String>) -> Self {
+        Self(json!({
+            "error_code": error_code,
+            "error": error.into(),
+        }))
+    }
+}
 
 impl From<String> for ToolFailure {
     fn from(error: String) -> Self {
-        Self(json!({ "error": error }))
+        Self::with_code("invalid_argument", error)
     }
 }
 
 impl From<&str> for ToolFailure {
     fn from(error: &str) -> Self {
-        Self::from(error.to_string())
+        Self::with_code("invalid_argument", error)
+    }
+}
+
+fn core_error_code(error: &crunch_mouse_core::CoreError) -> &'static str {
+    use crunch_mouse_core::{CoreError, StaleSnapshotReason};
+    match error {
+        CoreError::EmergencyStopActive { .. } => "emergency_stopped",
+        CoreError::AgentNotActive { .. } | CoreError::PausedByHuman { .. } => "paused",
+        CoreError::WindowNotAcquired { .. }
+        | CoreError::WindowAlreadyOwned { .. }
+        | CoreError::CursorOwnerMismatch { .. }
+        | CoreError::ResourceLocked { .. } => "window_not_owned",
+        CoreError::CursorNotFound { .. } | CoreError::InvalidWindowId { .. } => "invalid_argument",
+        CoreError::WindowNotFound { .. } => "window_not_found",
+        CoreError::StaleSnapshot { reason, .. } => match reason {
+            StaleSnapshotReason::WindowMinimized => "window_minimized",
+            StaleSnapshotReason::WindowClosedOrReused => "window_not_found",
+            _ => "stale_snapshot",
+        },
+        CoreError::SnapshotNotFound { .. } | CoreError::TargetMismatch => "stale_snapshot",
+        CoreError::InvalidCoordinate { reason } => {
+            let lower = reason.to_ascii_lowercase();
+            if lower.contains("outside")
+                || lower.contains("bounds")
+                || lower.contains("out of")
+                || lower.contains("range")
+                || reason.contains("範囲")
+            {
+                "out_of_bounds"
+            } else {
+                "invalid_argument"
+            }
+        }
+        CoreError::NoCompatibleBackend { .. } | CoreError::ModeViolation { .. } => {
+            "backend_unavailable"
+        }
+        CoreError::KernelRejected { .. } => "kernel_rejected",
+        CoreError::DeliveryUncertain { .. } => "delivery_uncertain",
+        CoreError::PermissionDenied {
+            operation, reason, ..
+        } => {
+            if operation == "duplicate_operation" {
+                return "duplicate_suppressed";
+            }
+            let lower = reason.to_ascii_lowercase();
+            if lower.contains("elevated") || lower.contains("uipi") || lower.contains("integrity") {
+                "elevated_window"
+            } else if lower.contains("protected") || lower.contains("drm") {
+                "protected_content"
+            } else if lower.contains("minimized") {
+                "window_minimized"
+            } else if lower.contains("application '")
+                || lower.contains("target not permitted")
+                || lower.contains("sensitive")
+                || lower.contains("denied process")
+                || lower.contains("denied_app")
+            {
+                "denied_app"
+            } else if lower.contains("window not permitted")
+                || lower.contains("not in allowlist")
+                || lower.contains("owner")
+            {
+                "window_not_owned"
+            } else {
+                "input_failed"
+            }
+        }
+        CoreError::DialogInheritanceDenied { reason, .. } => {
+            let lower = reason.to_ascii_lowercase();
+            if lower.contains("elevated") || lower.contains("uipi") {
+                "elevated_window"
+            } else if lower.contains("system") || lower.contains("denied") {
+                "denied_app"
+            } else {
+                "input_failed"
+            }
+        }
+        CoreError::BackendExecutionFailed { message, .. } => {
+            let lower = message.to_ascii_lowercase();
+            if lower.contains("elevated")
+                || lower.contains("uipi")
+                || lower.contains("access denied")
+                || lower.contains("access is denied")
+            {
+                "elevated_window"
+            } else if lower.contains("protected") || lower.contains("drm") {
+                "protected_content"
+            } else if lower.contains("minimized") {
+                "window_minimized"
+            } else {
+                "input_failed"
+            }
+        }
+        CoreError::CircularResourceDependency { .. } | CoreError::IoError { .. } => "input_failed",
     }
 }
 
 impl From<crunch_mouse_core::CoreError> for ToolFailure {
     fn from(error: crunch_mouse_core::CoreError) -> Self {
         use crunch_mouse_core::CoreError;
+        let code = core_error_code(&error);
         let message = error.to_string();
         match error {
             CoreError::DeliveryUncertain { .. } => Self(json!({
+                "error_code": code,
                 "error": message, "delivery": "uncertain",
                 "next_step": "observe_before_new_action",
                 "may_have_executed": true, "retry_automatically": false
             })),
-            CoreError::PermissionDenied { operation, .. } if operation == "focus_recheck" => {
-                Self(json!({
-                    "error": message, "delivery": "not_sent",
-                    "next_step": "observe_only_until_background",
-                    "retry_automatically": false
-                }))
-            }
             CoreError::PermissionDenied { operation, .. } if operation == "duplicate_operation" => {
                 Self(json!({
+                    "error_code": code,
                     "error": message, "delivery": "duplicate_suppressed",
                     "retry_automatically": false
                 }))
             }
-            _ => Self::from(message),
+            _ => Self::with_code(code, message),
         }
     }
 }
@@ -706,7 +872,14 @@ impl From<crunch_mouse_core::CoreError> for ToolFailure {
 pub(crate) fn is_action(name: &str) -> bool {
     matches!(
         name,
-        "move" | "click" | "scroll" | "drag" | "type_text" | "press_key" | "invoke_element"
+        "move"
+            | "click"
+            | "scroll"
+            | "drag"
+            | "type_text"
+            | "press_key"
+            | "invoke_element"
+            | "batch_actions"
     )
 }
 
@@ -797,25 +970,40 @@ fn dispatch_inner<B: PlatformBackend>(
     // Concurrent HTTP callers and embedders must keep the same sequencing as stdio,
     // including coordinate resolution, smooth motion and the optional post-click wait.
     // A resource waiter must never hold a turn needed by the current owner's release.
-    let _turn = if is_action(name)
-        || matches!(
-            name,
-            "get_ui_tree"
-                | "screenshot"
-                | "acquire_window"
-                | "release_window"
-                | "assign_window"
-                | "unassign_window"
-                | "handoff_window"
-        )
-        || (name == "release_resource" && args["resource_kind"] == "window")
+    // Read-only observations (`screenshot` / `get_ui_tree`) use the observation turn so they
+    // remain permitted while an agent is paused or `paused_by_human`.
+    let is_observation = matches!(name, "get_ui_tree" | "screenshot");
+    let _observation_turn = if is_observation {
+        let observer = (req_str(args, "agent_id")?, generation);
+        opt_window_id(args, "window_id")?
+            .map(|window| {
+                runtime.begin_window_observation_request(
+                    window,
+                    args["cursor_id"].as_str(),
+                    observer,
+                )
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let _turn = if !is_observation
+        && (is_action(name)
+            || matches!(
+                name,
+                "acquire_window"
+                    | "release_window"
+                    | "assign_window"
+                    | "unassign_window"
+                    | "handoff_window"
+            )
+            || (name == "release_resource" && args["resource_kind"] == "window"))
     {
-        let agent =
-            if is_action(name) || matches!(name, "get_ui_tree" | "screenshot" | "acquire_window") {
-                Some((req_str(args, "agent_id")?, generation))
-            } else {
-                None
-            };
+        let agent = if is_action(name) || name == "acquire_window" {
+            Some((req_str(args, "agent_id")?, generation))
+        } else {
+            None
+        };
         opt_window_id(args, "window_id")?
             .map(|window| runtime.begin_window_request(window, args["cursor_id"].as_str(), agent))
             .transpose()?
@@ -864,7 +1052,7 @@ fn dispatch_inner<B: PlatformBackend>(
         }
         "get_capabilities" => {
             let wid = opt_window_id(args, "window_id")?;
-            let caps = runtime.get_capabilities(wid).map_err(|e| e.to_string())?;
+            let caps = runtime.get_capabilities(wid)?;
             let state = runtime.get_state();
             let payload = json!({
                 "mode": state.mode,
@@ -905,23 +1093,19 @@ fn dispatch_inner<B: PlatformBackend>(
             if let Some(allow_desk) = args.get("allow_capture_desktop").and_then(Value::as_bool) {
                 perms.allow_capture_desktop = allow_desk;
             }
-            let cursor = runtime
-                .create_cursor_with_profile(
-                    agent_id,
-                    color,
-                    Some(perms),
-                    task_id,
-                    character,
-                    task_progress,
-                )
-                .map_err(|e| e.to_string())?;
+            let cursor = runtime.create_cursor_with_profile(
+                agent_id,
+                color,
+                Some(perms),
+                task_id,
+                character,
+                task_progress,
+            )?;
             Ok(text_result(&json!({ "cursor": cursor })))
         }
         "destroy_cursor" => {
             let cursor_id = req_str(args, "cursor_id")?;
-            runtime
-                .destroy_cursor(cursor_id)
-                .map_err(|e| e.to_string())?;
+            runtime.destroy_cursor(cursor_id)?;
             Ok(text_result(&json!({ "destroyed": cursor_id })))
         }
         "acquire_window" => {
@@ -932,17 +1116,19 @@ fn dispatch_inner<B: PlatformBackend>(
                 .get("lock_process")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let info = runtime
-                .acquire_window_if_current(agent_id, window_id, cursor_id, lock_process, generation)
-                .map_err(|e| e.to_string())?;
+            let info = runtime.acquire_window_if_current(
+                agent_id,
+                window_id,
+                cursor_id,
+                lock_process,
+                generation,
+            )?;
             Ok(text_result(&json!({ "acquired": true, "window": info })))
         }
         "release_window" => {
             let agent_id = req_str(args, "agent_id")?;
             let window_id = req_window_id(args, "window_id")?;
-            runtime
-                .release_window(agent_id, window_id)
-                .map_err(|e| e.to_string())?;
+            runtime.release_window(agent_id, window_id)?;
             Ok(text_result(&json!({
                 "released": true,
                 "window_id": window_id.canonical(),
@@ -1050,13 +1236,11 @@ fn dispatch_inner<B: PlatformBackend>(
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
             };
-            let (cap, transfer) = runtime
-                .screenshot_if_current(
-                    agent_id, cursor_id, window_id, target, options, delivery, generation,
-                )
-                .map_err(|e| e.to_string())?;
+            let (cap, transfer) = runtime.screenshot_if_current(
+                agent_id, cursor_id, window_id, target, options, delivery, generation,
+            )?;
 
-            let mut meta_json = json!({
+            let meta_json = json!({
                 "untrusted_external_data": true,
                 "status": cap.status,
                 "transfer": transfer,
@@ -1069,17 +1253,6 @@ fn dispatch_inner<B: PlatformBackend>(
                 "image_bytes_len": cap.png_bytes.len(),
             });
 
-            if let Some(meta) = &cap.meta {
-                recovery_hint(
-                    &mut meta_json,
-                    runtime.recovery_observation(
-                        agent_id,
-                        meta.window_id,
-                        Some(&meta.snapshot_id),
-                        None,
-                    ),
-                );
-            }
             let mut content = vec![json!({
                 "type": "text",
                 "text": meta_json.to_string(),
@@ -1111,17 +1284,14 @@ fn dispatch_inner<B: PlatformBackend>(
                 .unwrap_or(200)
                 .clamp(1, 4096) as usize;
             let compact = args.get("compact").and_then(Value::as_bool).unwrap_or(true);
-            let (tree, tree_id) = runtime
-                .inspect_tree_if_current(
-                    agent_id, cursor_id, window_id, max_depth, max_nodes, generation,
-                )
-                .map_err(|e| e.to_string())?;
-            let recovery = runtime.recovery_observation(agent_id, window_id, None, Some(&tree_id));
+            let (tree, tree_id) = runtime.inspect_tree_if_current(
+                agent_id, cursor_id, window_id, max_depth, max_nodes, generation,
+            )?;
             if compact {
                 let mut total_nodes = 0usize;
                 let mut elements = Vec::new();
                 collect_compact_ui_elements(&tree.root, &mut total_nodes, &mut elements);
-                let mut payload = json!({
+                let payload = json!({
                     "window_id": tree.window_id,
                     "tree_id": tree_id,
                     "captured_at_ms": tree.captured_at_ms,
@@ -1131,12 +1301,10 @@ fn dispatch_inner<B: PlatformBackend>(
                     "shown_nodes": elements.len(),
                     "elements": elements,
                 });
-                recovery_hint(&mut payload, recovery);
                 Ok(text_result(&payload))
             } else {
                 let mut payload = json!(tree);
                 payload["tree_id"] = json!(tree_id);
-                recovery_hint(&mut payload, recovery);
                 Ok(text_result(&payload))
             }
         }
@@ -1153,23 +1321,18 @@ fn dispatch_inner<B: PlatformBackend>(
                 .and_then(Value::as_u64)
                 .unwrap_or(0)
                 .min(3_000);
-            let live = runtime
-                .resolve_window(window_id)
-                .map_err(|e| e.to_string())?;
-            let (client_pt, _) = runtime
-                .resolve_point(&live, PointF64::new(x, y), space, snapshot_id)
-                .map_err(|e| e.to_string())?;
+            let live = runtime.resolve_window(window_id)?;
+            let (client_pt, _) =
+                runtime.resolve_point(&live, PointF64::new(x, y), space, snapshot_id)?;
             if duration_ms > 0 {
-                runtime
-                    .smooth_slide_cursor_if_current(
-                        agent_id,
-                        cursor_id,
-                        window_id,
-                        client_pt,
-                        duration_ms,
-                        generation,
-                    )
-                    .map_err(|e| e.to_string())?;
+                runtime.smooth_slide_cursor_if_current(
+                    agent_id,
+                    cursor_id,
+                    window_id,
+                    client_pt,
+                    duration_ms,
+                    generation,
+                )?;
             }
             let outcome = runtime.execute_action_if_current(
                 agent_id,
@@ -1185,7 +1348,7 @@ fn dispatch_inner<B: PlatformBackend>(
                 &options,
                 generation,
             )?;
-            Ok(text_result(&action_result(json!(outcome))))
+            Ok(text_result(&json!(outcome)))
         }
         "click" => {
             let agent_id = req_str(args, "agent_id")?;
@@ -1208,24 +1371,19 @@ fn dispatch_inner<B: PlatformBackend>(
                 .and_then(Value::as_u64)
                 .unwrap_or(0)
                 .min(5_000);
-            let live = runtime
-                .resolve_window(window_id)
-                .map_err(|e| e.to_string())?;
+            let live = runtime.resolve_window(window_id)?;
             let pre_title = live.title.clone();
-            let (client_pt, _) = runtime
-                .resolve_point(&live, PointF64::new(x, y), space, snapshot_id)
-                .map_err(|e| e.to_string())?;
+            let (client_pt, _) =
+                runtime.resolve_point(&live, PointF64::new(x, y), space, snapshot_id)?;
             if duration_ms > 0 {
-                runtime
-                    .smooth_slide_cursor_if_current(
-                        agent_id,
-                        cursor_id,
-                        window_id,
-                        client_pt,
-                        duration_ms,
-                        generation,
-                    )
-                    .map_err(|e| e.to_string())?;
+                runtime.smooth_slide_cursor_if_current(
+                    agent_id,
+                    cursor_id,
+                    window_id,
+                    client_pt,
+                    duration_ms,
+                    generation,
+                )?;
             }
             let action = if double {
                 InputAction::DoubleClick {
@@ -1251,7 +1409,7 @@ fn dispatch_inner<B: PlatformBackend>(
                 &options,
                 generation,
             )?;
-            let mut out_val = action_result(json!(outcome));
+            let mut out_val = json!(outcome);
             if wait_after_ms > 0 && outcome.dispatched {
                 if runtime
                     .wait_for_agent_if_current(
@@ -1284,15 +1442,11 @@ fn dispatch_inner<B: PlatformBackend>(
             let steps = args.get("steps").and_then(Value::as_u64).unwrap_or(8) as u32;
             let space = parse_coord_space(args)?;
             let snapshot_id = args.get("snapshot_id").and_then(Value::as_str);
-            let live = runtime
-                .resolve_window(window_id)
-                .map_err(|e| e.to_string())?;
-            let (from_pt, _) = runtime
-                .resolve_point(&live, PointF64::new(from_x, from_y), space, snapshot_id)
-                .map_err(|e| e.to_string())?;
-            let (to_pt, _) = runtime
-                .resolve_point(&live, PointF64::new(to_x, to_y), space, snapshot_id)
-                .map_err(|e| e.to_string())?;
+            let live = runtime.resolve_window(window_id)?;
+            let (from_pt, _) =
+                runtime.resolve_point(&live, PointF64::new(from_x, from_y), space, snapshot_id)?;
+            let (to_pt, _) =
+                runtime.resolve_point(&live, PointF64::new(to_x, to_y), space, snapshot_id)?;
             let outcome = runtime.execute_action_if_current(
                 agent_id,
                 cursor_id,
@@ -1311,7 +1465,7 @@ fn dispatch_inner<B: PlatformBackend>(
                 &options,
                 generation,
             )?;
-            Ok(text_result(&action_result(json!(outcome))))
+            Ok(text_result(&json!(outcome)))
         }
         "scroll" => {
             let agent_id = req_str(args, "agent_id")?;
@@ -1323,12 +1477,9 @@ fn dispatch_inner<B: PlatformBackend>(
             let delta_y = optional_offset(args, "delta_y", -120)?;
             let space = parse_coord_space(args)?;
             let snapshot_id = args.get("snapshot_id").and_then(Value::as_str);
-            let live = runtime
-                .resolve_window(window_id)
-                .map_err(|e| e.to_string())?;
-            let (client_pt, _) = runtime
-                .resolve_point(&live, PointF64::new(x, y), space, snapshot_id)
-                .map_err(|e| e.to_string())?;
+            let live = runtime.resolve_window(window_id)?;
+            let (client_pt, _) =
+                runtime.resolve_point(&live, PointF64::new(x, y), space, snapshot_id)?;
             let outcome = runtime.execute_action_if_current(
                 agent_id,
                 cursor_id,
@@ -1345,7 +1496,7 @@ fn dispatch_inner<B: PlatformBackend>(
                 &options,
                 generation,
             )?;
-            Ok(text_result(&action_result(json!(outcome))))
+            Ok(text_result(&json!(outcome)))
         }
         "type_text" => {
             let agent_id = req_str(args, "agent_id")?;
@@ -1368,7 +1519,7 @@ fn dispatch_inner<B: PlatformBackend>(
                 &options,
                 generation,
             )?;
-            Ok(text_result(&action_result(json!(outcome))))
+            Ok(text_result(&json!(outcome)))
         }
         "press_key" => {
             let agent_id = req_str(args, "agent_id")?;
@@ -1396,7 +1547,7 @@ fn dispatch_inner<B: PlatformBackend>(
                 &options,
                 generation,
             )?;
-            Ok(text_result(&action_result(json!(outcome))))
+            Ok(text_result(&json!(outcome)))
         }
         "invoke_element" => {
             let agent_id = req_str(args, "agent_id")?;
@@ -1437,8 +1588,9 @@ fn dispatch_inner<B: PlatformBackend>(
                 &options,
                 generation,
             )?;
-            Ok(text_result(&action_result(json!(outcome))))
+            Ok(text_result(&json!(outcome)))
         }
+        "batch_actions" => execute_batch_actions(runtime, args, generation),
         "get_state" => {
             let state = runtime.get_state();
             let overlay = runtime.overlay_stats();
@@ -1463,9 +1615,7 @@ fn dispatch_inner<B: PlatformBackend>(
         "emergency_stop" => {
             let reset = args.get("reset").and_then(Value::as_bool).unwrap_or(false);
             if reset {
-                runtime
-                    .try_reset_emergency_stop_if_current(generation.0)
-                    .map_err(|e| e.to_string())?;
+                runtime.try_reset_emergency_stop_if_current(generation.0)?;
                 Ok(text_result(
                     &json!({ "emergency_stopped": runtime.is_emergency_stopped() }),
                 ))
@@ -1523,9 +1673,13 @@ fn dispatch_inner<B: PlatformBackend>(
                 Some(ms) if ms > 0 => LockWaitPolicy::WaitTimeout { timeout_ms: ms },
                 _ => LockWaitPolicy::FailFast,
             };
-            let grant = runtime
-                .acquire_resource_if_current(agent_id, resource, lock_mode, wait_policy, generation)
-                .map_err(|e| e.to_string())?;
+            let grant = runtime.acquire_resource_if_current(
+                agent_id,
+                resource,
+                lock_mode,
+                wait_policy,
+                generation,
+            )?;
             Ok(text_result(&json!({ "granted": true, "lock": grant })))
         }
         "release_resource" => {
@@ -1539,7 +1693,7 @@ fn dispatch_inner<B: PlatformBackend>(
         }
         "list_dialogs" => {
             let parent_id = req_window_id(args, "parent_window_id")?;
-            let dialogs = runtime.list_dialogs(parent_id).map_err(|e| e.to_string())?;
+            let dialogs = runtime.list_dialogs(parent_id)?;
             Ok(text_result(&json!({
                 "untrusted_external_data": true,
                 "parent_window_id": parent_id.canonical(),
@@ -1551,7 +1705,7 @@ fn dispatch_inner<B: PlatformBackend>(
             let agent_id = args.get("agent_id").and_then(Value::as_str);
             let policy = match req_str(args, "policy")? {
                 "auto_after_idle_ms" => ResumePolicy::AutoAfterIdleMs {
-                    idle_ms: args.get("idle_ms").and_then(Value::as_u64).unwrap_or(5_000),
+                    idle_ms: args.get("idle_ms").and_then(Value::as_u64).unwrap_or(2_000),
                 },
                 "explicit_resume" => ResumePolicy::ExplicitResume,
                 "replan" => ResumePolicy::Replan,
@@ -1581,17 +1735,15 @@ fn dispatch_inner<B: PlatformBackend>(
                 .unwrap_or(true);
             let character = parse_character_profile(args);
             let permissions = parse_allowed_ops(args)?;
-            let (cursor, window) = runtime
-                .assign_window(
-                    agent_id,
-                    window_id,
-                    task_id,
-                    permissions,
-                    character,
-                    color,
-                    auto_create_cursor,
-                )
-                .map_err(|e| e.to_string())?;
+            let (cursor, window) = runtime.assign_window(
+                agent_id,
+                window_id,
+                task_id,
+                permissions,
+                character,
+                color,
+                auto_create_cursor,
+            )?;
             Ok(text_result(&json!({
                 "assigned": true,
                 "kernel_mode": runtime.kernel_mode(),
@@ -1602,9 +1754,7 @@ fn dispatch_inner<B: PlatformBackend>(
         "unassign_window" => {
             let agent_id = req_str(args, "agent_id")?;
             let window_id = req_window_id(args, "window_id")?;
-            runtime
-                .unassign_window(agent_id, window_id)
-                .map_err(|e| e.to_string())?;
+            runtime.unassign_window(agent_id, window_id)?;
             Ok(text_result(&json!({
                 "unassigned": true,
                 "agent_id": agent_id,
@@ -1628,17 +1778,15 @@ fn dispatch_inner<B: PlatformBackend>(
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let character = parse_character_profile(args);
-            let outcome = runtime
-                .handoff_window(
-                    from_agent_id,
-                    to_agent_id,
-                    window_id,
-                    to_task_id,
-                    character,
-                    color,
-                    note,
-                )
-                .map_err(|e| e.to_string())?;
+            let outcome = runtime.handoff_window(
+                from_agent_id,
+                to_agent_id,
+                window_id,
+                to_task_id,
+                character,
+                color,
+                note,
+            )?;
             Ok(text_result(&json!({
                 "handed_off": true,
                 "handoff": outcome,
@@ -1659,9 +1807,13 @@ fn dispatch_inner<B: PlatformBackend>(
                 .get("activity_label")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let cursor = runtime
-                .update_task_progress(agent_id, cursor_id, task_id, progress, activity_label)
-                .map_err(|e| e.to_string())?;
+            let cursor = runtime.update_task_progress(
+                agent_id,
+                cursor_id,
+                task_id,
+                progress,
+                activity_label,
+            )?;
             Ok(text_result(&json!({ "cursor": cursor })))
         }
         "get_kernel_status" => {
@@ -1691,15 +1843,13 @@ fn dispatch_inner<B: PlatformBackend>(
                 .get("title_filter")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let registered = runtime
-                .register_cdp_endpoint(CdpEndpointConfig {
-                    endpoint_id,
-                    host,
-                    port,
-                    matched_apps,
-                    title_filter,
-                })
-                .map_err(|e| e.to_string())?;
+            let registered = runtime.register_cdp_endpoint(CdpEndpointConfig {
+                endpoint_id,
+                host,
+                port,
+                matched_apps,
+                title_filter,
+            })?;
             Ok(text_result(&json!({ "registered": true, "endpoint": registered })))
         }
         "register_adapter" => {
@@ -1753,18 +1903,16 @@ fn dispatch_inner<B: PlatformBackend>(
                             .collect()
                     })
                     .unwrap_or_default();
-                runtime
-                    .register_jsonrpc_adapter(JsonRpcAppAdapterConfig {
-                        adapter_id,
-                        name,
-                        host,
-                        port,
-                        path,
-                        matched_apps,
-                        semantic_actions,
-                        auth_token,
-                    })
-                    .map_err(|e| e.to_string())?
+                runtime.register_jsonrpc_adapter(JsonRpcAppAdapterConfig {
+                    adapter_id,
+                    name,
+                    host,
+                    port,
+                    path,
+                    matched_apps,
+                    semantic_actions,
+                    auth_token,
+                })?
             };
             Ok(text_result(&json!({ "registered": true, "adapter": info })))
         }
@@ -1791,9 +1939,7 @@ fn dispatch_inner<B: PlatformBackend>(
                 .get("speed_scale")
                 .and_then(Value::as_f64)
                 .unwrap_or(1.0);
-            let summary = runtime
-                .replay_audit_log(Path::new(path), mode, speed_scale)
-                .map_err(|e| e.to_string())?;
+            let summary = runtime.replay_audit_log(Path::new(path), mode, speed_scale)?;
             Ok(text_result(&json!(summary)))
         }
         other => Err(format!("unknown tool '{other}'").into()),
@@ -1829,31 +1975,761 @@ fn validate_registration(args: &Value) -> Result<(), ToolFailure> {
     Ok(())
 }
 
-fn recovery_hint(value: &mut Value, observed: Option<bool>) {
-    if let Some(background) = observed {
-        value["retry_automatically"] = json!(false);
-        value["next_step"] = if background {
-            json!("verify_then_finish_or_take_new_step")
-        } else {
-            json!("observe_only")
-        };
-    }
-}
-
-fn action_result(mut value: Value) -> Value {
-    if value["side_effects"]["changed_foreground_window"] == true
-        && value["side_effects"]["focus_warning"].is_string()
-    {
-        value["retry_automatically"] = json!(false);
-        value["next_step"] = json!("observe_only_until_background");
-    }
-    value
-}
-
 fn text_result(val: &Value) -> Value {
     json!({
         "content": [{ "type": "text", "text": val.to_string() }]
     })
+}
+
+const BATCH_MAX_ACTIONS: usize = 20;
+const BATCH_MAX_SLEEP_MS: u64 = 2_000;
+const BATCH_MAX_DURATION_MS: u64 = 3_000;
+const BATCH_MAX_WAIT_AFTER_MS: u64 = 5_000;
+const BATCH_MAX_TOTAL_BUDGET_MS: u64 = 10_000;
+
+enum ParsedBatchOp {
+    Move {
+        x: f64,
+        y: f64,
+        space: CoordinateSpace,
+        snapshot_id: Option<String>,
+        duration_ms: u64,
+    },
+    Click {
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        double: bool,
+        space: CoordinateSpace,
+        snapshot_id: Option<String>,
+        duration_ms: u64,
+        wait_after_ms: u64,
+    },
+    Drag {
+        from_x: f64,
+        from_y: f64,
+        to_x: f64,
+        to_y: f64,
+        button: MouseButton,
+        steps: u32,
+        space: CoordinateSpace,
+        snapshot_id: Option<String>,
+        duration_ms: u64,
+        wait_after_ms: u64,
+    },
+    Scroll {
+        x: f64,
+        y: f64,
+        delta_x: i32,
+        delta_y: i32,
+        space: CoordinateSpace,
+        snapshot_id: Option<String>,
+        wait_after_ms: u64,
+    },
+    TypeText {
+        text: String,
+        sensitive: bool,
+        wait_after_ms: u64,
+    },
+    PressKey {
+        key: String,
+        modifiers: Vec<String>,
+        wait_after_ms: u64,
+    },
+    InvokeElement {
+        element_id: String,
+        element_action: ElementAction,
+        tree_id: Option<String>,
+        wait_after_ms: u64,
+    },
+    Sleep {
+        duration_ms: u64,
+    },
+}
+
+impl ParsedBatchOp {
+    fn op_name(&self) -> &'static str {
+        match self {
+            Self::Move { .. } => "move",
+            Self::Click { .. } => "click",
+            Self::Drag { .. } => "drag",
+            Self::Scroll { .. } => "scroll",
+            Self::TypeText { .. } => "type_text",
+            Self::PressKey { .. } => "press_key",
+            Self::InvokeElement { .. } => "invoke_element",
+            Self::Sleep { .. } => "sleep",
+        }
+    }
+
+    fn time_budget_ms(&self) -> u64 {
+        match self {
+            Self::Move { duration_ms, .. } | Self::Sleep { duration_ms } => *duration_ms,
+            Self::Click {
+                duration_ms,
+                wait_after_ms,
+                ..
+            }
+            | Self::Drag {
+                duration_ms,
+                wait_after_ms,
+                ..
+            } => duration_ms.saturating_add(*wait_after_ms),
+            Self::Scroll { wait_after_ms, .. }
+            | Self::TypeText { wait_after_ms, .. }
+            | Self::PressKey { wait_after_ms, .. }
+            | Self::InvokeElement { wait_after_ms, .. } => *wait_after_ms,
+        }
+    }
+}
+
+fn parse_step_u64(step: &Value, key: &str, max: u64, required: bool) -> Result<u64, ToolFailure> {
+    match step.get(key) {
+        None if required => Err(ToolFailure::from(format!("missing integer field '{key}'"))),
+        None => Ok(0),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| ToolFailure::from(format!("field '{key}' must be a non-negative integer")))?;
+            if n > max {
+                return Err(ToolFailure::from(format!(
+                    "field '{key}' ({n}) exceeds maximum {max}ms"
+                )));
+            }
+            Ok(n)
+        }
+    }
+}
+
+fn parse_step_bool(step: &Value, key: &str, default: bool) -> Result<bool, ToolFailure> {
+    match step.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| ToolFailure::from(format!("field '{key}' must be a boolean"))),
+    }
+}
+
+fn parse_step_opt_non_empty_str(step: &Value, key: &str) -> Result<Option<String>, ToolFailure> {
+    match step.get(key) {
+        None => Ok(None),
+        Some(v) => match v.as_str() {
+            Some(s) if !s.is_empty() => Ok(Some(s.to_string())),
+            _ => Err(ToolFailure::from(format!(
+                "field '{key}' must be a non-empty string"
+            ))),
+        },
+    }
+}
+
+fn parse_batch_step(
+    step: &Value,
+    default_space: CoordinateSpace,
+    default_snapshot: Option<&str>,
+) -> Result<ParsedBatchOp, ToolFailure> {
+    if !step.is_object() {
+        return Err("each batch action must be an object".into());
+    }
+    let op = match step.get("op") {
+        Some(v) => v
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolFailure::from("missing or invalid string field 'op'"))?,
+        None => step
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ToolFailure::from("missing or invalid string field 'op'"))?,
+    };
+    let space = if step.get("coord_space").is_some() {
+        parse_coord_space(step)?
+    } else {
+        default_space
+    };
+    let snapshot_id = match parse_step_opt_non_empty_str(step, "snapshot_id")? {
+        Some(s) => Some(s),
+        None => default_snapshot.map(str::to_string),
+    };
+    match op {
+        "move" => Ok(ParsedBatchOp::Move {
+            x: req_f64(step, "x")?,
+            y: req_f64(step, "y")?,
+            space,
+            snapshot_id,
+            duration_ms: parse_step_u64(step, "duration_ms", BATCH_MAX_DURATION_MS, false)?,
+        }),
+        "click" => Ok(ParsedBatchOp::Click {
+            x: req_f64(step, "x")?,
+            y: req_f64(step, "y")?,
+            button: parse_button(step)?,
+            double: parse_step_bool(step, "double", false)?,
+            space,
+            snapshot_id,
+            duration_ms: parse_step_u64(step, "duration_ms", BATCH_MAX_DURATION_MS, false)?,
+            wait_after_ms: parse_step_u64(step, "wait_after_ms", BATCH_MAX_WAIT_AFTER_MS, false)?,
+        }),
+        "drag" => {
+            let steps = match step.get("steps") {
+                None => 8u32,
+                Some(v) => v
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|n| *n >= 1 && *n <= 200)
+                    .ok_or_else(|| ToolFailure::from("drag 'steps' must be an integer 1..=200"))?,
+            };
+            Ok(ParsedBatchOp::Drag {
+                from_x: req_f64(step, "from_x")?,
+                from_y: req_f64(step, "from_y")?,
+                to_x: req_f64(step, "to_x")?,
+                to_y: req_f64(step, "to_y")?,
+                button: parse_button(step)?,
+                steps,
+                space,
+                snapshot_id,
+                duration_ms: parse_step_u64(step, "duration_ms", BATCH_MAX_DURATION_MS, false)?,
+                wait_after_ms: parse_step_u64(
+                    step,
+                    "wait_after_ms",
+                    BATCH_MAX_WAIT_AFTER_MS,
+                    false,
+                )?,
+            })
+        }
+        "scroll" => Ok(ParsedBatchOp::Scroll {
+            x: req_f64(step, "x")?,
+            y: req_f64(step, "y")?,
+            delta_x: optional_offset(step, "delta_x", 0)?,
+            delta_y: optional_offset(step, "delta_y", -120)?,
+            space,
+            snapshot_id,
+            wait_after_ms: parse_step_u64(step, "wait_after_ms", BATCH_MAX_WAIT_AFTER_MS, false)?,
+        }),
+        "type_text" => Ok(ParsedBatchOp::TypeText {
+            text: req_str(step, "text")?.to_string(),
+            sensitive: parse_step_bool(step, "sensitive", false)?,
+            wait_after_ms: parse_step_u64(step, "wait_after_ms", BATCH_MAX_WAIT_AFTER_MS, false)?,
+        }),
+        "press_key" => {
+            let key = req_str(step, "key")?.to_string();
+            if key.is_empty() {
+                return Err("press_key 'key' must be non-empty".into());
+            }
+            let modifiers = match step.get("modifiers") {
+                None => Vec::new(),
+                Some(v) => {
+                    let arr = v
+                        .as_array()
+                        .ok_or_else(|| ToolFailure::from("'modifiers' must be an array"))?;
+                    if arr.len() > 8 {
+                        return Err("too many modifiers (max 8)".into());
+                    }
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let s = item
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| ToolFailure::from("modifier must be a non-empty string"))?;
+                        out.push(s.to_string());
+                    }
+                    out
+                }
+            };
+            Ok(ParsedBatchOp::PressKey {
+                key,
+                modifiers,
+                wait_after_ms: parse_step_u64(
+                    step,
+                    "wait_after_ms",
+                    BATCH_MAX_WAIT_AFTER_MS,
+                    false,
+                )?,
+            })
+        }
+        "invoke_element" => {
+            let element_id = req_str(step, "element_id")?.to_string();
+            if element_id.is_empty() {
+                return Err("invoke_element 'element_id' must be non-empty".into());
+            }
+            let action_kind = step
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("invoke");
+            let element_action = match action_kind {
+                "invoke" => ElementAction::Invoke,
+                "set_value" => ElementAction::SetValue {
+                    value: req_str(step, "value")?.to_string(),
+                },
+                "toggle" => ElementAction::Toggle,
+                "expand" => ElementAction::Expand,
+                "collapse" => ElementAction::Collapse,
+                "scroll" => ElementAction::Scroll {
+                    vertical: optional_offset(step, "vertical", 0)?,
+                    horizontal: optional_offset(step, "horizontal", 0)?,
+                },
+                "select" => ElementAction::Select,
+                other => return Err(format!("unknown invoke_element action '{other}'").into()),
+            };
+            let tree_id = parse_step_opt_non_empty_str(step, "tree_id")?;
+            Ok(ParsedBatchOp::InvokeElement {
+                element_id,
+                element_action,
+                tree_id,
+                wait_after_ms: parse_step_u64(
+                    step,
+                    "wait_after_ms",
+                    BATCH_MAX_WAIT_AFTER_MS,
+                    false,
+                )?,
+            })
+        }
+        "sleep" => Ok(ParsedBatchOp::Sleep {
+            duration_ms: parse_step_u64(step, "duration_ms", BATCH_MAX_SLEEP_MS, true)?,
+        }),
+        other => Err(format!("unknown batch op '{other}'").into()),
+    }
+}
+
+fn execute_batch_actions<B: PlatformBackend>(
+    runtime: &MouseRuntime<B>,
+    args: &Value,
+    generation: (u64, u64),
+) -> Result<Value, ToolFailure> {
+    let agent_id = req_str(args, "agent_id")?;
+    let window_id = req_window_id(args, "window_id")?;
+    let default_space = parse_coord_space(args)?;
+    let default_snapshot = args.get("snapshot_id").and_then(Value::as_str);
+    let stop_on_error = parse_step_bool(args, "stop_on_error", true)?;
+
+    let cursor_id = match args.get("cursor_id") {
+        Some(v) => v
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| ToolFailure::from("field 'cursor_id' must be a non-empty string"))?,
+        None => {
+            let state = runtime.get_state();
+            let matching: Vec<_> = state
+                .cursors
+                .iter()
+                .filter(|c| c.agent_id == agent_id)
+                .collect();
+            matching
+                .iter()
+                .copied()
+                .find(|c| c.target_window == Some(window_id))
+                .or_else(|| (matching.len() == 1).then(|| matching[0]))
+                .map(|c| c.cursor_id.clone())
+                .ok_or_else(|| {
+                    ToolFailure::with_code(
+                        "window_not_owned",
+                        "cursor_id omitted and no assigned cursor was found for this agent/window",
+                    )
+                })?
+        }
+    };
+
+    let raw_actions = args
+        .get("actions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ToolFailure::from("'actions' must be a non-empty array"))?;
+    if raw_actions.is_empty() || raw_actions.len() > BATCH_MAX_ACTIONS {
+        return Err(ToolFailure::from(format!(
+            "'actions' length must be between 1 and {BATCH_MAX_ACTIONS} (got {})",
+            raw_actions.len()
+        )));
+    }
+
+    let mut steps = Vec::with_capacity(raw_actions.len());
+    let mut total_budget_ms = 0u64;
+    for raw in raw_actions {
+        let step = parse_batch_step(raw, default_space, default_snapshot)?;
+        total_budget_ms = total_budget_ms.saturating_add(step.time_budget_ms());
+        if total_budget_ms > BATCH_MAX_TOTAL_BUDGET_MS {
+            return Err(ToolFailure::from(format!(
+                "batch total sleep/wait/duration budget ({total_budget_ms}ms) exceeds maximum {BATCH_MAX_TOTAL_BUDGET_MS}ms"
+            )));
+        }
+        steps.push(step);
+    }
+
+    let batch_start = Instant::now();
+    let total = steps.len();
+    let mut completed = 0usize;
+    let mut results = Vec::with_capacity(total);
+    let mut any_dispatched = false;
+    let mut any_dispatched_to_target = false;
+    let mut any_changed_fg = false;
+    let mut any_moved_cursor = false;
+    let mut any_modified_clipboard = false;
+    let mut any_may_have_executed = false;
+    let mut focus_warning: Option<String> = None;
+    let mut early_failure: Option<(usize, &'static str, ToolFailure)> = None;
+
+    for (idx, step) in steps.iter().enumerate() {
+        let op_name = step.op_name();
+        let step_start = Instant::now();
+        let step_res: Result<(Option<crunch_mouse_core::ExecutionOutcome>, u64), crunch_mouse_core::CoreError> =
+            if let Err(err) = runtime.wait_for_agent_if_current(agent_id, Duration::ZERO, generation)
+            {
+                Err(err)
+            } else {
+                match step {
+            ParsedBatchOp::Sleep { duration_ms } => runtime
+                .wait_for_agent_if_current(agent_id, Duration::from_millis(*duration_ms), generation)
+                .map(|()| (None, 0)),
+            ParsedBatchOp::Move {
+                x,
+                y,
+                space,
+                snapshot_id,
+                duration_ms,
+            } => (|| {
+                let live = runtime.resolve_window(window_id)?;
+                let (pt, _) =
+                    runtime.resolve_point(&live, PointF64::new(*x, *y), *space, snapshot_id.as_deref())?;
+                if *duration_ms > 0 {
+                    runtime.smooth_slide_cursor_if_current(
+                        agent_id,
+                        &cursor_id,
+                        window_id,
+                        pt,
+                        *duration_ms,
+                        generation,
+                    )?;
+                }
+                let out = runtime.execute_action_if_current(
+                    agent_id,
+                    &cursor_id,
+                    window_id,
+                    InputAction::Move { x: pt.x, y: pt.y },
+                    snapshot_id.as_deref(),
+                    false,
+                    None,
+                    &ActionOptions::default(),
+                    generation,
+                )?;
+                Ok((Some(out), 0))
+            })(),
+            ParsedBatchOp::Click {
+                x,
+                y,
+                button,
+                double,
+                space,
+                snapshot_id,
+                duration_ms,
+                wait_after_ms,
+            } => (|| {
+                let live = runtime.resolve_window(window_id)?;
+                let (pt, _) =
+                    runtime.resolve_point(&live, PointF64::new(*x, *y), *space, snapshot_id.as_deref())?;
+                if *duration_ms > 0 {
+                    runtime.smooth_slide_cursor_if_current(
+                        agent_id,
+                        &cursor_id,
+                        window_id,
+                        pt,
+                        *duration_ms,
+                        generation,
+                    )?;
+                }
+                let action = if *double {
+                    InputAction::DoubleClick {
+                        x: pt.x,
+                        y: pt.y,
+                        button: *button,
+                    }
+                } else {
+                    InputAction::Click {
+                        x: pt.x,
+                        y: pt.y,
+                        button: *button,
+                    }
+                };
+                let out = runtime.execute_action_if_current(
+                    agent_id,
+                    &cursor_id,
+                    window_id,
+                    action,
+                    snapshot_id.as_deref(),
+                    false,
+                    None,
+                    &ActionOptions::default(),
+                    generation,
+                )?;
+                Ok((Some(out), *wait_after_ms))
+            })(),
+            ParsedBatchOp::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                button,
+                steps: drag_steps,
+                space,
+                snapshot_id,
+                duration_ms,
+                wait_after_ms,
+            } => (|| {
+                let live = runtime.resolve_window(window_id)?;
+                let (from_pt, _) = runtime.resolve_point(
+                    &live,
+                    PointF64::new(*from_x, *from_y),
+                    *space,
+                    snapshot_id.as_deref(),
+                )?;
+                let (to_pt, _) = runtime.resolve_point(
+                    &live,
+                    PointF64::new(*to_x, *to_y),
+                    *space,
+                    snapshot_id.as_deref(),
+                )?;
+                if *duration_ms > 0 {
+                    runtime.smooth_slide_cursor_if_current(
+                        agent_id,
+                        &cursor_id,
+                        window_id,
+                        from_pt,
+                        *duration_ms,
+                        generation,
+                    )?;
+                }
+                let out = runtime.execute_action_if_current(
+                    agent_id,
+                    &cursor_id,
+                    window_id,
+                    InputAction::Drag {
+                        from_x: from_pt.x,
+                        from_y: from_pt.y,
+                        to_x: to_pt.x,
+                        to_y: to_pt.y,
+                        button: *button,
+                        steps: *drag_steps,
+                    },
+                    snapshot_id.as_deref(),
+                    false,
+                    None,
+                    &ActionOptions::default(),
+                    generation,
+                )?;
+                Ok((Some(out), *wait_after_ms))
+            })(),
+            ParsedBatchOp::Scroll {
+                x,
+                y,
+                delta_x,
+                delta_y,
+                space,
+                snapshot_id,
+                wait_after_ms,
+            } => (|| {
+                let live = runtime.resolve_window(window_id)?;
+                let (pt, _) =
+                    runtime.resolve_point(&live, PointF64::new(*x, *y), *space, snapshot_id.as_deref())?;
+                let out = runtime.execute_action_if_current(
+                    agent_id,
+                    &cursor_id,
+                    window_id,
+                    InputAction::Scroll {
+                        x: pt.x,
+                        y: pt.y,
+                        delta_x: *delta_x,
+                        delta_y: *delta_y,
+                    },
+                    snapshot_id.as_deref(),
+                    false,
+                    None,
+                    &ActionOptions::default(),
+                    generation,
+                )?;
+                Ok((Some(out), *wait_after_ms))
+            })(),
+            ParsedBatchOp::TypeText {
+                text,
+                sensitive,
+                wait_after_ms,
+            } => runtime
+                .execute_action_if_current(
+                    agent_id,
+                    &cursor_id,
+                    window_id,
+                    InputAction::TypeText {
+                        text: text.clone(),
+                        sensitive: *sensitive,
+                    },
+                    default_snapshot,
+                    false,
+                    None,
+                    &ActionOptions::default(),
+                    generation,
+                )
+                .map(|out| (Some(out), *wait_after_ms)),
+            ParsedBatchOp::PressKey {
+                key,
+                modifiers,
+                wait_after_ms,
+            } => runtime
+                .execute_action_if_current(
+                    agent_id,
+                    &cursor_id,
+                    window_id,
+                    InputAction::PressKey {
+                        key: key.clone(),
+                        modifiers: modifiers.clone(),
+                    },
+                    default_snapshot,
+                    false,
+                    None,
+                    &ActionOptions::default(),
+                    generation,
+                )
+                .map(|out| (Some(out), *wait_after_ms)),
+            ParsedBatchOp::InvokeElement {
+                element_id,
+                element_action,
+                tree_id,
+                wait_after_ms,
+            } => runtime
+                .execute_action_if_current(
+                    agent_id,
+                    &cursor_id,
+                    window_id,
+                    InputAction::InvokeElement {
+                        element_id: element_id.clone(),
+                        element_action: element_action.clone(),
+                    },
+                    default_snapshot,
+                    false,
+                    None,
+                    &ActionOptions {
+                        tree_id: tree_id.clone(),
+                        ..Default::default()
+                    },
+                    generation,
+                )
+                .map(|out| (Some(out), *wait_after_ms)),
+            }
+        };
+
+        match step_res {
+            Ok((Some(outcome), wait_after_ms)) => {
+                any_dispatched |= outcome.dispatched;
+                any_dispatched_to_target |= outcome.side_effects.dispatched_to_target;
+                any_changed_fg |= outcome.side_effects.changed_foreground_window;
+                any_moved_cursor |= outcome.side_effects.moved_physical_cursor;
+                any_modified_clipboard |= outcome.side_effects.modified_clipboard;
+                any_may_have_executed |= outcome.side_effects.may_have_executed;
+                if focus_warning.is_none() {
+                    focus_warning = outcome.side_effects.focus_warning.clone();
+                }
+                completed += 1;
+                results.push(json!({
+                    "index": idx,
+                    "op": op_name,
+                    "dispatched": outcome.dispatched,
+                    "backend": outcome.backend,
+                    "latency_ms": outcome.latency_ms,
+                }));
+                if wait_after_ms > 0 && outcome.dispatched {
+                    if let Err(wait_err) = runtime.wait_for_agent_if_current(
+                        agent_id,
+                        Duration::from_millis(wait_after_ms),
+                        generation,
+                    ) {
+                        let fail = ToolFailure::from(wait_err);
+                        early_failure = Some((idx, op_name, fail));
+                        break;
+                    }
+                }
+            }
+            Ok((None, _)) => {
+                completed += 1;
+                results.push(json!({
+                    "index": idx,
+                    "op": op_name,
+                    "dispatched": true,
+                    "latency_ms": step_start.elapsed().as_secs_f64() * 1000.0,
+                }));
+            }
+            Err(err) => {
+                let fail = ToolFailure::from(err);
+                let code = fail.0["error_code"].as_str().unwrap_or("input_failed");
+                if code == "delivery_uncertain" {
+                    any_may_have_executed = true;
+                }
+                let fatal_safety = matches!(
+                    code,
+                    "emergency_stopped" | "paused" | "delivery_uncertain" | "window_not_owned"
+                );
+                if stop_on_error || fatal_safety {
+                    if completed == 0 {
+                        return Err(fail);
+                    }
+                    early_failure = Some((idx, op_name, fail));
+                    break;
+                }
+                results.push(json!({
+                    "index": idx,
+                    "op": op_name,
+                    "dispatched": false,
+                    "error_code": fail.0["error_code"],
+                    "error": fail.0["error"],
+                }));
+            }
+        }
+    }
+
+    let mut side_effects = json!({
+        "dispatched_to_target": any_dispatched_to_target,
+        "changed_foreground_window": any_changed_fg,
+        "moved_physical_cursor": any_moved_cursor,
+        "modified_clipboard": any_modified_clipboard,
+        "may_have_executed": any_may_have_executed,
+    });
+    if let Some(warn) = focus_warning {
+        side_effects["focus_warning"] = json!(warn);
+    }
+
+    let total_latency_ms = batch_start.elapsed().as_secs_f64() * 1000.0;
+    if let Some((failed_index, failed_op, fail)) = early_failure {
+        let mut payload = json!({
+            "dispatched": any_dispatched,
+            "completed": completed,
+            "total": total,
+            "stopped_early": true,
+            "failed_index": failed_index,
+            "failed_op": failed_op,
+            "error_code": fail.0["error_code"],
+            "error": fail.0["error"],
+            "total_latency_ms": total_latency_ms,
+            "agent_id": agent_id,
+            "cursor_id": cursor_id,
+            "window_id": window_id.canonical(),
+            "results": results,
+            "side_effects": side_effects,
+            "verification": { "status": "unverified", "reason": "batch stopped early" },
+        });
+        for key in ["delivery", "next_step", "may_have_executed", "retry_automatically"] {
+            if let Some(v) = fail.0.get(key) {
+                payload[key] = v.clone();
+            }
+        }
+        return Ok(text_result(&payload));
+    }
+
+    let payload = json!({
+        "dispatched": any_dispatched || completed == total,
+        "completed": completed,
+        "total": total,
+        "stopped_early": false,
+        "total_latency_ms": total_latency_ms,
+        "agent_id": agent_id,
+        "cursor_id": cursor_id,
+        "window_id": window_id.canonical(),
+        "results": results,
+        "side_effects": side_effects,
+        "verification": { "status": "unverified", "reason": "batch completed" },
+    });
+    Ok(text_result(&payload))
 }
 
 fn collect_compact_ui_elements(
@@ -1905,10 +2781,103 @@ fn collect_compact_ui_elements(
 }
 
 fn parse_rect(value: &Value) -> Result<RectI32, String> {
-    serde_json::from_value::<RectI32>(value.clone())
-        .ok()
-        .filter(|r| r.right > r.left && r.bottom > r.top)
-        .ok_or_else(|| "Invalid rectangle / 範囲指定が無効です".into())
+    const FORMAT_HINT: &str = "expected { left, top, right, bottom }, { left, top, width, height }, { x, y, width, height }, or { x, y, right, bottom } with positive width/height / { left, top, right, bottom }・{ left, top, width, height }・{ x, y, width, height }・{ x, y, right, bottom } のいずれかを正の幅・高さで指定してください";
+    let invalid = |detail: &str| format!("Invalid rectangle ({detail}): {FORMAT_HINT}");
+
+    let obj = value
+        .as_object()
+        .ok_or_else(|| invalid("must be an object"))?;
+
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "left" | "top" | "right" | "bottom" | "x" | "y" | "width" | "height"
+        ) {
+            return Err(invalid(&format!("unknown field '{key}'")));
+        }
+    }
+
+    let read_i32 = |field: &str| -> Result<Option<i32>, String> {
+        match obj.get(field) {
+            None => Ok(None),
+            Some(v) => v
+                .as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .map(Some)
+                .ok_or_else(|| invalid(&format!("field '{field}' must be an integer"))),
+        }
+    };
+
+    let left_opt = read_i32("left")?;
+    let x_opt = read_i32("x")?;
+    let top_opt = read_i32("top")?;
+    let y_opt = read_i32("y")?;
+    let right_opt = read_i32("right")?;
+    let bottom_opt = read_i32("bottom")?;
+    let width_opt = read_i32("width")?;
+    let height_opt = read_i32("height")?;
+
+    let left = match (left_opt, x_opt) {
+        (Some(l), Some(x)) if l != x => {
+            return Err(invalid(&format!("conflicting left={l} and x={x}")));
+        }
+        (Some(l), _) => l,
+        (None, Some(x)) => x,
+        (None, None) => return Err(invalid("missing 'left' or 'x'")),
+    };
+
+    let top = match (top_opt, y_opt) {
+        (Some(t), Some(y)) if t != y => {
+            return Err(invalid(&format!("conflicting top={t} and y={y}")));
+        }
+        (Some(t), _) => t,
+        (None, Some(y)) => y,
+        (None, None) => return Err(invalid("missing 'top' or 'y'")),
+    };
+
+    let right_from_width = match width_opt {
+        Some(w) if w <= 0 => return Err(invalid(&format!("width={w} must be > 0"))),
+        Some(w) => Some(
+            left.checked_add(w)
+                .ok_or_else(|| invalid("left + width overflows i32"))?,
+        ),
+        None => None,
+    };
+    let right = match (right_opt, right_from_width) {
+        (Some(r), Some(rw)) if r != rw => {
+            return Err(invalid(&format!("conflicting right={r} and left+width={rw}")));
+        }
+        (Some(r), _) => r,
+        (None, Some(rw)) => rw,
+        (None, None) => return Err(invalid("missing 'right' or 'width'")),
+    };
+
+    let bottom_from_height = match height_opt {
+        Some(h) if h <= 0 => return Err(invalid(&format!("height={h} must be > 0"))),
+        Some(h) => Some(
+            top.checked_add(h)
+                .ok_or_else(|| invalid("top + height overflows i32"))?,
+        ),
+        None => None,
+    };
+    let bottom = match (bottom_opt, bottom_from_height) {
+        (Some(b), Some(bh)) if b != bh => {
+            return Err(invalid(&format!(
+                "conflicting bottom={b} and top+height={bh}"
+            )));
+        }
+        (Some(b), _) => b,
+        (None, Some(bh)) => bh,
+        (None, None) => return Err(invalid("missing 'bottom' or 'height'")),
+    };
+
+    if right <= left || bottom <= top {
+        return Err(invalid(&format!(
+            "requires right > left and bottom > top (got left={left}, top={top}, right={right}, bottom={bottom})"
+        )));
+    }
+
+    Ok(RectI32::new(left, top, right, bottom))
 }
 
 fn optional_limit(args: &Value, field: &str) -> Result<Option<u32>, String> {
@@ -2071,4 +3040,970 @@ fn parse_allowed_ops(args: &Value) -> Result<Option<AgentPermissions>, String> {
         perms.allowed_ops.insert(op);
     }
     Ok(Some(perms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crunch_mouse_core::{CoreError, OperationMode, StaleSnapshotReason, WindowId};
+    use crunch_mouse_runtime::{MouseRuntime, RuntimeConfig, StubPlatformBackend};
+
+    #[test]
+    fn tool_failure_maps_all_structured_error_codes_and_preserves_delivery_metadata() {
+        let wid = WindowId::new(10, 20, 30);
+        let cases: Vec<(CoreError, &'static str)> = vec![
+            (
+                CoreError::StaleSnapshot {
+                    snapshot_id: "s1".into(),
+                    reason: StaleSnapshotReason::Expired {
+                        age_ms: 99,
+                        max_age_ms: 10,
+                    },
+                },
+                "stale_snapshot",
+            ),
+            (
+                CoreError::SnapshotNotFound {
+                    snapshot_id: "s2".into(),
+                },
+                "stale_snapshot",
+            ),
+            (CoreError::TargetMismatch, "stale_snapshot"),
+            (
+                CoreError::InvalidCoordinate {
+                    reason: "capture_image point (1000, 10) is outside image bounds 972x982".into(),
+                },
+                "out_of_bounds",
+            ),
+            (
+                CoreError::WindowNotAcquired {
+                    window_id: wid,
+                    agent_id: "a".into(),
+                },
+                "window_not_owned",
+            ),
+            (
+                CoreError::WindowAlreadyOwned {
+                    window_id: wid,
+                    owner: "b".into(),
+                },
+                "window_not_owned",
+            ),
+            (CoreError::WindowNotFound { window_id: wid }, "window_not_found"),
+            (
+                CoreError::StaleSnapshot {
+                    snapshot_id: "s3".into(),
+                    reason: StaleSnapshotReason::WindowMinimized,
+                },
+                "window_minimized",
+            ),
+            (
+                CoreError::PermissionDenied {
+                    agent_id: "a".into(),
+                    operation: "screenshot".into(),
+                    reason: "protected content (DRM)".into(),
+                },
+                "protected_content",
+            ),
+            (
+                CoreError::PermissionDenied {
+                    agent_id: "a".into(),
+                    operation: "click".into(),
+                    reason: "elevated process blocked by UIPI".into(),
+                },
+                "elevated_window",
+            ),
+            (
+                CoreError::PermissionDenied {
+                    agent_id: "a".into(),
+                    operation: "acquire_window".into(),
+                    reason: "application 'consent.exe' is not permitted".into(),
+                },
+                "denied_app",
+            ),
+            (
+                CoreError::AgentNotActive {
+                    agent_id: "a".into(),
+                    state: "paused".into(),
+                },
+                "paused",
+            ),
+            (
+                CoreError::PausedByHuman {
+                    agent_id: "a".into(),
+                    window_id: wid,
+                    policy: "explicit_resume".into(),
+                },
+                "paused",
+            ),
+            (
+                CoreError::EmergencyStopActive {
+                    reason: "hotkey".into(),
+                },
+                "emergency_stopped",
+            ),
+            (
+                CoreError::NoCompatibleBackend {
+                    reason: "none".into(),
+                },
+                "backend_unavailable",
+            ),
+            (
+                CoreError::ModeViolation {
+                    mode: OperationMode::StrictIsolated,
+                    operation: "click".into(),
+                    reason: "forbidden".into(),
+                },
+                "backend_unavailable",
+            ),
+            (
+                CoreError::InvalidWindowId { raw: "bad".into() },
+                "invalid_argument",
+            ),
+            (
+                CoreError::KernelRejected {
+                    operation: "click".into(),
+                    reason: "denied".into(),
+                },
+                "kernel_rejected",
+            ),
+            (
+                CoreError::DeliveryUncertain {
+                    backend: "cdp".into(),
+                },
+                "delivery_uncertain",
+            ),
+            (
+                CoreError::PermissionDenied {
+                    agent_id: "a".into(),
+                    operation: "duplicate_operation".into(),
+                    reason: "duplicate".into(),
+                },
+                "duplicate_suppressed",
+            ),
+            (
+                CoreError::IoError {
+                    reason: "broken pipe".into(),
+                },
+                "input_failed",
+            ),
+        ];
+
+        for (err, expected_code) in cases {
+            let failure = ToolFailure::from(err);
+            assert_eq!(failure.0["error_code"], json!(expected_code));
+            assert!(failure.0["error"].is_string());
+            if expected_code == "delivery_uncertain" {
+                assert_eq!(failure.0["delivery"], json!("uncertain"));
+                assert_eq!(failure.0["next_step"], json!("observe_before_new_action"));
+                assert_eq!(failure.0["may_have_executed"], json!(true));
+                assert_eq!(failure.0["retry_automatically"], json!(false));
+            }
+            if expected_code == "duplicate_suppressed" {
+                assert_eq!(failure.0["delivery"], json!("duplicate_suppressed"));
+                assert_eq!(failure.0["retry_automatically"], json!(false));
+            }
+        }
+
+        let invalid = ToolFailure::from("unknown tool 'nope'");
+        assert_eq!(invalid.0["error_code"], json!("invalid_argument"));
+        assert!(invalid.0["error"].is_string());
+    }
+
+    #[test]
+    fn handle_tool_call_includes_error_code_on_validation_and_runtime_errors() {
+        let rt = MouseRuntime::with_backend(
+            StubPlatformBackend::new("fixture"),
+            RuntimeConfig::default(),
+        );
+        let parse_err = |reply: Value| -> Value {
+            assert_eq!(reply["isError"], json!(true));
+            serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+
+        let unknown = parse_err(call_tool(&rt, "does_not_exist", &json!({})));
+        assert_eq!(unknown["error_code"], json!("invalid_argument"));
+
+        let missing_win = parse_err(call_tool(
+            &rt,
+            "acquire_window",
+            &json!({
+                "agent_id": "a1",
+                "window_id": WindowId::new(999, 888, 777).canonical(),
+            }),
+        ));
+        assert_eq!(missing_win["error_code"], json!("window_not_found"));
+
+        rt.emergency_stop("test");
+        let stopped = parse_err(call_tool(
+            &rt,
+            "create_cursor",
+            &json!({ "agent_id": "a1" }),
+        ));
+        assert_eq!(stopped["error_code"], json!("emergency_stopped"));
+    }
+
+    #[test]
+    fn batch_actions_completes_three_clicks_pauses_mid_batch_aggregates_focus_and_enforces_limits() {
+        use crunch_mouse_core::{
+            AdapterInfo, AppAdapter, BackendKind, ExecutionOutcome, SideEffectReport,
+            VerificationStatus, WindowInfo,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        type FirstStepHook = Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>;
+
+        struct BatchAdapter {
+            calls: Arc<Mutex<Vec<(i32, i32)>>>,
+            mode: Arc<AtomicUsize>, // 0 = normal, 1 = fg_on_second, 2 = uncertain_on_second, 3 = pause_after_first
+            on_first: FirstStepHook,
+        }
+
+        impl AppAdapter for BatchAdapter {
+            fn info(&self) -> AdapterInfo {
+                AdapterInfo {
+                    adapter_id: "batch-mock".into(),
+                    name: "batch-mock".into(),
+                    matched_apps: vec!["chrome.exe".into()],
+                    endpoint: None,
+                    non_interfering: true,
+                    supported_ops: vec![
+                        AllowedOp::Move,
+                        AllowedOp::Click,
+                        AllowedOp::DoubleClick,
+                        AllowedOp::Drag,
+                        AllowedOp::Scroll,
+                        AllowedOp::TypeText,
+                        AllowedOp::PressKey,
+                        AllowedOp::InvokeElement,
+                    ],
+                    semantic_actions: vec![],
+                }
+            }
+
+            fn execute(
+                &self,
+                _window: &WindowInfo,
+                action: &InputAction,
+            ) -> Result<ExecutionOutcome, CoreError> {
+                let n = {
+                    let mut guard = self.calls.lock().unwrap();
+                    if let InputAction::Click { x, y, .. } = action {
+                        guard.push((*x, *y));
+                    }
+                    guard.len()
+                };
+                let mode = self.mode.load(Ordering::SeqCst);
+                if mode == 2 && n == 2 {
+                    return Err(CoreError::DeliveryUncertain {
+                        backend: "app_adapter".into(),
+                    });
+                }
+                if mode == 3 && n == 1 {
+                    if let Some(cb) = self.on_first.lock().unwrap().take() {
+                        cb();
+                    }
+                }
+                let changed_fg = mode == 1 && n == 2;
+                Ok(ExecutionOutcome {
+                    backend: BackendKind::AppAdapter,
+                    dispatched: true,
+                    verification: VerificationStatus::Verified {
+                        evidence: "mock".into(),
+                    },
+                    side_effects: SideEffectReport {
+                        changed_foreground_window: changed_fg,
+                        dispatched_to_target: true,
+                        may_have_executed: true,
+                        focus_warning: changed_fg.then(|| "window self-activated".into()),
+                        ..Default::default()
+                    },
+                    latency_ms: 0.25,
+                    diff: None,
+                })
+            }
+        }
+
+        let rt = MouseRuntime::with_backend(
+            StubPlatformBackend::new("fixture"),
+            RuntimeConfig {
+                enable_overlay: false,
+                enable_hotkey: false,
+                enable_human_monitor: false,
+                disable_lean_kernel: true,
+                ..Default::default()
+            },
+        );
+        let wid = WindowId::new(501, 22, 333);
+        rt.backend().register_window(WindowInfo {
+            window_id: wid,
+            canonical_id: wid.canonical(),
+            hwnd: wid.hwnd,
+            pid: wid.pid,
+            process_start_time_100ns: wid.process_start_time_100ns,
+            app_name: "chrome.exe".into(),
+            title: "Aim Trainer".into(),
+            class_name: "Chrome_WidgetWin_1".into(),
+            window_rect: RectI32::new(0, 0, 900, 900),
+            client_rect: RectI32::new(0, 0, 900, 900),
+            dpi: 96,
+            visible: true,
+            minimized: false,
+            owner_agent: None,
+            available_backends: vec![BackendKind::AppAdapter],
+            is_elevated: Some(false),
+        });
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mode = Arc::new(AtomicUsize::new(0));
+        let on_first: FirstStepHook = Arc::new(Mutex::new(None));
+        let rt = Arc::new(rt);
+        rt.register_adapter(Arc::new(BatchAdapter {
+            calls: calls.clone(),
+            mode: mode.clone(),
+            on_first: on_first.clone(),
+        }));
+        let (cursor, _) = rt
+            .assign_window("aim-ai", wid, None, None, None, None, true)
+            .unwrap();
+
+        let parse_body = |reply: Value| -> (bool, Value) {
+            let is_err = reply["isError"] == json!(true);
+            let body: Value =
+                serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+            (is_err, body)
+        };
+
+        // 1. Three consecutive clicks succeed in one call (cursor_id omitted -> auto-resolved).
+        let (is_err, body) = parse_body(call_tool(
+            &rt,
+            "batch_actions",
+            &json!({
+                "agent_id": "aim-ai",
+                "window_id": wid.canonical(),
+                "coord_space": "client",
+                "actions": [
+                    { "op": "click", "x": 100, "y": 200 },
+                    { "op": "click", "x": 300, "y": 400 },
+                    { "op": "click", "x": 500, "y": 600 }
+                ]
+            }),
+        ));
+        assert!(!is_err, "batch should succeed: {body}");
+        assert_eq!(body["dispatched"], json!(true));
+        assert_eq!(body["completed"], json!(3));
+        assert_eq!(body["total"], json!(3));
+        assert_eq!(body["stopped_early"], json!(false));
+        assert_eq!(body["cursor_id"], json!(cursor.cursor_id));
+        assert_eq!(body["results"].as_array().unwrap().len(), 3);
+        assert_eq!(body["side_effects"]["dispatched_to_target"], json!(true));
+        assert_eq!(body["side_effects"]["changed_foreground_window"], json!(false));
+        assert_eq!(*calls.lock().unwrap(), vec![(100, 200), (300, 400), (500, 600)]);
+
+        // 2. Foreground-change side effect on step 2 is aggregated cleanly.
+        calls.lock().unwrap().clear();
+        mode.store(1, Ordering::SeqCst);
+        let (is_err, body) = parse_body(call_tool(
+            &rt,
+            "batch_actions",
+            &json!({
+                "agent_id": "aim-ai",
+                "cursor_id": cursor.cursor_id,
+                "window_id": wid.canonical(),
+                "actions": [
+                    { "op": "click", "x": 10, "y": 20 },
+                    { "op": "click", "x": 30, "y": 40 }
+                ]
+            }),
+        ));
+        assert!(!is_err);
+        assert_eq!(body["completed"], json!(2));
+        assert_eq!(body["side_effects"]["changed_foreground_window"], json!(true));
+        assert!(body["side_effects"]["focus_warning"].is_string());
+
+        // 3. DeliveryUncertain on step 2 returns structured partial result with uncertain metadata.
+        calls.lock().unwrap().clear();
+        mode.store(2, Ordering::SeqCst);
+        let (is_err, body) = parse_body(call_tool(
+            &rt,
+            "batch_actions",
+            &json!({
+                "agent_id": "aim-ai",
+                "cursor_id": cursor.cursor_id,
+                "window_id": wid.canonical(),
+                "actions": [
+                    { "op": "click", "x": 11, "y": 22 },
+                    { "op": "click", "x": 33, "y": 44 },
+                    { "op": "click", "x": 55, "y": 66 }
+                ]
+            }),
+        ));
+        assert!(!is_err);
+        assert_eq!(body["completed"], json!(1));
+        assert_eq!(body["stopped_early"], json!(true));
+        assert_eq!(body["failed_index"], json!(1));
+        assert_eq!(body["error_code"], json!("delivery_uncertain"));
+        assert_eq!(body["delivery"], json!("uncertain"));
+        assert_eq!(body["next_step"], json!("observe_before_new_action"));
+        assert_eq!(body["may_have_executed"], json!(true));
+        assert_eq!(body["retry_automatically"], json!(false));
+
+        // 4. Safety limits reject > 20 steps and > 10_000ms total time budget without dispatching.
+        calls.lock().unwrap().clear();
+        mode.store(0, Ordering::SeqCst);
+        let too_many: Vec<Value> = (0..21)
+            .map(|i| json!({ "op": "click", "x": i, "y": i }))
+            .collect();
+        let (is_err, body) = parse_body(call_tool(
+            &rt,
+            "batch_actions",
+            &json!({
+                "agent_id": "aim-ai",
+                "window_id": wid.canonical(),
+                "actions": too_many
+            }),
+        ));
+        assert!(is_err);
+        assert_eq!(body["error_code"], json!("invalid_argument"));
+        assert!(calls.lock().unwrap().is_empty());
+
+        let (is_err, body) = parse_body(call_tool(
+            &rt,
+            "batch_actions",
+            &json!({
+                "agent_id": "aim-ai",
+                "window_id": wid.canonical(),
+                "actions": [
+                    { "op": "sleep", "duration_ms": 2000 },
+                    { "op": "sleep", "duration_ms": 2000 },
+                    { "op": "sleep", "duration_ms": 2000 },
+                    { "op": "sleep", "duration_ms": 2000 },
+                    { "op": "sleep", "duration_ms": 2000 },
+                    { "op": "sleep", "duration_ms": 1 }
+                ]
+            }),
+        ));
+        assert!(is_err);
+        assert_eq!(body["error_code"], json!("invalid_argument"));
+
+        // 5. Mid-batch pause stops immediately after step 0 with error_code: "paused".
+        calls.lock().unwrap().clear();
+        mode.store(3, Ordering::SeqCst);
+        {
+            let rt_cb = Arc::clone(&rt);
+            *on_first.lock().unwrap() = Some(Box::new(move || {
+                rt_cb.pause("aim-ai");
+            }));
+        }
+        let (is_err, body) = parse_body(call_tool(
+            &rt,
+            "batch_actions",
+            &json!({
+                "agent_id": "aim-ai",
+                "window_id": wid.canonical(),
+                "actions": [
+                    { "op": "click", "x": 10, "y": 10 },
+                    { "op": "click", "x": 20, "y": 20 },
+                    { "op": "click", "x": 30, "y": 30 }
+                ]
+            }),
+        ));
+        assert!(!is_err);
+        assert_eq!(body["completed"], json!(1));
+        assert_eq!(body["stopped_early"], json!(true));
+        assert_eq!(body["failed_index"], json!(1));
+        assert_eq!(body["error_code"], json!("paused"));
+        assert_eq!(*calls.lock().unwrap(), vec![(10, 10)]);
+
+        // 6. Paused on step 0 returns isError: true + error_code: "paused".
+        calls.lock().unwrap().clear();
+        mode.store(0, Ordering::SeqCst);
+        let (is_err, body) = parse_body(call_tool(
+            &rt,
+            "batch_actions",
+            &json!({
+                "agent_id": "aim-ai",
+                "window_id": wid.canonical(),
+                "actions": [{ "op": "click", "x": 1, "y": 2 }]
+            }),
+        ));
+        assert!(is_err);
+        assert_eq!(body["error_code"], json!("paused"));
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn mcp_paused_by_human_allows_screenshot_and_ui_tree_while_blocking_actions() {
+        use std::collections::HashSet;
+        use crunch_mouse_core::{
+            BackendKind, CaptureResult, CoreError, HumanActivitySample, PointI32, ResumePolicy,
+            UiTreeSnapshot, WindowInfo,
+        };
+        use crunch_mouse_runtime::{
+            finalize_capture, PlatformCapabilities, RgbaImage, RuntimeConfig, StubPlatformBackend,
+        };
+
+        struct CapturingStubBackend(StubPlatformBackend);
+
+        impl PlatformBackend for CapturingStubBackend {
+            fn platform_name(&self) -> &'static str {
+                self.0.platform_name()
+            }
+            fn platform_capabilities(&self) -> PlatformCapabilities {
+                self.0.platform_capabilities()
+            }
+            fn list_windows(
+                &self,
+                include_invisible: bool,
+                exclude_window_ids: &HashSet<u64>,
+                owner_lookup: &dyn Fn(WindowId) -> Option<String>,
+            ) -> Vec<WindowInfo> {
+                self.0
+                    .list_windows(include_invisible, exclude_window_ids, owner_lookup)
+            }
+            fn resolve_window(
+                &self,
+                window_id: WindowId,
+                owner_lookup: &dyn Fn(WindowId) -> Option<String>,
+            ) -> Option<WindowInfo> {
+                self.0.resolve_window(window_id, owner_lookup)
+            }
+            fn capture(
+                &self,
+                window: Option<&WindowInfo>,
+                _target: &CaptureTarget,
+                options: &CaptureOptions,
+            ) -> CaptureResult {
+                let win = window.expect("window capture");
+                let img = RgbaImage {
+                    width: 64,
+                    height: 64,
+                    data: [40u8, 40, 40, 255].repeat(64 * 64),
+                };
+                finalize_capture(
+                    img,
+                    "stub_one_shot".into(),
+                    win.window_id,
+                    win.window_rect,
+                    win.client_rect,
+                    win.window_rect,
+                    win.dpi,
+                    options,
+                )
+            }
+            fn get_ui_tree(
+                &self,
+                window: &WindowInfo,
+                _max_depth: usize,
+                _max_nodes: usize,
+            ) -> Result<UiTreeSnapshot, CoreError> {
+                Ok(UiTreeSnapshot {
+                    window_id: window.window_id,
+                    captured_at_ms: 1,
+                    untrusted_external_data: true,
+                    element_count: 1,
+                    root: UiElementNode {
+                        element_id: "root".into(),
+                        name: window.title.clone(),
+                        control_type: "Window".into(),
+                        automation_id: String::new(),
+                        class_name: window.class_name.clone(),
+                        bounding_rect: window.client_rect,
+                        enabled: true,
+                        offscreen: false,
+                        value: None,
+                        toggle_state: None,
+                        supported_patterns: vec!["Invoke".into()],
+                        parent_id: None,
+                        children: vec![],
+                    },
+                })
+            }
+        }
+
+        let stub = StubPlatformBackend::new("fixture");
+        let wid = WindowId::new(602, 23, 444);
+        stub.register_window(WindowInfo {
+            window_id: wid,
+            canonical_id: wid.canonical(),
+            hwnd: wid.hwnd,
+            pid: wid.pid,
+            process_start_time_100ns: wid.process_start_time_100ns,
+            app_name: "chrome.exe".into(),
+            title: "Aim Trainer".into(),
+            class_name: "Chrome_WidgetWin_1".into(),
+            window_rect: RectI32::new(0, 0, 900, 900),
+            client_rect: RectI32::new(0, 0, 900, 900),
+            dpi: 96,
+            visible: true,
+            minimized: false,
+            owner_agent: None,
+            available_backends: vec![BackendKind::Win32Message, BackendKind::UiAutomation],
+            is_elevated: Some(false),
+        });
+        let rt = MouseRuntime::with_backend(
+            CapturingStubBackend(stub),
+            RuntimeConfig {
+                enable_overlay: false,
+                enable_hotkey: false,
+                enable_human_monitor: false,
+                disable_lean_kernel: false,
+                default_resume_policy: ResumePolicy::ExplicitResume,
+                ..Default::default()
+            },
+        );
+        let (cursor, _) = rt
+            .assign_window("aim-ai", wid, None, None, None, None, true)
+            .unwrap();
+
+        // Trigger PausedByHuman via a real physical click on the target window.
+        rt.inject_human_sample(HumanActivitySample {
+            last_input_tick_ms: 100,
+            foreground_hwnd: 0x9999,
+            cursor_pos: PointI32::new(10, 10),
+            cursor_root_hwnd: 0x9999,
+            keyboard_active: Some(false),
+            mouse_button_active: Some(false),
+            sampled_at_ms: 1_000,
+        });
+        rt.inject_human_sample(HumanActivitySample {
+            last_input_tick_ms: 200,
+            foreground_hwnd: wid.hwnd,
+            cursor_pos: PointI32::new(300, 300),
+            cursor_root_hwnd: wid.hwnd,
+            keyboard_active: Some(false),
+            mouse_button_active: Some(true),
+            sampled_at_ms: 1_100,
+        });
+
+        let parse_body = |reply: Value| -> (bool, Value) {
+            let is_err = reply["isError"] == json!(true);
+            let body: Value =
+                serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+            (is_err, body)
+        };
+
+        // 1. Read-only screenshot via MCP call_tool MUST succeed while PausedByHuman.
+        let (shot_err, shot_body) = parse_body(call_tool(
+            &rt,
+            "screenshot",
+            &json!({
+                "agent_id": "aim-ai",
+                "cursor_id": cursor.cursor_id,
+                "window_id": wid.canonical(),
+                "target": "window",
+                "grid": true
+            }),
+        ));
+        assert!(
+            !shot_err,
+            "MCP screenshot must succeed while paused_by_human, got: {shot_body}"
+        );
+        assert!(shot_body["meta"]["snapshot_id"].is_string());
+
+        // 2. Read-only get_ui_tree via MCP call_tool MUST also succeed while PausedByHuman.
+        let (tree_err, tree_body) = parse_body(call_tool(
+            &rt,
+            "get_ui_tree",
+            &json!({
+                "agent_id": "aim-ai",
+                "cursor_id": cursor.cursor_id,
+                "window_id": wid.canonical()
+            }),
+        ));
+        assert!(
+            !tree_err,
+            "MCP get_ui_tree must succeed while paused_by_human, got: {tree_body}"
+        );
+        assert!(tree_body["tree_id"].is_string());
+
+        // 3. Input actions (click & batch_actions) MUST still fail with error_code: "paused".
+        let (click_err, click_body) = parse_body(call_tool(
+            &rt,
+            "click",
+            &json!({
+                "agent_id": "aim-ai",
+                "cursor_id": cursor.cursor_id,
+                "window_id": wid.canonical(),
+                "x": 100,
+                "y": 100
+            }),
+        ));
+        assert!(click_err);
+        assert_eq!(click_body["error_code"], json!("paused"));
+
+        let (batch_err, batch_body) = parse_body(call_tool(
+            &rt,
+            "batch_actions",
+            &json!({
+                "agent_id": "aim-ai",
+                "cursor_id": cursor.cursor_id,
+                "window_id": wid.canonical(),
+                "actions": [{ "op": "click", "x": 100, "y": 100 }]
+            }),
+        ));
+        assert!(batch_err);
+        assert_eq!(batch_body["error_code"], json!("paused"));
+
+        // 4. Emergency stop MUST still block screenshot with error_code: "emergency_stopped".
+        rt.emergency_stop("test stop");
+        let (stop_err, stop_body) = parse_body(call_tool(
+            &rt,
+            "screenshot",
+            &json!({
+                "agent_id": "aim-ai",
+                "cursor_id": cursor.cursor_id,
+                "window_id": wid.canonical(),
+                "target": "window"
+            }),
+        ));
+        assert!(stop_err);
+        assert_eq!(stop_body["error_code"], json!("emergency_stopped"));
+    }
+
+    #[test]
+    fn batch_actions_with_wait_after_ms_and_human_mouse_move_keeps_moved_physical_cursor_false() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicI32, Ordering};
+        use std::sync::Arc;
+        use crunch_mouse_core::{
+            BackendKind, HumanActivitySample, PointI32, WindowInfo,
+        };
+        use crunch_mouse_runtime::{
+            JsonRpcAppAdapter, JsonRpcAppAdapterConfig, RuntimeConfig, SideEffectProbe,
+            StubPlatformBackend,
+        };
+
+        struct MovingHumanCursorProbe(AtomicI32);
+        impl SideEffectProbe for MovingHumanCursorProbe {
+            fn physical_cursor_pos(&self) -> Option<PointI32> {
+                Some(PointI32::new(self.0.fetch_add(35, Ordering::SeqCst), 200))
+            }
+            fn foreground_window(&self) -> Option<u64> {
+                Some(0x7777)
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let wid = WindowId::new(703, 24, 555);
+        let canonical = wid.canonical();
+
+        let server = std::thread::spawn(move || {
+            for seq in 1..=3u64 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(len) = line.strip_prefix("Content-Length: ") {
+                        length = len.trim().parse().unwrap();
+                    }
+                }
+                let mut req_buf = vec![0u8; length];
+                reader.read_exact(&mut req_buf).unwrap();
+                let body = json!({
+                    "jsonrpc": "2.0",
+                    "id": seq,
+                    "result": {
+                        "adapter_id": "aim-bridge",
+                        "window_id": canonical,
+                        "ok": true,
+                        "evidence": "clicked"
+                    }
+                })
+                .to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let stub = StubPlatformBackend::new("fixture");
+        stub.register_window(WindowInfo {
+            window_id: wid,
+            canonical_id: wid.canonical(),
+            hwnd: wid.hwnd,
+            pid: wid.pid,
+            process_start_time_100ns: wid.process_start_time_100ns,
+            app_name: "chrome.exe".into(),
+            title: "Aim Trainer".into(),
+            class_name: "Chrome_WidgetWin_1".into(),
+            window_rect: RectI32::new(0, 0, 900, 900),
+            client_rect: RectI32::new(0, 0, 900, 900),
+            dpi: 96,
+            visible: true,
+            minimized: false,
+            owner_agent: None,
+            available_backends: vec![BackendKind::AppAdapter],
+            is_elevated: Some(false),
+        });
+        let rt = Arc::new(MouseRuntime::with_backend(
+            stub,
+            RuntimeConfig {
+                enable_overlay: false,
+                enable_hotkey: false,
+                enable_human_monitor: false,
+                disable_lean_kernel: true,
+                ..Default::default()
+            },
+        ));
+        let adapter = JsonRpcAppAdapter::with_probe(
+            JsonRpcAppAdapterConfig {
+                adapter_id: "aim-bridge".into(),
+                name: "Aim Bridge".into(),
+                host: "127.0.0.1".into(),
+                port,
+                path: "/rpc".into(),
+                matched_apps: vec!["chrome.exe".into()],
+                semantic_actions: vec![],
+                auth_token: None,
+            },
+            Arc::new(MovingHumanCursorProbe(AtomicI32::new(50))),
+        )
+        .unwrap();
+        rt.register_adapter(Arc::new(adapter));
+        let (cursor, _) = rt
+            .assign_window("aim-ai", wid, None, None, None, None, true)
+            .unwrap();
+
+        // Simulate concurrent human mouse movement (hover only, no click) during 3x15ms wait_after_ms.
+        let rt_move = Arc::clone(&rt);
+        let mover = std::thread::spawn(move || {
+            for step in 0..4u32 {
+                rt_move.inject_human_sample(HumanActivitySample {
+                    last_input_tick_ms: 100 + step * 10,
+                    foreground_hwnd: 0x7777,
+                    cursor_pos: PointI32::new(400 + (step as i32) * 30, 300),
+                    cursor_root_hwnd: wid.hwnd,
+                    keyboard_active: Some(false),
+                    mouse_button_active: Some(false),
+                    sampled_at_ms: 1_000 + u64::from(step) * 10,
+                });
+                std::thread::sleep(Duration::from_millis(8));
+            }
+        });
+
+        let reply = call_tool(
+            &rt,
+            "batch_actions",
+            &json!({
+                "agent_id": "aim-ai",
+                "cursor_id": cursor.cursor_id,
+                "window_id": wid.canonical(),
+                "actions": [
+                    { "op": "click", "x": 100, "y": 100, "wait_after_ms": 15 },
+                    { "type": "click", "x": 200, "y": 200, "wait_after_ms": 15 },
+                    { "op": "click", "x": 300, "y": 300, "wait_after_ms": 15 }
+                ]
+            }),
+        );
+        mover.join().unwrap();
+        server.join().unwrap();
+
+        assert_ne!(reply["isError"], json!(true), "reply={reply}");
+        let body: Value =
+            serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["completed"], json!(3));
+        assert_eq!(body["total"], json!(3));
+        assert_eq!(body["side_effects"]["moved_physical_cursor"], json!(false));
+        assert_eq!(
+            body["side_effects"]["changed_foreground_window"],
+            json!(false)
+        );
+    }
+
+    #[test]
+    fn parse_rect_and_screenshot_crop_rect_accept_aliases_and_reject_conflicts() {
+        let expected = RectI32::new(100, 150, 500, 450);
+
+        // 1. All four supported formats normalize to the exact same RectI32.
+        assert_eq!(
+            parse_rect(&json!({ "left": 100, "top": 150, "right": 500, "bottom": 450 })).unwrap(),
+            expected
+        );
+        assert_eq!(
+            parse_rect(&json!({ "left": 100, "top": 150, "width": 400, "height": 300 })).unwrap(),
+            expected
+        );
+        assert_eq!(
+            parse_rect(&json!({ "x": 100, "y": 150, "width": 400, "height": 300 })).unwrap(),
+            expected
+        );
+        assert_eq!(
+            parse_rect(&json!({ "x": 100, "y": 150, "right": 500, "bottom": 450 })).unwrap(),
+            expected
+        );
+        // Consistent redundant aliases are also accepted.
+        assert_eq!(
+            parse_rect(&json!({
+                "left": 100, "x": 100, "top": 150, "y": 150,
+                "right": 500, "width": 400, "bottom": 450, "height": 300
+            }))
+            .unwrap(),
+            expected
+        );
+
+        // 2. Conflicting combinations, non-positive sizes, inverted bounds, and unknown fields fail.
+        for bad in [
+            json!({ "left": 100, "x": 101, "top": 150, "right": 500, "bottom": 450 }),
+            json!({ "left": 100, "top": 150, "y": 151, "right": 500, "bottom": 450 }),
+            json!({ "left": 100, "top": 150, "right": 500, "width": 399, "bottom": 450 }),
+            json!({ "left": 100, "top": 150, "right": 500, "bottom": 450, "height": 299 }),
+            json!({ "x": 100, "y": 150, "width": 0, "height": 300 }),
+            json!({ "x": 100, "y": 150, "width": -10, "height": 300 }),
+            json!({ "left": 100, "top": 150, "width": 400, "height": 0 }),
+            json!({ "left": 500, "top": 150, "right": 500, "bottom": 450 }),
+            json!({ "left": 500, "top": 150, "right": 100, "bottom": 450 }),
+            json!({ "left": 100, "top": 450, "right": 500, "bottom": 150 }),
+            json!({ "x": 100, "y": 150, "w": 400, "h": 300 }),
+            json!({ "x": i32::MAX, "y": 0, "width": 10, "height": 10 }),
+            json!("not_an_object"),
+        ] {
+            let err = parse_rect(&bad).expect_err(&format!("expected error for {bad}"));
+            assert!(
+                err.contains("{ left, top, width, height }")
+                    && err.contains("{ x, y, width, height }"),
+                "error should explain accepted formats: {err}"
+            );
+        }
+
+        // 3. MCP screenshot returns error_code: "invalid_argument" with helpful format hint on bad crop_rect.
+        use crunch_mouse_runtime::{RuntimeConfig, StubPlatformBackend};
+        let rt = MouseRuntime::with_backend(
+            StubPlatformBackend::new("fixture"),
+            RuntimeConfig {
+                enable_overlay: false,
+                enable_hotkey: false,
+                enable_human_monitor: false,
+                disable_lean_kernel: true,
+                ..Default::default()
+            },
+        );
+        let reply = call_tool(
+            &rt,
+            "screenshot",
+            &json!({
+                "agent_id": "aim-ai",
+                "target": "window",
+                "crop_rect": { "x": 10, "y": 20, "width": 0, "height": 50 }
+            }),
+        );
+        assert_eq!(reply["isError"], json!(true));
+        let body: Value =
+            serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["error_code"], json!("invalid_argument"));
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .contains("{ left, top, right, bottom }"));
+    }
 }

@@ -16,7 +16,7 @@ struct Script {
     focus_changed: bool,
     back_in_background: AtomicBool,
     steps: Mutex<Vec<(u64, &'static str)>>,
-    chrome_foreground: bool,
+    native_chrome: bool,
     region: Option<RectI32>,
     pixels: AtomicUsize,
     stream_stops: Mutex<Vec<Option<String>>>,
@@ -64,11 +64,79 @@ impl SideEffectProbe for Script {
     fn foreground_window(&self) -> Option<u64> {
         if self.back_in_background.load(Ordering::SeqCst) {
             Some(999)
+        } else if self.focus_changed && self.sends.load(Ordering::SeqCst) > 0 {
+            Some(window().hwnd)
+        } else if self.native_chrome {
+            Some(999)
         } else {
-            (self.chrome_foreground
-                || (self.focus_changed && self.sends.load(Ordering::SeqCst) > 0))
-                .then_some(window().hwnd)
+            None
         }
+    }
+}
+
+struct MockNativeBackend {
+    kind: BackendKind,
+    script: Arc<Script>,
+}
+
+impl InputBackend for MockNativeBackend {
+    fn kind(&self) -> BackendKind {
+        self.kind
+    }
+
+    fn capabilities(&self, _window: &WindowInfo) -> BackendCapabilities {
+        let supported_ops = match self.kind {
+            BackendKind::Win32Message => vec![
+                AllowedOp::Move,
+                AllowedOp::Click,
+                AllowedOp::DoubleClick,
+                AllowedOp::MouseDownUp,
+                AllowedOp::Drag,
+                AllowedOp::Scroll,
+                AllowedOp::TypeText,
+                AllowedOp::PressKey,
+                AllowedOp::KeyCombo,
+            ],
+            BackendKind::UiAutomation => vec![AllowedOp::ReadUiTree, AllowedOp::InvokeElement],
+            _ => vec![],
+        };
+        BackendCapabilities {
+            kind: self.kind,
+            supported_ops,
+            non_interfering: true,
+            supports_background_window: true,
+            supports_unicode_text: self.kind == BackendKind::Win32Message,
+            notes: vec![],
+        }
+    }
+
+    fn execute(
+        &self,
+        window: &WindowInfo,
+        action: &InputAction,
+    ) -> Result<ExecutionOutcome, CoreError> {
+        let prev = self.script.sends.fetch_add(1, Ordering::SeqCst);
+        self.script
+            .steps
+            .lock()
+            .unwrap()
+            .push((window.hwnd, action.name()));
+        let activated = self.script.focus_changed && prev == 0;
+        Ok(ExecutionOutcome {
+            backend: self.kind,
+            dispatched: true,
+            verification: VerificationStatus::Verified {
+                evidence: "native_mock_receipt".into(),
+            },
+            side_effects: SideEffectReport {
+                changed_foreground_window: activated,
+                dispatched_to_target: true,
+                may_have_executed: true,
+                ..Default::default()
+            },
+            latency_ms: 0.0,
+            diff: None,
+        })
     }
 }
 
@@ -101,11 +169,29 @@ impl PlatformBackend for Fixture {
             .as_ref()
             .map_or_else(dialog, |(_, w)| w.clone());
         let mut info = [window(), live].into_iter().find(|w| w.window_id == id)?;
-        if self.0.chrome_foreground {
+        if self.0.native_chrome {
             info.app_name = "chrome.exe".into();
+            info.class_name = "Chrome_WidgetWin_1".into();
+            info.available_backends = vec![BackendKind::Win32Message, BackendKind::UiAutomation];
         }
         info.owner_agent = owner(id);
         Some(info)
+    }
+    fn native_input_backends(&self) -> Vec<Box<dyn InputBackend>> {
+        if self.0.native_chrome {
+            vec![
+                Box::new(MockNativeBackend {
+                    kind: BackendKind::Win32Message,
+                    script: self.0.clone(),
+                }),
+                Box::new(MockNativeBackend {
+                    kind: BackendKind::UiAutomation,
+                    script: self.0.clone(),
+                }),
+            ]
+        } else {
+            Vec::new()
+        }
     }
     fn discover_owned_dialogs(
         &self,
@@ -681,21 +767,134 @@ fn waiting_resource_wakes_on_release_or_stop() {
 }
 
 #[test]
-fn foreground_chrome_is_refused_even_with_an_adapter() {
+fn chrome_strict_isolated_completes_native_win32_and_uia_flow_across_focus_change() {
     let script = Arc::new(Script {
-        chrome_foreground: true,
+        native_chrome: true,
+        focus_changed: true,
         ..Default::default()
     });
-    let (rt, cursor) = setup(script.clone());
-    assert!(matches!(
-        invoke(&rt, &cursor, &ActionOptions::default()),
-        Err(CoreError::PermissionDenied { reason, .. }) if reason.contains("foreground")
-    ));
-    assert_eq!(script.sends.load(Ordering::SeqCst), 0);
+    let rt = MouseRuntime::with_backend(Fixture(script.clone()), RuntimeConfig::default());
+    let id = window().window_id;
+    let cid = rt.create_cursor("agent", None, None, None).unwrap().cursor_id;
+    rt.acquire_window("agent", id, Some(&cid)).unwrap();
+
+    // Capabilities for normal Chrome in STRICT_ISOLATED must include Win32Message & UiAutomation.
+    let caps = rt.get_capabilities(Some(id)).unwrap();
+    let win32_caps = caps
+        .iter()
+        .find(|c| c.kind == BackendKind::Win32Message)
+        .unwrap();
+    assert!(win32_caps.supported_ops.contains(&AllowedOp::Click));
+    assert!(win32_caps.supported_ops.contains(&AllowedOp::Scroll));
+    assert!(win32_caps.supported_ops.contains(&AllowedOp::TypeText));
+    assert!(win32_caps.supported_ops.contains(&AllowedOp::PressKey));
+    let uia_caps = caps
+        .iter()
+        .find(|c| c.kind == BackendKind::UiAutomation)
+        .unwrap();
+    assert!(uia_caps.supported_ops.contains(&AllowedOp::InvokeElement));
+
+    let gen_before = rt.interruption_generation("agent");
+
+    // Step 1: Click activates Chrome to foreground as an app side effect, without pausing the agent.
+    let first = rt
+        .execute_action(
+            "agent",
+            &cid,
+            id,
+            InputAction::Click {
+                x: 20,
+                y: 30,
+                button: MouseButton::Left,
+            },
+            None,
+            false,
+        )
+        .unwrap();
+    assert_eq!(first.backend, BackendKind::Win32Message);
+    assert!(first.dispatched);
+    assert!(first.side_effects.changed_foreground_window);
+    assert!(first.side_effects.focus_warning.is_some());
+    assert!(rt.get_state().paused_agents.is_empty());
+    assert_eq!(rt.interruption_generation("agent"), gen_before);
+
+    // Chrome staying foreground without physical human input must not trigger human preemption.
+    for tick in [100u64, 200] {
+        rt.inject_human_sample(HumanActivitySample {
+            last_input_tick_ms: 1,
+            foreground_hwnd: id.hwnd,
+            cursor_root_hwnd: 999,
+            cursor_pos: PointI32::new(500, 500),
+            sampled_at_ms: tick,
+            ..Default::default()
+        });
+    }
+    assert!(rt.get_state().human_paused_agents.is_empty());
+
+    // Step 2: Follow-up TypeText via Win32Message succeeds while Chrome remains foreground.
+    let typed = rt
+        .execute_action(
+            "agent",
+            &cid,
+            id,
+            InputAction::TypeText {
+                text: "search query".into(),
+                sensitive: false,
+            },
+            None,
+            false,
+        )
+        .unwrap();
+    assert_eq!(typed.backend, BackendKind::Win32Message);
+    assert!(typed.dispatched);
+
+    // Step 3: Follow-up InvokeElement via UiAutomation succeeds while Chrome remains foreground.
+    let invoked = rt
+        .execute_action(
+            "agent",
+            &cid,
+            id,
+            InputAction::InvokeElement {
+                element_id: "uia:submit".into(),
+                element_action: ElementAction::Invoke,
+            },
+            None,
+            false,
+        )
+        .unwrap();
+    assert_eq!(invoked.backend, BackendKind::UiAutomation);
+    assert!(invoked.dispatched);
+
+    // Step 4: Follow-up PressKey via Win32Message completes the task end-to-end.
+    let pressed = rt
+        .execute_action(
+            "agent",
+            &cid,
+            id,
+            InputAction::PressKey {
+                key: "Enter".into(),
+                modifiers: vec![],
+            },
+            None,
+            false,
+        )
+        .unwrap();
+    assert_eq!(pressed.backend, BackendKind::Win32Message);
+    assert!(pressed.dispatched);
+
+    assert_eq!(
+        *script.steps.lock().unwrap(),
+        [
+            (101, "click"),
+            (101, "type_text"),
+            (101, "invoke_element"),
+            (101, "press_key"),
+        ]
+    );
 }
 
 #[test]
-fn target_activation_requires_fresh_observation_then_finishes_without_resume() {
+fn target_activation_reports_warning_and_completes_follow_up_actions_without_pause() {
     let script = Arc::new(Script {
         focus_changed: true,
         ..Default::default()
@@ -716,44 +915,15 @@ fn target_activation_requires_fresh_observation_then_finishes_without_resume() {
         .unwrap()
         .snapshot_id
     };
-    let old = shot();
+    let snap = shot();
     let receipt = invoke(&rt, &cid, &ActionOptions::default()).unwrap();
-    assert!(receipt.dispatched && receipt.side_effects.focus_warning.is_some());
-    assert!(matches!(
-        receipt.verification,
-        VerificationStatus::Unverified { .. }
-    ));
+    assert!(receipt.dispatched);
+    assert!(receipt.side_effects.changed_foreground_window);
+    assert!(receipt.side_effects.focus_warning.is_some());
     assert!(rt.get_state().paused_agents.is_empty());
-    let front = shot();
-    assert_eq!(
-        rt.recovery_observation("agent", id, Some(&front), None),
-        Some(false)
-    );
-    let click = |sid: &str, generation| {
-        rt.execute_action_if_current(
-            "agent",
-            &cid,
-            id,
-            InputAction::Click {
-                x: 35,
-                y: 45,
-                button: MouseButton::Left,
-            },
-            Some(sid),
-            false,
-            None,
-            &ActionOptions::default(),
-            generation,
-        )
-    };
-    let now = rt.interruption_generation("agent");
-    assert_ne!(before, now);
-    assert!(click(&front, now).is_err());
-    assert_eq!(script.sends.load(Ordering::SeqCst), 1);
-    assert!(rt
-        .get_audit_log(None, 20)
-        .iter()
-        .all(|e| e.action_payload.is_none()));
+    assert_eq!(rt.interruption_generation("agent"), before);
+
+    // Another agent operating on a separate window continues unaffected.
     let other = rt.create_cursor("other", None, None, None).unwrap();
     rt.acquire_window("other", dialog().window_id, Some(&other.cursor_id))
         .unwrap();
@@ -770,29 +940,26 @@ fn target_activation_requires_fresh_observation_then_finishes_without_resume() {
         false,
     )
     .unwrap();
-    script.back_in_background.store(true, Ordering::SeqCst);
-    let superseded = shot();
-    let refocused = shot();
-    assert!(click(&superseded, now).is_err());
-    script.back_in_background.store(false, Ordering::SeqCst);
-    assert!(click(&refocused, now).is_err());
-    script.back_in_background.store(true, Ordering::SeqCst);
-    assert!(click(&refocused, now).is_err());
-    let fresh = shot();
-    assert_eq!(
-        rt.recovery_observation("agent", id, Some(&fresh), None),
-        Some(true)
-    );
-    assert!(click(&old, now).is_err());
-    assert!(click(&front, now).is_err());
-    assert!(click(&fresh, before).is_err());
-    assert!(invoke(&rt, &cid, &ActionOptions::default()).is_err());
-    assert!(click(&fresh, now).unwrap().dispatched);
-    assert_eq!(
-        rt.recovery_observation("agent", id, Some(&fresh), None),
-        None
-    );
-    assert!(click(&fresh, now).is_err());
+
+    // Even while the target stays in the foreground, follow-up actions complete without resume.
+    let follow_up = rt
+        .execute_action_if_current(
+            "agent",
+            &cid,
+            id,
+            InputAction::Click {
+                x: 35,
+                y: 45,
+                button: MouseButton::Left,
+            },
+            Some(&snap),
+            false,
+            None,
+            &ActionOptions::default(),
+            before,
+        )
+        .unwrap();
+    assert!(follow_up.dispatched);
     rt.execute_action(
         "agent",
         &cid,
@@ -814,6 +981,9 @@ fn target_activation_requires_fresh_observation_then_finishes_without_resume() {
             (101, "press_key")
         ]
     );
+    let audit = rt.get_audit_log(None, 20);
+    assert_eq!(audit.len(), 4);
+    assert!(audit.iter().all(|e| e.error.is_none()));
 }
 
 #[test]
@@ -838,17 +1008,19 @@ fn activation_never_overrides_human_stop_or_handoff() {
             false,
         )
         .unwrap();
-        script.back_in_background.store(true, Ordering::SeqCst);
         let (_, token) = rt.inspect_tree("agent", Some(&cid), id, 3, 100).unwrap();
         match intervention {
             "human" => {
-                for tick in [1, 2, 3, 4, 5, 6000, 16000] {
+                // Active physical human input on the acquired window still pauses the agent.
+                for tick in [1u32, 2, 3, 4, 5] {
                     rt.inject_human_sample(HumanActivitySample {
-                        last_input_tick_ms: tick.min(5),
-                        foreground_hwnd: if tick <= 5 { id.hwnd } else { 999 },
-                        cursor_root_hwnd: if tick <= 5 { id.hwnd } else { 999 },
-                        cursor_pos: PointI32::new(10, 10),
+                        last_input_tick_ms: tick,
+                        foreground_hwnd: id.hwnd,
+                        cursor_root_hwnd: id.hwnd,
+                        cursor_pos: PointI32::new(10 + tick as i32, 10),
+                        mouse_button_active: Some(true),
                         sampled_at_ms: tick.into(),
+                        ..Default::default()
                     });
                 }
                 assert_eq!(rt.get_state().human_paused_agents.len(), 1);
@@ -878,6 +1050,60 @@ fn activation_never_overrides_human_stop_or_handoff() {
             if intervention == "none" { 2 } else { 1 }
         );
     }
+}
+
+#[test]
+fn paused_by_human_allows_readonly_screenshot_and_ui_tree_while_blocking_actions() {
+    let script = Arc::new(Script {
+        focus_changed: true,
+        allow_one_shot: true,
+        ..Default::default()
+    });
+    let (rt, cid) = setup(script.clone());
+    let id = window().window_id;
+
+    // Trigger PausedByHuman via active physical human click on the acquired window.
+    for tick in [1u32, 2, 3] {
+        rt.inject_human_sample(HumanActivitySample {
+            last_input_tick_ms: tick,
+            foreground_hwnd: id.hwnd,
+            cursor_root_hwnd: id.hwnd,
+            cursor_pos: PointI32::new(10 + tick as i32, 10),
+            mouse_button_active: Some(true),
+            sampled_at_ms: tick.into(),
+            ..Default::default()
+        });
+    }
+    assert_eq!(rt.get_state().human_paused_agents.len(), 1);
+
+    // Input action MUST be blocked with PausedByHuman.
+    assert!(matches!(
+        rt.execute_action(
+            "agent",
+            &cid,
+            id,
+            InputAction::Click {
+                x: 10,
+                y: 10,
+                button: MouseButton::Left,
+            },
+            None,
+            false,
+        ),
+        Err(CoreError::PausedByHuman { .. })
+    ));
+
+    // Read-only observations (screenshot & UI tree) MUST still succeed while paused by human!
+    let shot = rt.screenshot(
+        "agent",
+        Some(&cid),
+        Some(id),
+        CaptureTarget::Client,
+        CaptureOptions::default(),
+    );
+    assert!(shot.is_ok(), "screenshot must remain allowed while paused_by_human: {shot:?}");
+    let tree = rt.inspect_tree("agent", Some(&cid), id, 3, 100);
+    assert!(tree.is_ok(), "get_ui_tree must remain allowed while paused_by_human: {tree:?}");
 }
 
 #[test]
@@ -921,18 +1147,22 @@ fn human_preemption_interrupts_ongoing_send_and_latches_pause() {
         ..Default::default()
     });
     let (rt, cid) = setup(script.clone());
-    let sample = |time, hwnd, pos| HumanActivitySample {
+    let sample = |time, hwnd, pos, clicked| HumanActivitySample {
         last_input_tick_ms: time,
         foreground_hwnd: hwnd,
         cursor_pos: PointI32::new(pos, pos),
         cursor_root_hwnd: hwnd,
+        mouse_button_active: Some(clicked),
         sampled_at_ms: u64::from(time) + 1000,
+        ..Default::default()
     };
-    assert!(rt.inject_human_sample(sample(1000, 321, 200)).is_empty());
+    assert!(rt
+        .inject_human_sample(sample(1000, 321, 200, false))
+        .is_empty());
     std::thread::scope(|scope| {
         let op = scope.spawn(|| invoke(&rt, &cid, &ActionOptions::default()));
         started.recv_timeout(Duration::from_secs(2)).unwrap();
-        let changes = rt.inject_human_sample(sample(1200, window().hwnd, 10));
+        let changes = rt.inject_human_sample(sample(1200, window().hwnd, 10, true));
         proceed.send(()).unwrap();
         assert!(matches!(
             changes.as_slice(),

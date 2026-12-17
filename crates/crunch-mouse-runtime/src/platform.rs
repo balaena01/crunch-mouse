@@ -145,11 +145,6 @@ pub trait PlatformBackend: Send + Sync + 'static {
         Arc::new(NoopSideEffectProbe)
     }
 
-    /// Check both the active window and keyboard recipient where available.
-    fn is_background_target(&self, id: WindowId) -> bool {
-        self.side_effect_probe().foreground_window() != Some(id.native_id())
-    }
-
     /// Enumerates operable top-level windows (FR-013).
     fn list_windows(
         &self,

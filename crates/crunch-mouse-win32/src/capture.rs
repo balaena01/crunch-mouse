@@ -44,7 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::dpi::{init_dpi_awareness, list_monitors};
 use crate::uia::UiAutomationBackend;
-use crate::window_discovery::u64_to_hwnd;
+use crate::window_discovery::{get_dwm_extended_frame_bounds, u64_to_hwnd};
 
 pub(crate) struct WinRtGuard {
     should_uninit: bool,
@@ -171,7 +171,17 @@ fn capture_window_target(
     {
         return invalid_crop();
     }
-    let Some(img) = crop_to_bounds(img, window.window_rect, desired) else {
+    let extended_bounds = get_dwm_extended_frame_bounds(hwnd);
+    let (surface, capture_rect) = resolve_window_capture_bounds(
+        window.window_rect,
+        extended_bounds,
+        target,
+        options,
+        desired,
+        img.width,
+        img.height,
+    );
+    let Some(img) = crop_to_bounds(img, surface, capture_rect) else {
         return invalid_crop();
     };
     FrameCache::default().render(
@@ -181,10 +191,70 @@ fn capture_window_target(
         window.window_id,
         window.window_rect,
         window.client_rect,
-        desired,
+        capture_rect,
         window.dpi,
         options,
     )
+}
+
+/// Resolves the actual desktop-coordinate rectangle covered by a captured full-window surface.
+///
+/// Windows Graphics Capture (WGC) captures `DWMWA_EXTENDED_FRAME_BOUNDS` (excluding invisible
+/// ~7px DWM resize borders), whereas `PrintWindow` renders the full `GetWindowRect` (`window_rect`).
+pub(crate) fn resolve_surface_rect(
+    window_rect: RectI32,
+    extended_frame_bounds: Option<RectI32>,
+    image_width: u32,
+    image_height: u32,
+) -> RectI32 {
+    if let Some(ext) = extended_frame_bounds {
+        if !ext.is_empty()
+            && ext.width() as u32 == image_width
+            && ext.height() as u32 == image_height
+        {
+            return ext;
+        }
+    }
+    if !window_rect.is_empty()
+        && window_rect.width() as u32 == image_width
+        && window_rect.height() as u32 == image_height
+    {
+        return window_rect;
+    }
+    if let Some(ext) = extended_frame_bounds {
+        if !ext.is_empty() {
+            let dw_ext = (ext.width() as i64 - image_width as i64).abs()
+                + (ext.height() as i64 - image_height as i64).abs();
+            let dw_win = (window_rect.width() as i64 - image_width as i64).abs()
+                + (window_rect.height() as i64 - image_height as i64).abs();
+            if dw_ext < dw_win {
+                return ext;
+            }
+        }
+    }
+    window_rect
+}
+
+/// Resolves `(surface_rect, capture_rect)` for a window capture so `SnapshotMeta.capture_rect`
+/// matches the captured image's true desktop coordinates without 7px DWM border drift.
+pub(crate) fn resolve_window_capture_bounds(
+    window_rect: RectI32,
+    extended_frame_bounds: Option<RectI32>,
+    target: &CaptureTarget,
+    options: &CaptureOptions,
+    desired: RectI32,
+    image_width: u32,
+    image_height: u32,
+) -> (RectI32, RectI32) {
+    let surface = resolve_surface_rect(window_rect, extended_frame_bounds, image_width, image_height);
+    if matches!(target, CaptureTarget::Window) && options.crop_rect.is_none() {
+        return (surface, surface);
+    }
+    if surface.intersect(&desired) == Some(desired) {
+        (surface, desired)
+    } else {
+        (window_rect, desired)
+    }
 }
 
 pub(crate) fn desired_bounds(
@@ -590,4 +660,201 @@ where
         height,
         data: rgba,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crunch_mouse_core::{
+        CoordinateContext, CoordinateSpace, PointF64, SizeU32, SnapshotMeta,
+    };
+
+    #[test]
+    fn wgc_window_capture_uses_dwm_extended_frame_bounds_for_capture_image_coords() {
+        // Real Chrome on Windows 10/11: GetWindowRect includes 7px invisible left/right/bottom borders.
+        let window_rect = RectI32::new(2574, 191, 3560, 1180); // 986x989
+        let extended = RectI32::new(2581, 191, 3553, 1173); // 972x982
+        let client_rect = RectI32::new(2581, 191, 3553, 1173);
+        let opts = CaptureOptions::default();
+
+        // WGC captures 972x982 (without invisible borders).
+        let (surface, capture_rect) = resolve_window_capture_bounds(
+            window_rect,
+            Some(extended),
+            &CaptureTarget::Window,
+            &opts,
+            window_rect,
+            972,
+            982,
+        );
+        assert_eq!(surface, extended);
+        assert_eq!(capture_rect, extended);
+
+        let meta = SnapshotMeta {
+            snapshot_id: "snap-chrome".into(),
+            window_id: WindowId::new(1, 2, 3),
+            window_rect,
+            client_rect,
+            capture_rect,
+            image_size: SizeU32::new(972, 982),
+            dpi: 96,
+            generation: 1,
+            captured_at_ms: 1,
+        };
+        let ctx = CoordinateContext::from_snapshot(&meta, None);
+
+        // Top-left, center, and bottom-right of the 972x982 WGC image map with 0px drift!
+        let cases = [
+            (PointF64::new(0.0, 0.0), (2581, 191), (0, 0)),
+            (PointF64::new(486.0, 491.0), (3067, 682), (486, 491)),
+            (PointF64::new(971.0, 981.0), (3552, 1172), (971, 981)),
+        ];
+        for (img_pt, expected_desk, expected_client) in cases {
+            let desk = ctx
+                .transform(
+                    img_pt,
+                    CoordinateSpace::CaptureImage,
+                    CoordinateSpace::DesktopAbsolute,
+                )
+                .unwrap()
+                .round_i32();
+            let cli = ctx
+                .transform(
+                    img_pt,
+                    CoordinateSpace::CaptureImage,
+                    CoordinateSpace::Client,
+                )
+                .unwrap()
+                .round_i32();
+            assert_eq!((desk.x, desk.y), expected_desk);
+            assert_eq!((cli.x, cli.y), expected_client);
+        }
+
+        // PrintWindow fallback captures full GetWindowRect (986x989) -> capture_rect stays window_rect.
+        let (pw_surface, pw_capture_rect) = resolve_window_capture_bounds(
+            window_rect,
+            Some(extended),
+            &CaptureTarget::Window,
+            &opts,
+            window_rect,
+            986,
+            989,
+        );
+        assert_eq!(pw_surface, window_rect);
+        assert_eq!(pw_capture_rect, window_rect);
+
+        // Client crop on WGC surface crops from `extended` without a 7px shift.
+        let (cli_surface, cli_capture_rect) = resolve_window_capture_bounds(
+            window_rect,
+            Some(extended),
+            &CaptureTarget::Client,
+            &opts,
+            client_rect,
+            972,
+            982,
+        );
+        assert_eq!(cli_surface, extended);
+        assert_eq!(cli_capture_rect, client_rect);
+    }
+
+    #[test]
+    fn crop_rect_with_grid_and_jpeg_preserves_capture_image_coordinate_mapping() {
+        // 7px DWM-inset Chrome window: WGC captures 972x982 visible frame.
+        let window_rect = RectI32::new(2574, 191, 3560, 1180);
+        let extended = RectI32::new(2581, 191, 3553, 1173);
+        let client_rect = extended;
+        let win = WindowInfo {
+            window_id: WindowId::new(11, 22, 33),
+            canonical_id: WindowId::new(11, 22, 33).canonical(),
+            hwnd: 11,
+            pid: 22,
+            process_start_time_100ns: 33,
+            app_name: "chrome.exe".into(),
+            title: "Aim Trainer".into(),
+            class_name: "Chrome_WidgetWin_1".into(),
+            window_rect,
+            client_rect,
+            dpi: 96,
+            visible: true,
+            minimized: false,
+            owner_agent: Some("aim".into()),
+            available_backends: vec![],
+            is_elevated: Some(false),
+        };
+        let crop = RectI32::new(200, 150, 800, 750); // 600x600 client-relative ROI
+        let opts = CaptureOptions {
+            crop_rect: Some(crop),
+            max_height: Some(300), // downscales 600x600 -> 300x300
+            format: crunch_mouse_core::ImageFormat::Jpeg,
+            quality: 80,
+            grid: true,
+            grid_step: 100,
+            ..Default::default()
+        };
+
+        let desired = desired_bounds(&win, &CaptureTarget::Window, &opts).unwrap();
+        assert_eq!(desired, RectI32::new(2781, 341, 3381, 941));
+
+        let (surface, capture_rect) = resolve_window_capture_bounds(
+            window_rect,
+            Some(extended),
+            &CaptureTarget::Window,
+            &opts,
+            desired,
+            972,
+            982,
+        );
+        assert_eq!(surface, extended);
+        assert_eq!(capture_rect, RectI32::new(2781, 341, 3381, 941));
+
+        let raw = RgbaImage {
+            width: 972,
+            height: 982,
+            data: vec![40u8; 972 * 982 * 4],
+        };
+        let cropped = crop_to_bounds(raw, surface, capture_rect).unwrap();
+        assert_eq!((cropped.width, cropped.height), (600, 600));
+
+        let res = FrameCache::default().render(
+            &FrameRequest::full(&CaptureTarget::Window),
+            cropped,
+            "wgc_hw".into(),
+            win.window_id,
+            win.window_rect,
+            win.client_rect,
+            capture_rect,
+            win.dpi,
+            &opts,
+        );
+        assert!(matches!(res.status, CaptureStatus::Captured { .. }));
+        assert_eq!(res.mime_type, "image/jpeg");
+        assert!(res.png_bytes.starts_with(&[0xff, 0xd8]));
+        assert!(res.png_bytes.ends_with(&[0xff, 0xd9]));
+
+        let meta = res.meta.unwrap();
+        assert_eq!(meta.capture_rect, RectI32::new(2781, 341, 3381, 941));
+        assert_eq!(meta.image_size, SizeU32::new(300, 300));
+
+        // Verify capture_image coords on the 300x300 cropped+downscaled JPEG map back to exact client coords.
+        let ctx = CoordinateContext::from_snapshot(&meta, None);
+        let center_client = ctx
+            .transform(
+                PointF64::new(150.0, 150.0),
+                CoordinateSpace::CaptureImage,
+                CoordinateSpace::Client,
+            )
+            .unwrap()
+            .round_i32();
+        assert_eq!((center_client.x, center_client.y), (500, 450));
+
+        let grid_pt_client = ctx
+            .transform(
+                PointF64::new(100.0, 200.0),
+                CoordinateSpace::CaptureImage,
+                CoordinateSpace::Client,
+            )
+            .unwrap()
+            .round_i32();
+        assert_eq!((grid_pt_client.x, grid_pt_client.y), (400, 550));
+    }
 }

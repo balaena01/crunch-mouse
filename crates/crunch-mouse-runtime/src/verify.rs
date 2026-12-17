@@ -31,7 +31,6 @@ pub struct ActionOptions {
 
 #[derive(Clone)]
 pub(crate) struct TreeStamp {
-    pub background_confirmed: bool,
     pub agent: String,
     pub adapter: Option<std::sync::Weak<dyn crunch_mouse_core::AppAdapter>>,
     pub title_hash: u64,

@@ -5,7 +5,9 @@ use std::path::Path;
 use crunch_mouse_core::{BackendKind, PointI32, RectI32, WindowId, WindowInfo};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, BOOL, FILETIME, HANDLE, HWND, LPARAM, POINT, RECT};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Threading::{
@@ -156,6 +158,27 @@ pub fn get_window_class_name(hwnd: HWND) -> String {
         return String::new();
     }
     String::from_utf16_lossy(&buf[..copied as usize])
+}
+
+/// Queries the visible DWM extended frame bounds (`DWMWA_EXTENDED_FRAME_BOUNDS`),
+/// excluding Windows 10/11's invisible resize borders (typically 7px on left/right/bottom).
+pub fn get_dwm_extended_frame_bounds(hwnd: HWND) -> Option<RectI32> {
+    let mut r = RECT::default();
+    let res = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut r as *mut RECT as *mut c_void,
+            std::mem::size_of::<RECT>() as u32,
+        )
+    };
+    if res.is_ok() {
+        let rect = RectI32::new(r.left, r.top, r.right, r.bottom);
+        if !rect.is_empty() {
+            return Some(rect);
+        }
+    }
+    None
 }
 
 pub fn is_window_cloaked(hwnd: HWND) -> bool {

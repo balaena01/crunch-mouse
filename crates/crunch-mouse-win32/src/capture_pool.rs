@@ -29,10 +29,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::capture::{
     capture_hwnd_print_window, capture_target_for_delivery, create_d3d11_device, fnv1a_64,
-    readback_with_staging, CaptureOptions, RgbaImage, WinRtGuard,
+    readback_with_staging, resolve_surface_rect, resolve_window_capture_bounds, CaptureOptions,
+    RgbaImage, WinRtGuard,
 };
 use crate::dpi::init_dpi_awareness;
-use crate::window_discovery::u64_to_hwnd;
+use crate::window_discovery::{get_dwm_extended_frame_bounds, u64_to_hwnd};
 
 const DEFAULT_MAX_SESSIONS: usize = 8;
 const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(30);
@@ -413,7 +414,17 @@ impl WgcSessionPool {
         {
             return invalid_crop();
         }
-        let Some(img) = crop_shared(img, win.window_rect, desired) else {
+        let extended_bounds = get_dwm_extended_frame_bounds(hwnd);
+        let (surface, capture_rect) = resolve_window_capture_bounds(
+            win.window_rect,
+            extended_bounds,
+            target,
+            options,
+            desired,
+            img.width,
+            img.height,
+        );
+        let Some(img) = crop_shared(img, surface, capture_rect) else {
             return invalid_crop();
         };
         self.last_frames.render(
@@ -423,7 +434,7 @@ impl WgcSessionPool {
             win.window_id,
             win.window_rect,
             win.client_rect,
-            desired,
+            capture_rect,
             win.dpi,
             options,
         )
@@ -457,7 +468,16 @@ impl WgcSessionPool {
             .map(Arc::new)
             .or_else(|_| self.grab_raw_window_rgba(win, 25).map(|(i, _)| i))
             .ok()?;
-        let cropped = Arc::unwrap_or_clone(crop_shared(img, win.window_rect, rect)?);
+        let extended_bounds = get_dwm_extended_frame_bounds(hwnd);
+        let surface = resolve_surface_rect(win.window_rect, extended_bounds, img.width, img.height);
+        let (surface, crop_rect) = if client_roi.is_none() {
+            (surface, surface)
+        } else if surface.intersect(&rect) == Some(rect) {
+            (surface, rect)
+        } else {
+            (win.window_rect, rect)
+        };
+        let cropped = Arc::unwrap_or_clone(crop_shared(img, surface, crop_rect)?);
         Some((cropped.width, cropped.height, cropped.data))
     }
 

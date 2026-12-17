@@ -16,9 +16,9 @@ pub struct CaptureOptions {
     pub crop_rect: Option<RectI32>,
     /// When true, highlights changed pixel regions against the previous capture of the same window.
     pub include_diff_overlay: bool,
-    /// When true, overlays a translucent client-coordinate grid and numeric labels on the captured image.
+    /// When true, overlays a translucent capture-image pixel-coordinate grid and numeric labels on the final image.
     pub grid: bool,
-    /// Spacing in client pixels for the coordinate grid (`25..=500`, default `100`).
+    /// Spacing in output image pixels for the coordinate grid (`25..=500`, default `100`).
     pub grid_step: u32,
     /// If true, forces software/fallback window capture where applicable (e.g. PrintWindow on Windows).
     pub force_print_window: bool,
@@ -459,14 +459,15 @@ pub(crate) fn encode_annotated(
     }
 }
 
-/// Draws a translucent client-coordinate grid (`grid_step` px spacing) and edge numeric labels
-/// onto an RGBA8 buffer. Never modifies any OS window or screen.
+/// Draws a translucent `capture_image` pixel-coordinate grid (`grid_step` px spacing),
+/// half-step dotted minor guides, intersection labels, and edge numeric labels onto the
+/// final (post-downscale) RGBA8 buffer. Never modifies any OS window or screen.
 pub fn draw_coordinate_grid_rgba(
     rgba: &mut [u8],
     width: u32,
     height: u32,
-    client_rect: RectI32,
-    capture_rect: RectI32,
+    _client_rect: RectI32,
+    _capture_rect: RectI32,
     grid_step: u32,
 ) {
     let w = width as i32;
@@ -475,91 +476,114 @@ pub fn draw_coordinate_grid_rgba(
         return;
     }
     let step = grid_step.clamp(25, 500) as i32;
-    let cap_w = capture_rect.width().max(1) as f64;
-    let cap_h = capture_rect.height().max(1) as f64;
-    let scale_x = f64::from(w) / cap_w;
-    let scale_y = f64::from(h) / cap_h;
-
-    let origin_x = if client_rect.is_empty() {
-        capture_rect.left
-    } else {
-        client_rect.left
-    };
-    let origin_y = if client_rect.is_empty() {
-        capture_rect.top
-    } else {
-        client_rect.top
-    };
-
-    let min_cx = capture_rect.left - origin_x;
-    let max_cx = capture_rect.right - origin_x;
-    let min_cy = capture_rect.top - origin_y;
-    let max_cy = capture_rect.bottom - origin_y;
-
-    let first_x = ((min_cx as f64 / f64::from(step)).ceil() as i32) * step;
-    let first_y = ((min_cy as f64 / f64::from(step)).ceil() as i32) * step;
 
     let mut xs = Vec::new();
-    let mut cx = first_x;
-    while cx < max_cx {
-        let ix = (f64::from(cx - min_cx) * scale_x).round() as i32;
-        if ix >= 0 && ix < w {
-            xs.push((cx, ix));
-        }
-        cx += step;
+    let mut ix = step;
+    while ix < w {
+        xs.push(ix);
+        ix += step;
     }
 
     let mut ys = Vec::new();
-    let mut cy = first_y;
-    while cy < max_cy {
-        let iy = (f64::from(cy - min_cy) * scale_y).round() as i32;
-        if iy >= 0 && iy < h {
-            ys.push((cy, iy));
-        }
-        cy += step;
+    let mut iy = step;
+    while iy < h {
+        ys.push(iy);
+        iy += step;
     }
 
-    for &(_, ix) in &xs {
+    // Subtle dotted half-step minor guides (e.g. 50px when grid_step is 100) when spacing allows.
+    let half = step / 2;
+    if half >= 12 && step >= 40 {
+        let mut mx = half;
+        while mx < w {
+            for y in 0..h {
+                if y % 6 < 2 {
+                    blend_rgba(rgba, w, h, mx, y, 0, 210, 255, 55);
+                }
+            }
+            mx += step;
+        }
+        let mut my = half;
+        while my < h {
+            for x in 0..w {
+                if x % 6 < 2 {
+                    blend_rgba(rgba, w, h, x, my, 255, 110, 130, 55);
+                }
+            }
+            my += step;
+        }
+    }
+
+    for &ix in &xs {
         for y in 0..h {
-            blend_rgba(rgba, w, h, ix, y, 0, 220, 255, 115);
+            blend_rgba(rgba, w, h, ix, y, 0, 220, 255, 120);
         }
     }
-    for &(_, iy) in &ys {
+    for &iy in &ys {
         for x in 0..w {
-            blend_rgba(rgba, w, h, x, iy, 255, 96, 120, 115);
+            blend_rgba(rgba, w, h, x, iy, 255, 96, 120, 120);
         }
     }
 
-    for &(_, ix) in &xs {
-        for &(_, iy) in &ys {
+    for &ix in &xs {
+        for &iy in &ys {
             for d in -2..=2 {
-                blend_rgba(rgba, w, h, ix + d, iy, 255, 240, 80, 185);
+                blend_rgba(rgba, w, h, ix + d, iy, 255, 240, 80, 195);
                 if d != 0 {
-                    blend_rgba(rgba, w, h, ix, iy + d, 255, 240, 80, 185);
+                    blend_rgba(rgba, w, h, ix, iy + d, 255, 240, 80, 195);
                 }
             }
         }
     }
 
-    for &(cx_val, ix) in &xs {
-        if cx_val > 0 {
-            let tag = cx_val.to_string();
-            let lx = (ix + 2).min(w - (tag.len() as i32 * 6 + 4)).max(2);
-            draw_grid_label(rgba, w, h, lx, 3, &tag, 210);
-            if h >= 600 {
-                draw_grid_label(rgba, w, h, lx, h - 10, &tag, 190);
+    // Compact dark-backed "X,Y" labels at grid intersections in final capture_image pixel coordinates
+    // so central coordinates are readable at a glance on both dark and light backgrounds.
+    let stride_x = if step >= 68 {
+        1
+    } else if step >= 34 {
+        2
+    } else {
+        3
+    };
+    let stride_y = if step >= 28 { 1 } else { 2 };
+    let min_lx = 26;
+    let min_ly = 14;
+    let max_rx = if w >= 800 { w - 28 } else { w - 3 };
+    let max_by = if h >= 600 { h - 14 } else { h - 3 };
+
+    for (xi, &ix) in xs.iter().enumerate() {
+        if xi % stride_x != 0 {
+            continue;
+        }
+        for (yi, &iy) in ys.iter().enumerate() {
+            if yi % stride_y != 0 {
+                continue;
+            }
+            let tag = format!("{ix},{iy}");
+            let tw = (tag.len() as i32) * 6;
+            let lx = ix + 4;
+            let ly = iy + 4;
+            if lx >= min_lx && ly >= min_ly && lx + tw < max_rx && ly + 8 <= max_by {
+                draw_grid_label(rgba, w, h, lx, ly, &tag, 180);
             }
         }
     }
-    for &(cy_val, iy) in &ys {
-        if cy_val > 0 {
-            let tag = cy_val.to_string();
-            let ly = (iy + 2).min(h - 11).max(14);
-            draw_grid_label(rgba, w, h, 3, ly, &tag, 210);
-            if w >= 800 {
-                let rx = (w - (tag.len() as i32 * 6 + 3)).max(2);
-                draw_grid_label(rgba, w, h, rx, ly, &tag, 190);
-            }
+
+    for &ix in &xs {
+        let tag = ix.to_string();
+        let lx = (ix + 2).min(w - (tag.len() as i32 * 6 + 4)).max(2);
+        draw_grid_label(rgba, w, h, lx, 3, &tag, 215);
+        if h >= 600 {
+            draw_grid_label(rgba, w, h, lx, h - 10, &tag, 195);
+        }
+    }
+    for &iy in &ys {
+        let tag = iy.to_string();
+        let ly = (iy + 2).min(h - 11).max(14);
+        draw_grid_label(rgba, w, h, 3, ly, &tag, 215);
+        if w >= 800 {
+            let rx = (w - (tag.len() as i32 * 6 + 3)).max(2);
+            draw_grid_label(rgba, w, h, rx, ly, &tag, 195);
         }
     }
 }
@@ -682,15 +706,242 @@ mod tests {
         }
         assert!(left_label_bright >= 15, "left-edge Y label should render");
 
-        for y in 104..116u32 {
-            for x in 104..148u32 {
+        // Minor 50px dotted guide should draw on dash pixels (y % 6 < 2) and leave gaps untouched.
+        let minor_dash = ((6 * w + 50) * 4) as usize;
+        let minor_gap = ((9 * w + 50) * 4) as usize;
+        assert!(
+            pixels[minor_dash + 2] > 50,
+            "minor 50px vertical dash should render"
+        );
+        assert_eq!(
+            (pixels[minor_gap], pixels[minor_gap + 1], pixels[minor_gap + 2]),
+            (30, 30, 30),
+            "minor 50px vertical gap should stay untouched"
+        );
+
+        // Intersection label "100,100" should render at (104, 104) with bright digits on dark pill.
+        let mut intersection_bright = 0usize;
+        for y in 104..111u32 {
+            for x in 104..146u32 {
                 let i = ((y * w + x) * 4) as usize;
-                assert_eq!(
-                    (pixels[i], pixels[i + 1], pixels[i + 2]),
-                    (30, 30, 30),
-                    "interior pixel ({x},{y}) must not be covered by an intersection label"
-                );
+                if pixels[i] > 200 && pixels[i + 1] > 200 && pixels[i + 2] > 200 {
+                    intersection_bright += 1;
+                }
             }
         }
+        assert!(
+            intersection_bright >= 35,
+            "intersection coordinate label '100,100' should render (got {intersection_bright} bright pixels)"
+        );
+    }
+
+    #[test]
+    fn coordinate_grid_intersection_labels_have_contrast_on_light_bg_and_handle_dense_steps() {
+        let (w, h) = (320u32, 240u32);
+        let mut light = vec![245u8; (w * h * 4) as usize];
+        let rect = RectI32::new(0, 0, w as i32, h as i32);
+        draw_coordinate_grid_rgba(&mut light, w, h, rect, rect, 100);
+
+        // Dark background pill around (104, 104) should visibly darken the white background,
+        // while foreground glyph pixels stay bright white.
+        let mut darkened = 0usize;
+        let mut bright = 0usize;
+        for y in 103..112u32 {
+            for x in 103..147u32 {
+                let i = ((y * w + x) * 4) as usize;
+                if light[i] < 120 && light[i + 1] < 120 && light[i + 2] < 120 {
+                    darkened += 1;
+                } else if light[i] > 220 && light[i + 1] > 220 && light[i + 2] > 220 {
+                    bright += 1;
+                }
+            }
+        }
+        assert!(darkened >= 100, "label pill should darken white background");
+        assert!(bright >= 35, "label digits should remain bright");
+
+        // Dense grid_step (25px) should cull intersection labels cleanly without panic or overflow.
+        let mut dense = vec![20u8; (w * h * 4) as usize];
+        draw_coordinate_grid_rgba(&mut dense, w, h, rect, rect, 25);
+        let idx = ((25 * w + 25) * 4) as usize;
+        assert!(dense[idx] > 100 && dense[idx + 1] > 100);
+    }
+
+    #[test]
+    fn downscaled_capture_draws_grid_in_final_capture_image_pixels() {
+        // Aim Trainer Chrome case: 972x982 window downscaled with max_height=900 -> 891x900.
+        let src_w = 972u32;
+        let src_h = 982u32;
+        let clean = RgbaImage {
+            width: src_w,
+            height: src_h,
+            data: vec![30u8; (src_w * src_h * 4) as usize],
+        };
+        let capture_rect = RectI32::new(2581, 191, 3553, 1173); // 972x982
+        let opts = CaptureOptions {
+            max_height: Some(900),
+            grid: true,
+            grid_step: 100,
+            ..Default::default()
+        };
+        let (res, returned_clean) = finalize_capture_with_prev(
+            clean,
+            None,
+            "wgc_hw".into(),
+            WindowId::new(1, 2, 3),
+            RectI32::new(2574, 191, 3560, 1180),
+            capture_rect,
+            capture_rect,
+            96,
+            &opts,
+        );
+        let meta = res.meta.expect("snapshot meta");
+        assert_eq!(meta.image_size, SizeU32::new(891, 900));
+        assert_eq!(returned_clean.width, 891);
+        assert_eq!(returned_clean.height, 900);
+        // Clean frame must remain unannotated for pixel_digest / diff stability.
+        assert!(returned_clean.data.iter().all(|&b| b == 30));
+
+        let decoded = decode_png_to_rgba(&res.png_bytes).unwrap();
+        assert_eq!((decoded.width, decoded.height), (891, 900));
+        let px = |x: u32, y: u32| -> (u8, u8, u8) {
+            let i = ((y * decoded.width + x) * 4) as usize;
+            (decoded.data[i], decoded.data[i + 1], decoded.data[i + 2])
+        };
+
+        // Major vertical lines must sit at exact post-downscale pixel x = 100, 200, ..., 800
+        // (and NOT at scaled pre-downscale positions like 600 * 891/972 = 550 or 900 * 891/972 = 825).
+        for x in [100u32, 200, 600, 800] {
+            let (_, g, b) = px(x, 33);
+            assert!(g > 90 && b > 100, "major vertical line missing at x={x}");
+        }
+        // Old pre-downscale x=600 -> 550 (which is also a minor line at 550, check gap pixel y=33 where 33%6==3)
+        // and x=900 -> 825 must NOT have a major vertical line!
+        assert_eq!(
+            px(825, 33),
+            (30, 30, 30),
+            "900px unscaled line must NOT appear at x=825 inside 891px-wide image"
+        );
+        assert_eq!(
+            px(550, 33),
+            (30, 30, 30),
+            "600px unscaled line must NOT appear at x=550"
+        );
+
+        // Major horizontal lines sit at exact y = 100, 200, ..., 800 (not 600 * 900/982 = 550).
+        for y in [100u32, 200, 600, 800] {
+            let (r, _, _) = px(33, y);
+            assert!(r > 100, "major horizontal line missing at y={y}");
+        }
+        assert_eq!(
+            px(33, 550),
+            (30, 30, 30),
+            "600px unscaled horizontal line must NOT appear at y=550"
+        );
+    }
+
+    #[test]
+    fn downscaled_diff_changed_regions_detect_three_circles_unaffected_by_grid() {
+        let src_w = 800u32;
+        let src_h = 600u32;
+        let make_bg = || RgbaImage {
+            width: src_w,
+            height: src_h,
+            data: [18u8, 22, 28, 255].repeat((src_w * src_h) as usize),
+        };
+
+        let capture_rect = RectI32::new(100, 100, 900, 700);
+        let opts = CaptureOptions {
+            max_width: Some(400),
+            max_height: Some(300),
+            grid: true,
+            grid_step: 100,
+            ..Default::default()
+        };
+
+        // Frame 1 (dark background with grid enabled): clean frame is cached pre-grid.
+        let (_, prev_clean) = finalize_capture_with_prev(
+            make_bg(),
+            None,
+            "wgc_hw".into(),
+            WindowId::new(9, 10, 11),
+            capture_rect,
+            capture_rect,
+            capture_rect,
+            96,
+            &opts,
+        );
+        assert_eq!((prev_clean.width, prev_clean.height), (400, 300));
+
+        // Frame 2: paint 3 circles in source coordinates (exact 2x downscale -> halves in capture_image).
+        let mut frame2 = make_bg();
+        let paint_circle = |img: &mut RgbaImage, cx: i32, cy: i32, r: i32, rgb: [u8; 3]| {
+            for y in (cy - r).max(0)..=(cy + r).min(img.height as i32 - 1) {
+                for x in (cx - r).max(0)..=(cx + r).min(img.width as i32 - 1) {
+                    let dx = x - cx;
+                    let dy = y - cy;
+                    if dx * dx + dy * dy <= r * r {
+                        let i = ((y as u32 * img.width + x as u32) * 4) as usize;
+                        img.data[i] = rgb[0];
+                        img.data[i + 1] = rgb[1];
+                        img.data[i + 2] = rgb[2];
+                        img.data[i + 3] = 255;
+                    }
+                }
+            }
+        };
+        paint_circle(&mut frame2, 200, 160, 44, [245, 70, 70]); // -> (100, 80) in 400x300
+        paint_circle(&mut frame2, 500, 300, 34, [70, 235, 110]); // -> (250, 150)
+        paint_circle(&mut frame2, 680, 480, 24, [80, 160, 250]); // -> (340, 240)
+
+        let (res2, clean2) = finalize_capture_with_prev(
+            frame2,
+            Some(&prev_clean),
+            "wgc_hw".into(),
+            WindowId::new(9, 10, 11),
+            capture_rect,
+            capture_rect,
+            capture_rect,
+            96,
+            &opts,
+        );
+
+        let diff = res2.diff.expect("diff computed against clean previous frame");
+        assert_eq!(diff.width, 400);
+        assert_eq!(diff.height, 300);
+        assert_eq!(
+            diff.changed_regions.len(),
+            3,
+            "grid overlay must not pollute diff.changed_regions: {:?}",
+            diff.changed_regions
+        );
+        let expected = [(100u32, 80u32), (250, 150), (340, 240)];
+        for (region, (ex, ey)) in diff.changed_regions.iter().zip(expected) {
+            assert!(
+                region.cx.abs_diff(ex) <= 2 && region.cy.abs_diff(ey) <= 2,
+                "expected center ({ex}, {ey}), got ({}, {})",
+                region.cx,
+                region.cy
+            );
+        }
+
+        // Identical 3rd frame with grid=true still produces 0 changed_regions.
+        let mut frame3 = make_bg();
+        paint_circle(&mut frame3, 200, 160, 44, [245, 70, 70]);
+        paint_circle(&mut frame3, 500, 300, 34, [70, 235, 110]);
+        paint_circle(&mut frame3, 680, 480, 24, [80, 160, 250]);
+        let (res3, _) = finalize_capture_with_prev(
+            frame3,
+            Some(&clean2),
+            "wgc_hw".into(),
+            WindowId::new(9, 10, 11),
+            capture_rect,
+            capture_rect,
+            capture_rect,
+            96,
+            &opts,
+        );
+        let diff3 = res3.diff.expect("identical diff");
+        assert!(diff3.changed_regions.is_empty());
+        assert_eq!(diff3.changed_pixels, 0);
     }
 }

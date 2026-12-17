@@ -31,34 +31,6 @@ pub enum BackendKind {
 }
 
 impl BackendKind {
-    /// Chromium can activate a sibling HWND on button-down or UIA Invoke.
-    /// Wheel events can reach a sibling and keyboard delivery is not assured.
-    /// Keep this check independent of the registered adapter/CDP candidates.
-    pub fn strict_input_denial(self, window: &WindowInfo, op: AllowedOp) -> Option<&'static str> {
-        let unsafe_route = match self {
-            Self::Win32Message => matches!(
-                op,
-                AllowedOp::Click
-                    | AllowedOp::DoubleClick
-                    | AllowedOp::MouseDownUp
-                    | AllowedOp::Drag
-                    | AllowedOp::Scroll
-                    | AllowedOp::TypeText
-                    | AllowedOp::PressKey
-                    | AllowedOp::KeyCombo
-            ),
-            Self::UiAutomation => op == AllowedOp::InvokeElement,
-            _ => false,
-        };
-        let unknown = window.app_name.is_empty() || window.app_name.starts_with("pid-");
-        (unsafe_route
-            && (window.app_name.eq_ignore_ascii_case("chrome.exe")
-                || (unknown && window.class_name.starts_with("Chrome_WidgetWin"))))
-        .then_some(
-            "No native input sent. Chromium may transfer focus or route input to another window. Use a window-specific adapter or a uniquely matched CDP page. / 前面移動や別窓への誤入力を防ぐため、Chromiumへのネイティブ入力を見送りました。窓を特定できるアダプターまたは一意に対応するCDPページが必要です。",
-        )
-    }
-
     /// Returns true when the backend does not move the human's physical cursor or
     /// steal global foreground focus on a shared desktop.
     pub const fn is_non_interfering(self) -> bool {
@@ -383,16 +355,6 @@ pub trait InputBackend: Send + Sync {
         caps.supported_ops.contains(&action.required_op())
     }
 
-    /// Reuse a probe within one selection only. Preserve custom compatibility checks.
-    fn matches_capabilities(
-        &self,
-        window: &WindowInfo,
-        action: &InputAction,
-        _caps: &BackendCapabilities,
-    ) -> bool {
-        self.is_compatible(window, action)
-    }
-
     fn execute(
         &self,
         window: &WindowInfo,
@@ -474,16 +436,11 @@ impl BackendSelector {
                 }
                 let caps = b.capabilities(window);
                 if caps.kind != b.kind()
-                    || (mode.forbids_fallback_to_interfering()
-                        && (!caps.supports_strict_isolated()
-                            || caps
-                                .kind
-                                .strict_input_denial(window, action.required_op())
-                                .is_some()))
+                    || (mode.forbids_fallback_to_interfering() && !caps.supports_strict_isolated())
                 {
                     return false;
                 }
-                b.matches_capabilities(window, action, &caps)
+                b.is_compatible(window, action)
             })
             .collect();
 
@@ -552,23 +509,6 @@ impl BackendSelector {
             candidates.retain(|backend| backend.kind() == kind);
         }
         if candidates.is_empty() {
-            if mode.forbids_fallback_to_interfering() {
-                if let Some(reason) = backends.iter().find_map(|b| {
-                    if !b.supports_action_kind(action)
-                        || required_backend.is_some_and(|kind| kind != b.kind())
-                        || action
-                            .element_backend()
-                            .is_some_and(|kind| kind != b.kind())
-                    {
-                        return None;
-                    }
-                    b.kind().strict_input_denial(window, action.required_op())
-                }) {
-                    return Err(CoreError::NoCompatibleBackend {
-                        reason: reason.into(),
-                    });
-                }
-            }
             return Err(CoreError::NoCompatibleBackend {
                 reason: format!(
                     "no backend supports '{}' for '{}' in {:?} mode without forbidden interference",

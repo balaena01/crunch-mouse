@@ -160,3 +160,85 @@ fn adapter_receipts_bind_the_target_and_incomplete_delivery_is_terminal() {
     }
     server.join().unwrap();
 }
+
+#[test]
+fn non_interfering_adapter_never_reports_moved_physical_cursor_during_human_mouse_move() {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::Arc;
+    use crunch_mouse_runtime::SideEffectProbe;
+
+    struct MovingHumanCursorProbe(AtomicI32);
+    impl SideEffectProbe for MovingHumanCursorProbe {
+        fn physical_cursor_pos(&self) -> Option<PointI32> {
+            let x = self.0.fetch_add(40, Ordering::SeqCst);
+            Some(PointI32::new(x, 120))
+        }
+        fn foreground_window(&self) -> Option<u64> {
+            Some(0x9999)
+        }
+    }
+
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let bridge = JsonRpcAppAdapter::with_probe(
+        JsonRpcAppAdapterConfig {
+            adapter_id: "draw".into(),
+            name: "drawing fixture".into(),
+            host: "127.0.0.1".into(),
+            port,
+            path: "/rpc".into(),
+            matched_apps: vec!["paint".into()],
+            semantic_actions: vec!["select_layer".into()],
+            auth_token: None,
+        },
+        Arc::new(MovingHumanCursorProbe(AtomicI32::new(100))),
+    )
+    .unwrap();
+
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = socket.accept().unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut length = 0usize;
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(len) = line.strip_prefix("Content-Length: ") {
+                length = len.trim().parse().unwrap();
+            }
+        }
+        let mut bytes = vec![0; length];
+        reader.read_exact(&mut bytes).unwrap();
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "adapter_id": "draw",
+                "window_id": window().window_id.canonical(),
+                "operation": "select_layer",
+                "ok": true,
+                "evidence": "ok"
+            }
+        })
+        .to_string();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+
+    let outcome = bridge
+        .execute(&window(), &select("adapter:draw:select_layer", "背景"))
+        .unwrap();
+    assert!(outcome.dispatched);
+    assert!(
+        !outcome.side_effects.moved_physical_cursor,
+        "human physical mouse movement during non-interfering dispatch must not set moved_physical_cursor"
+    );
+    assert!(!outcome.side_effects.changed_foreground_window);
+    server.join().unwrap();
+}

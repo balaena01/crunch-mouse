@@ -29,7 +29,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_ValuePatternId, UIA_WindowControlTypeId, UIA_CONTROLTYPE_ID,
 };
 
-use crate::window_discovery::{get_foreground_hwnd, get_physical_cursor_pos, u64_to_hwnd};
+use crate::window_discovery::{get_foreground_hwnd, u64_to_hwnd};
 
 struct ComGuard {
     should_uninit: bool,
@@ -531,7 +531,6 @@ impl InputBackend for UiAutomationBackend {
         };
 
         let start = Instant::now();
-        let before_cursor = get_physical_cursor_pos();
         let before_fg = get_foreground_hwnd();
 
         let (_guard, uia) = Self::create_uia()?;
@@ -706,7 +705,6 @@ impl InputBackend for UiAutomationBackend {
             }
         };
 
-        let after_cursor = get_physical_cursor_pos();
         let after_fg = get_foreground_hwnd();
         let changed_fg = before_fg != after_fg;
         let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -740,7 +738,9 @@ impl InputBackend for UiAutomationBackend {
             dispatched: true,
             verification,
             side_effects: SideEffectReport {
-                moved_physical_cursor: before_cursor != after_cursor,
+                // Non-interfering UIA patterns never move the physical OS cursor; concurrent
+                // human mouse movement during dispatch must not be misattributed to the AI.
+                moved_physical_cursor: false,
                 changed_foreground_window: changed_fg,
                 modified_clipboard: false,
                 dispatched_to_target: true,

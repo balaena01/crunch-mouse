@@ -70,7 +70,6 @@ impl Default for RuntimeConfig {
 }
 
 struct SnapshotScope {
-    background_confirmed: bool,
     agent: String,
     cursor: Option<String>,
     window: WindowId,
@@ -151,6 +150,7 @@ impl HumanMonitorWorker {
         let handle = thread::Builder::new()
             .name("crunch-mouse-human-monitor".into())
             .spawn(move || {
+                let mut was_monitoring = false;
                 while !stop_c.load(Ordering::Relaxed) {
                     let (acquired, has_paused) = state
                         .lock()
@@ -160,6 +160,16 @@ impl HumanMonitorWorker {
                     if !acquired.is_empty() || has_paused {
                         let ids: Vec<_> = acquired.iter().map(|(_, id)| *id).collect();
                         let (sample, resolved) = backend.poll_human_targets(&ids);
+                        if !was_monitoring {
+                            // First sample after an unassigned period: drain key bits and sync
+                            // baseline without comparing against stale pre-unassign ticks.
+                            if let Ok(mut st) = state.lock() {
+                                st.sync_human_baseline(sample);
+                            }
+                            was_monitoring = true;
+                            thread::sleep(poll_interval);
+                            continue;
+                        }
                         let mut live_targets = Vec::with_capacity(acquired.len());
                         let mut closed_windows: Vec<(String, WindowId)> = Vec::new();
 
@@ -198,6 +208,11 @@ impl HumanMonitorWorker {
                             held.release(&releases);
                             on_state_change(&transitions, &closed_windows);
                         }
+                    } else if was_monitoring {
+                        if let Ok(mut st) = state.lock() {
+                            st.reset_human_baseline();
+                        }
+                        was_monitoring = false;
                     }
 
                     thread::sleep(poll_interval);
@@ -487,6 +502,24 @@ impl<B: PlatformBackend> MouseRuntime<B> {
         )
     }
 
+    /// Acquires the per-window outer request turn for read-only observations (`screenshot` and
+    /// `get_ui_tree`). Enforces emergency stop and queued generation checks while allowing
+    /// read-only observation during `Paused` / `PausedByHuman`.
+    pub fn begin_window_observation_request(
+        &self,
+        window: WindowId,
+        cursor: Option<&str>,
+        observer: (&str, (u64, u64)),
+    ) -> Result<impl Drop + '_, CoreError> {
+        let (agent, generation) = observer;
+        self.check_emergency_atomic()?;
+        self.request_order.enter_checked(
+            window,
+            cursor,
+            Some(&|| self.check_observation_generation(agent, generation)),
+        )
+    }
+
     fn check_generation(&self, agent: &str, generation: (u64, u64)) -> Result<(), CoreError> {
         self.check_emergency_atomic()?;
         let st = self.state.lock().unwrap();
@@ -559,14 +592,6 @@ impl<B: PlatformBackend> MouseRuntime<B> {
 
     pub fn list_cdp_endpoints(&self) -> Vec<CdpEndpointConfig> {
         self.cdp_backend.list_endpoints()
-    }
-
-    pub fn register_process_cdp_endpoint(
-        &self,
-        cfg: CdpEndpointConfig,
-        owner: crate::cdp::ListenerOwner,
-    ) -> Result<CdpEndpointConfig, CoreError> {
-        self.cdp_backend.register_process_endpoint(cfg, owner)
     }
 
     /// Registers any pluggable `AppAdapter` implementation (Phase 4).
@@ -688,11 +713,6 @@ impl<B: PlatformBackend> MouseRuntime<B> {
     fn forget_target(&self, window: WindowId) {
         self.cdp_backend.forget_window(window);
         self.backend.invalidate_capture_session(window);
-        self.expire_observations(window);
-        self.signal.notify();
-    }
-
-    fn expire_observations(&self, window: WindowId) {
         self.snapshot_scopes
             .lock()
             .unwrap()
@@ -702,6 +722,7 @@ impl<B: PlatformBackend> MouseRuntime<B> {
             .unwrap()
             .1
             .retain(|_, s| s.window != window);
+        self.signal.notify();
     }
 
     pub fn set_cursor_activity(&self, cursor_id: &str, label: &str) {
@@ -816,31 +837,11 @@ impl<B: PlatformBackend> MouseRuntime<B> {
                 is_elevated: None,
             }
         };
-        let strict = self
-            .state
-            .lock()
-            .unwrap()
-            .mode()
-            .forbids_fallback_to_interfering();
         Ok(self
             .backends
             .iter()
             .map(|b| b.capabilities(&dummy_or_real))
             .map(|mut caps| {
-                if strict {
-                    let mut denial = None;
-                    caps.supported_ops.retain(|op| {
-                        if let Some(reason) = caps.kind.strict_input_denial(&dummy_or_real, *op) {
-                            denial = Some(reason);
-                            return false;
-                        }
-                        true
-                    });
-                    if let Some(reason) = denial {
-                        caps.notes.push(reason.into());
-                        caps.supports_unicode_text = false;
-                    }
-                }
                 if self.backend.observation_only(dummy_or_real.window_id) {
                     caps.supported_ops.retain(|op| *op == AllowedOp::ReadUiTree);
                 }
@@ -1658,7 +1659,7 @@ impl<B: PlatformBackend> MouseRuntime<B> {
         }
         authorization?;
 
-        let recovery_window = {
+        {
             let st = self.state.lock().unwrap();
             if st.interruption_generation(agent_id) != generation {
                 return Err(CoreError::TargetMismatch);
@@ -1670,13 +1671,7 @@ impl<B: PlatformBackend> MouseRuntime<B> {
             {
                 delivery.since_snapshot_id = None;
             }
-            window_id.filter(|id| st.needs_focus_check(*id) && st.owner_of(*id) == Some(agent_id))
-        };
-        let started_in_background = recovery_window.is_none_or(|id| {
-            // Only the latest observation may authorize the next step.
-            self.expire_observations(id);
-            !is_desktop && self.backend.is_background_target(id)
-        });
+        }
         let request = FrameRequest::new(agent_id, cursor_id, &target, generation, delivery);
         if window_id.is_some_and(|wid| self.backend.observation_only(wid)) {
             return Err(CoreError::PermissionDenied {
@@ -1712,8 +1707,17 @@ impl<B: PlatformBackend> MouseRuntime<B> {
                     .capture_for_delivery(win, &target, &options, &request)?;
                 cdp = true;
                 result
-            } else if !is_desktop && win.owner_agent.as_deref() == Some(agent_id) {
+            } else if !is_desktop
+                && win.owner_agent.as_deref() == Some(agent_id)
+                && self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .check_agent_not_paused_or_stopped(agent_id)
+                    .is_ok()
+            {
                 // A one-shot observation alone does not grant permission to keep streaming.
+                // When already paused/paused_by_human, fall through to one-shot read-only capture.
                 let lease = || {
                     if self.emergency_flag.load(Ordering::SeqCst) {
                         return false;
@@ -1758,9 +1762,6 @@ impl<B: PlatformBackend> MouseRuntime<B> {
             }
         }
         if let Some(meta) = res.meta.take() {
-            let background_confirmed = recovery_window.is_none_or(|id| {
-                started_in_background && id == meta.window_id && self.backend.is_background_target(id)
-            });
             let mut st = self.state.lock().unwrap();
             st.authorize_observation(
                 agent_id,
@@ -1772,8 +1773,6 @@ impl<B: PlatformBackend> MouseRuntime<B> {
             if st.interruption_generation(agent_id) != generation {
                 return Err(CoreError::TargetMismatch);
             }
-            let background_confirmed = background_confirmed
-                && (!st.needs_focus_check(meta.window_id) || recovery_window == Some(meta.window_id));
             let registered = st.register_snapshot(meta);
             let mut scopes = self.snapshot_scopes.lock().unwrap();
             scopes.retain(|id, entry| {
@@ -1783,7 +1782,6 @@ impl<B: PlatformBackend> MouseRuntime<B> {
             scopes.insert(
                 registered.snapshot_id.clone(),
                 SnapshotScope {
-                    background_confirmed,
                     agent: agent_id.into(),
                     cursor: cursor_id.map(str::to_owned),
                     window: registered.window_id,
@@ -1926,19 +1924,9 @@ impl<B: PlatformBackend> MouseRuntime<B> {
             cursor,
             Some(&|| self.check_observation_generation(agent, generation)),
         )?;
-        let recovering = {
-            let st = self.state.lock().unwrap();
-            st.needs_focus_check(window) && st.owner_of(window) == Some(agent)
-        };
-        let started_in_background = !recovering || self.backend.is_background_target(window);
         let (tree, live) =
             self.read_tree_with_window(agent, cursor, window, depth, limit, generation)?;
-        if recovering {
-            self.expire_observations(window);
-        }
         let stamp = TreeStamp {
-            background_confirmed: !recovering
-                || (started_in_background && self.backend.is_background_target(window)),
             agent: agent.into(),
             adapter: self
                 .adapter_registry
@@ -2005,7 +1993,9 @@ impl<B: PlatformBackend> MouseRuntime<B> {
             None
         };
         if !pt.x.is_finite() || !pt.y.is_finite() {
-            return Err(CoreError::TargetMismatch);
+            return Err(CoreError::InvalidCoordinate {
+                reason: "coordinate is not finite".into(),
+            });
         }
         let ctx = if let Some(sid) = snapshot_id {
             let st = self.state.lock().unwrap();
@@ -2014,14 +2004,24 @@ impl<B: PlatformBackend> MouseRuntime<B> {
         } else {
             CoordinateContext::from_window(live, mon_rect)
         };
-        if space == CoordinateSpace::CaptureImage
-            && (snapshot_id.is_none()
-                || pt.x < 0.0
+        if space == CoordinateSpace::CaptureImage {
+            if snapshot_id.is_none() {
+                return Err(CoreError::InvalidCoordinate {
+                    reason: "capture_image coordinates require a valid snapshot_id".into(),
+                });
+            }
+            if pt.x < 0.0
                 || pt.y < 0.0
                 || pt.x >= f64::from(ctx.image_size.width)
-                || pt.y >= f64::from(ctx.image_size.height))
-        {
-            return Err(CoreError::TargetMismatch);
+                || pt.y >= f64::from(ctx.image_size.height)
+            {
+                return Err(CoreError::InvalidCoordinate {
+                    reason: format!(
+                        "capture_image point ({}, {}) is outside image bounds {}x{}",
+                        pt.x, pt.y, ctx.image_size.width, ctx.image_size.height
+                    ),
+                });
+            }
         }
         let mut desktop = ctx
             .transform(pt, space, CoordinateSpace::DesktopAbsolute)?
@@ -2034,7 +2034,9 @@ impl<B: PlatformBackend> MouseRuntime<B> {
             desktop.x = desktop.x.min(ctx.capture_rect.right.saturating_sub(1));
             desktop.y = desktop.y.min(ctx.capture_rect.bottom.saturating_sub(1));
             if !ctx.capture_rect.contains(desktop) {
-                return Err(CoreError::TargetMismatch);
+                return Err(CoreError::InvalidCoordinate {
+                    reason: "resolved coordinate is outside capture bounds".into(),
+                });
             }
         }
         let client = PointI32::new(
@@ -2310,7 +2312,7 @@ impl<B: PlatformBackend> MouseRuntime<B> {
                         .into(),
             });
         }
-        let (mode, task_id, generation, binding, recovering) = {
+        let (mode, task_id, generation, binding) = {
             let mut st = self.state.lock().unwrap();
             if st.interruption_generation(agent_id) != requested {
                 return Err(CoreError::TargetMismatch);
@@ -2341,7 +2343,6 @@ impl<B: PlatformBackend> MouseRuntime<B> {
                 tid,
                 st.interruption_generation(agent_id),
                 binding,
-                st.needs_focus_check(window_id),
             )
         };
 
@@ -2389,42 +2390,6 @@ impl<B: PlatformBackend> MouseRuntime<B> {
         }
         let adapter = self.adapter_registry.resolve(&live)?;
         let expected_adapter = adapter.as_ref().map(Arc::downgrade);
-        let strict_chrome = mode.forbids_fallback_to_interfering()
-            && live.app_name.eq_ignore_ascii_case("chrome.exe");
-        const RECOVERY_REASON: &str = concat!(
-            "No input sent. Observe only while focused. Use a fresh background snapshot_id ",
-            "or tree_id for the next distinct step. Never resend. / 未送信。前面では結果確認のみ。",
-            "背景に戻ってから新しいsnapshot_idまたはtree_idで次の別操作へ。前の操作は再送しないでください。"
-        );
-        let recovery_denied = || CoreError::PermissionDenied {
-            agent_id: agent_id.into(),
-            operation: "focus_recheck".into(),
-            reason: RECOVERY_REASON.into(),
-        };
-        if recovering {
-            if self._human_monitor.is_some() {
-                self.inject_human_sample(self.backend.sample_human_activity());
-            }
-            self.check_generation(agent_id, generation)?;
-            if snapshot_id.is_none() && options.tree_id.is_none() {
-                return Err(recovery_denied());
-            }
-        }
-        let check_foreground = || {
-            if (recovering || strict_chrome) && !self.backend.is_background_target(window_id) {
-                if recovering {
-                    self.expire_observations(window_id);
-                    return Err(recovery_denied());
-                }
-                return Err(CoreError::PermissionDenied {
-                    agent_id: agent_id.into(),
-                    operation: action.name().into(),
-                    reason: "Cannot exclude foreground or keyboard focus on Chrome. Input withheld. / Chromeが前面または入力先である可能性があるため入力を見送りました。".into(),
-                });
-            }
-            Ok(())
-        };
-        check_foreground()?;
         if let Some(token) = &options.tree_id {
             let InputAction::InvokeElement { element_id, .. } = &action else {
                 return Err(CoreError::TargetMismatch);
@@ -2437,9 +2402,6 @@ impl<B: PlatformBackend> MouseRuntime<B> {
                 .get(token)
                 .cloned()
                 .ok_or(CoreError::TargetMismatch)?;
-            if recovering && !stamp.background_confirmed {
-                return Err(recovery_denied());
-            }
             if stamp.agent != agent_id
                 || stamp.window != window_id
                 || stamp.title_hash != title_hash(&live.title)
@@ -2470,9 +2432,6 @@ impl<B: PlatformBackend> MouseRuntime<B> {
         let remote = adapter.is_some() || cdp;
         if let Some(id) = snapshot_id {
             let scopes = self.snapshot_scopes.lock().unwrap();
-            if recovering && !scopes.get(id).is_some_and(|s| s.background_confirmed) {
-                return Err(recovery_denied());
-            }
             if !scopes.get(id).is_some_and(|s| {
                 s.agent == agent_id
                     && s.window == window_id
@@ -2524,7 +2483,7 @@ impl<B: PlatformBackend> MouseRuntime<B> {
             }
             None if verify_outcome => {
                 before.roi = action_client_roi(&action, &live);
-                if !strict_chrome && !cdp && can_observe(AllowedOp::ReadUiTree) {
+                if !cdp && can_observe(AllowedOp::ReadUiTree) {
                     before.digest = self.backend.compute_ui_tree_digest(&live);
                 }
                 if !is_password && can_observe(AllowedOp::Screenshot) {
@@ -2538,7 +2497,6 @@ impl<B: PlatformBackend> MouseRuntime<B> {
 
         let check = || {
             self.check_emergency_atomic()?;
-            check_foreground()?;
             if (self.hotkey_started && !self.is_hotkey_registered())
                 || self
                     ._human_monitor
@@ -2566,17 +2524,16 @@ impl<B: PlatformBackend> MouseRuntime<B> {
             }
             Ok(())
         };
-        // Native accessibility APIs can cause an application to activate itself.
-        let observe_focus = recovering
-            || live.available_backends.iter().any(|kind| {
-                matches!(
-                    kind,
-                    crunch_mouse_core::BackendKind::MacAx
-                        | crunch_mouse_core::BackendKind::AtSpi2
-                        | crunch_mouse_core::BackendKind::Win32Message
-                        | crunch_mouse_core::BackendKind::UiAutomation
-                )
-            });
+        // Native accessibility/message APIs do not call SetFocus, but an app may self-activate.
+        let observe_focus = live.available_backends.iter().any(|kind| {
+            matches!(
+                kind,
+                crunch_mouse_core::BackendKind::MacAx
+                    | crunch_mouse_core::BackendKind::AtSpi2
+                    | crunch_mouse_core::BackendKind::Win32Message
+                    | crunch_mouse_core::BackendKind::UiAutomation
+            )
+        });
         let previous_focus = if observe_focus {
             self.backend.side_effect_probe().foreground_window()
         } else {
@@ -2662,9 +2619,6 @@ impl<B: PlatformBackend> MouseRuntime<B> {
             Ok(out) => out,
             Err(err) => {
                 let uncertain = matches!(err, CoreError::DeliveryUncertain { .. });
-                if uncertain {
-                    self.invalidate_pending_input(agent_id, window_id);
-                }
                 let entry = {
                     let mut st = self.state.lock().unwrap();
                     st.emit_event(EngineEvent::ActionFailed {
@@ -2792,21 +2746,13 @@ impl<B: PlatformBackend> MouseRuntime<B> {
                 outcome.side_effects.changed_foreground_window = true;
             }
             if outcome.side_effects.changed_foreground_window
-                && (foreground == Some(window_id.native_id())
-                    || !self.backend.is_background_target(window_id))
+                && foreground == Some(window_id.native_id())
+                && outcome.side_effects.focus_warning.is_none()
             {
-                // Keep the agent's real pause state. Only new, observed work may continue.
-                self.invalidate_pending_input(agent_id, window_id);
-                interrupted = true;
-                let reason = "Sent once. Focus changed. Observe only and finish if confirmed. Otherwise use a fresh background snapshot_id or tree_id for the next step. Never resend. / 一度送信後に前面が変化。再送せず結果を確認し、完了なら終了。続きは背景に戻ってから新しいsnapshot_idまたはtree_idで次の操作へ。";
-                let warning = &mut outcome.side_effects.focus_warning;
-                *warning = Some(match warning.take() {
-                    Some(native) => format!("{native} {reason}"),
-                    None => reason.into(),
-                });
-                outcome.verification = VerificationStatus::Unverified {
-                    reason: reason.into(),
-                };
+                // Report focus change without pausing or blocking follow-up actions.
+                outcome.side_effects.focus_warning = Some(
+                    "Target window came to the foreground as an application side effect; continuing without pause. / アプリ側の仕様で対象ウィンドウが前面化しましたが、中断せず操作を継続できます。".into(),
+                );
             }
         }
         if sent
@@ -2828,9 +2774,6 @@ impl<B: PlatformBackend> MouseRuntime<B> {
         let entry = {
             let mut st = self.state.lock().unwrap();
             let interrupted = interrupted || st.interruption_generation(agent_id) != generation;
-            if recovering && sent && !interrupted && st.owner_of(window_id) == Some(agent_id) {
-                st.complete_focus_check(agent_id, window_id);
-            }
             if interrupted
                 && sent
                 && !matches!(outcome.verification, VerificationStatus::Unverified { .. })
@@ -2867,40 +2810,6 @@ impl<B: PlatformBackend> MouseRuntime<B> {
         self.write_audit_jsonl(&entry);
         self.sync_overlay();
         Ok(outcome)
-    }
-
-    /// Observation hint only. Dispatch still rechecks identity, focus and interruptions.
-    pub fn recovery_observation(
-        &self,
-        agent: &str,
-        window: WindowId,
-        snapshot: Option<&str>,
-        tree: Option<&str>,
-    ) -> Option<bool> {
-        let st = self.state.lock().unwrap();
-        if !st.needs_focus_check(window) || st.owner_of(window) != Some(agent) {
-            return None;
-        }
-        if st.check_agent_not_paused_or_stopped(agent).is_err() {
-            return Some(false);
-        }
-        let generation = st.interruption_generation(agent);
-        let current =
-            |a: &str, w, g, background| a == agent && w == window && g == generation && background;
-        Some(match (snapshot, tree) {
-            (Some(id), None) => self
-                .snapshot_scopes
-                .lock()
-                .unwrap()
-                .get(id)
-                .is_some_and(|s| current(&s.agent, s.window, s.generation, s.background_confirmed)),
-            (None, Some(id)) => {
-                self.tree_stamps.lock().unwrap().1.get(id).is_some_and(|s| {
-                    current(&s.agent, s.window, s.generation, s.background_confirmed)
-                })
-            }
-            _ => false,
-        })
     }
 
     pub fn get_state(&self) -> EngineSnapshot {
@@ -3228,19 +3137,6 @@ impl<B: PlatformBackend> MouseRuntime<B> {
             failed,
             steps,
         })
-    }
-
-    fn invalidate_pending_input(&self, agent: &str, window: WindowId) {
-        let (releases, active) = {
-            let mut st = self.state.lock().unwrap();
-            let active = st.check_agent_not_paused_or_stopped(agent).is_ok();
-            (st.require_focus_check(agent, window), active)
-        };
-        self.signal.notify();
-        if active {
-            self.backend.stop_capture_streams(Some(agent));
-        }
-        self.held.release(&releases);
     }
 
     pub fn pause(&self, agent_id: &str) {

@@ -121,14 +121,6 @@ pub fn validate_loopback_host(host: &str) -> Result<String, CoreError> {
     }
 }
 
-/// A dedicated browser must still own its listener, even after a reconnect.
-pub type ListenerOwner = fn(u16) -> Option<(u32, u64)>;
-
-struct Registration {
-    config: CdpEndpointConfig,
-    process: Option<(u32, u64, ListenerOwner)>,
-}
-
 /// Non-interfering Chrome DevTools Protocol (CDP) backend for Chrome/Edge/VS Code/Electron (Phase 4).
 ///
 /// Connects exclusively over loopback (`127.0.0.1` / `localhost` / `::1`), discovers targets via
@@ -136,7 +128,7 @@ struct Registration {
 /// and `DOM.getDocument` commands over RFC 6455 WebSocket without touching physical cursor or focus.
 #[derive(Clone)]
 pub struct CdpBackend {
-    endpoints: Arc<RwLock<Vec<Registration>>>,
+    endpoints: Arc<RwLock<Vec<CdpEndpointConfig>>>,
     bindings: Arc<Mutex<HashMap<WindowId, (String, String)>>>,
     idle: Arc<Mutex<HashMap<WindowId, (Instant, WsClient)>>>,
     viewports: Arc<Mutex<HashMap<WindowId, Viewport>>>,
@@ -171,68 +163,32 @@ impl CdpBackend {
     }
 
     pub fn register_endpoint(&self, cfg: CdpEndpointConfig) -> Result<CdpEndpointConfig, CoreError> {
-        self.register(cfg, None)
-    }
-
-    pub fn register_process_endpoint(
-        &self,
-        cfg: CdpEndpointConfig,
-        owner: ListenerOwner,
-    ) -> Result<CdpEndpointConfig, CoreError> {
-        if cfg.host != "127.0.0.1" || cfg.port == 0 {
-            return Err(CoreError::TargetMismatch);
-        }
-        let (pid, start) = owner(cfg.port).ok_or(CoreError::TargetMismatch)?;
-        if pid == 0 || start == 0 {
-            return Err(CoreError::TargetMismatch);
-        }
-        self.register(cfg, Some((pid, start, owner)))
-    }
-
-    fn register(
-        &self,
-        cfg: CdpEndpointConfig,
-        process: Option<(u32, u64, ListenerOwner)>,
-    ) -> Result<CdpEndpointConfig, CoreError> {
         let cfg = cfg.normalized()?;
         let mut guard = self.endpoints.write().unwrap();
-        if guard.iter().any(|e| {
-            e.config.endpoint_id == cfg.endpoint_id && (e.process.is_some() || process.is_some())
-        }) {
-            return Err(CoreError::TargetMismatch);
-        }
         if self
             .bindings
             .lock()
             .unwrap()
             .values()
             .any(|(id, _)| id == &cfg.endpoint_id)
-            && !guard.iter().any(|e| e.config == cfg)
+            && !guard.iter().any(|e| e == &cfg)
         {
             return Err(CoreError::TargetMismatch);
         }
-        guard.retain(|e| e.config.endpoint_id != cfg.endpoint_id);
-        guard.push(Registration {
-            config: cfg.clone(),
-            process,
-        });
+        guard.retain(|e| e.endpoint_id != cfg.endpoint_id);
+        guard.push(cfg.clone());
         Ok(cfg)
     }
 
     pub fn unregister_endpoint(&self, endpoint_id: &str) -> bool {
         let mut guard = self.endpoints.write().unwrap();
         let before = guard.len();
-        guard.retain(|e| e.config.endpoint_id != endpoint_id);
+        guard.retain(|e| e.endpoint_id != endpoint_id);
         guard.len() < before
     }
 
     pub fn list_endpoints(&self) -> Vec<CdpEndpointConfig> {
-        self.endpoints
-            .read()
-            .unwrap()
-            .iter()
-            .map(|e| e.config.clone())
-            .collect()
+        self.endpoints.read().unwrap().clone()
     }
 
     pub fn match_endpoint(&self, window: &WindowInfo) -> Option<CdpEndpointConfig> {
@@ -244,24 +200,8 @@ impl CdpBackend {
         window: &WindowInfo,
     ) -> Result<Option<CdpEndpointConfig>, CoreError> {
         let endpoints = self.endpoints.read().unwrap();
-        let mut candidates = endpoints.iter().filter(|e| {
-            e.config.matches_window(window)
-                && e.process.is_none_or(|(pid, start, _)| {
-                    pid == window.window_id.pid
-                        && start == window.window_id.process_start_time_100ns
-                })
-        });
-        let hit = candidates.next();
-        if let Some(Registration {
-            config,
-            process: Some((pid, start, owner)),
-        }) = hit
-        {
-            if owner(config.port) != Some((*pid, *start)) {
-                return Err(CoreError::TargetMismatch);
-            }
-        }
-        let result = hit.map(|e| e.config.clone());
+        let mut candidates = endpoints.iter().filter(|e| e.matches_window(window));
+        let result = candidates.next().cloned();
         if candidates.next().is_some()
             || self
                 .bindings
@@ -370,7 +310,6 @@ impl CdpBackend {
             .ok_or(CoreError::TargetMismatch)?;
         let (host, port) = parse_host_port(authority, 9222)?;
         if validate_loopback_host(&host).is_err()
-            || (ep.host == "127.0.0.1" && host != ep.host)
             || port != ep.port
             || ws_url.contains(['\r', '\n'])
         {
@@ -387,13 +326,9 @@ impl CdpBackend {
             }) {
                 return Err(CoreError::TargetMismatch);
             }
-            pins.insert(window.window_id, (ep.endpoint_id.clone(), ws_url.clone()));
+            pins.insert(window.window_id, (ep.endpoint_id, ws_url.clone()));
         }
-        let ws = WsClient::connect(&ws_url)?;
-        if self.resolve_endpoint(window)?.as_ref() != Some(&ep) {
-            return Err(CoreError::TargetMismatch);
-        }
-        Ok(ws)
+        WsClient::connect(&ws_url)
     }
 
     fn recycle(&self, window: &WindowInfo, ws: WsClient) {
@@ -758,16 +693,6 @@ impl InputBackend for CdpBackend {
         BackendKind::Cdp
     }
 
-    fn matches_capabilities(
-        &self,
-        _window: &WindowInfo,
-        action: &InputAction,
-        caps: &BackendCapabilities,
-    ) -> bool {
-        // connect_for_window independently revalidates the listener and page before use.
-        caps.supported_ops.contains(&action.required_op())
-    }
-
     fn capabilities(&self, window: &WindowInfo) -> BackendCapabilities {
         if let Some(ep) = self.match_endpoint(window) {
             BackendCapabilities {
@@ -820,7 +745,6 @@ impl InputBackend for CdpBackend {
     ) -> Result<ExecutionOutcome, CoreError> {
         check()?;
         let start = Instant::now();
-        let before_cursor = self.probe.physical_cursor_pos();
         let before_fg = self.probe.foreground_window();
 
         let mut ws = self.connect_for_window(window)?;
@@ -1040,7 +964,6 @@ impl InputBackend for CdpBackend {
             }
         }
         self.recycle(window, ws);
-        let after_cursor = self.probe.physical_cursor_pos();
         let after_fg = self.probe.foreground_window();
         let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
 
@@ -1051,7 +974,9 @@ impl InputBackend for CdpBackend {
                 reason: "CDP accepted input. Result not checked. / CDP が入力を受け付けました。結果は未確認です。".into(),
             },
             side_effects: SideEffectReport {
-                moved_physical_cursor: before_cursor.is_some() && before_cursor != after_cursor,
+                // Non-interfering CDP WebSocket dispatch never moves the physical OS cursor;
+                // concurrent human mouse movement must not be misattributed to the AI.
+                moved_physical_cursor: false,
                 changed_foreground_window: before_fg.is_some() && before_fg != after_fg,
                 modified_clipboard: false,
                 dispatched_to_target: true,

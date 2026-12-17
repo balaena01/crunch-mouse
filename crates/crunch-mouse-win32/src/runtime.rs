@@ -76,29 +76,6 @@ impl Default for Win32Backend {
     }
 }
 
-// A missing foreground can also be a transient activation change on the input
-// desktop. The target thread's local active window cannot resolve that ambiguity.
-fn confirmed_background(
-    target: u64,
-    mut foreground: impl FnMut() -> u64,
-    active_and_focus: impl FnOnce(u64) -> Option<(u64, u64)>,
-    is_child: impl Fn(u64) -> bool,
-) -> bool {
-    let before = foreground();
-    if target == 0 || before == 0 || before == target {
-        return false;
-    }
-    let Some((active, focus)) = active_and_focus(before) else {
-        return false;
-    };
-    active == before
-        && focus != 0
-        && focus != target
-        && !is_child(active)
-        && !is_child(focus)
-        && foreground() == before
-}
-
 impl PlatformBackend for Win32Backend {
     fn platform_name(&self) -> &'static str {
         "windows"
@@ -131,31 +108,6 @@ impl PlatformBackend for Win32Backend {
 
     fn side_effect_probe(&self) -> Arc<dyn SideEffectProbe> {
         Arc::new(Win32SideEffectProbe)
-    }
-
-    fn is_background_target(&self, id: WindowId) -> bool {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetGUIThreadInfo, GetWindowThreadProcessId, IsChild, GUITHREADINFO,
-        };
-
-        use crate::window_discovery::hwnd_to_u64;
-
-        confirmed_background(
-            id.hwnd,
-            get_foreground_hwnd,
-            |foreground| {
-                let tid = unsafe { GetWindowThreadProcessId(u64_to_hwnd(foreground), None) };
-                let mut gui = GUITHREADINFO {
-                    cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-                    ..Default::default()
-                };
-                if tid == 0 || unsafe { GetGUIThreadInfo(tid, &mut gui) }.is_err() {
-                    return None;
-                }
-                Some((hwnd_to_u64(gui.hwndActive), hwnd_to_u64(gui.hwndFocus)))
-            },
-            |h| unsafe { IsChild(u64_to_hwnd(id.hwnd), u64_to_hwnd(h)) }.as_bool(),
-        )
     }
 
     fn list_windows(
@@ -320,29 +272,3 @@ impl ConfigurableBackend for Win32Backend {
 
 /// Backward-compatible Windows runtime alias backed by `MouseRuntime<Win32Backend>`.
 pub type Win32Runtime = MouseRuntime<Win32Backend>;
-
-#[cfg(test)]
-mod tests {
-    use super::confirmed_background;
-
-    #[test]
-    fn background_requires_stable_foreground_and_known_focus() {
-        // Window 1 is the target, 2 its child, 3 the human window and 4 its child.
-        let check = |before, gui, after| {
-            let mut samples = [before, after].into_iter();
-            confirmed_background(1, || samples.next().unwrap(), |_| gui, |h| h == 2)
-        };
-        assert!(check(3, Some((3, 4)), 3));
-        assert!(!check(1, Some((1, 4)), 1));
-        assert!(!check(3, Some((3, 1)), 3));
-        assert!(!check(3, Some((3, 2)), 3));
-        assert!(!check(3, Some((3, 4)), 1));
-        assert!(!check(3, Some((3, 4)), 5));
-        assert!(!check(3, Some((3, 4)), 0));
-        assert!(!check(0, Some((3, 4)), 0));
-        assert!(!check(3, None, 3));
-        assert!(!check(3, Some((0, 4)), 3));
-        assert!(!check(3, Some((3, 0)), 3));
-        assert!(!check(3, Some((5, 4)), 3));
-    }
-}
