@@ -5,13 +5,14 @@ use std::time::{Duration, Instant};
 
 use crunch_mouse_core::{
     compute_image_diff, CaptureResult, CaptureStatus, CaptureTarget, EngineState, ImageFormat,
-    RectI32, SizeU32, SnapshotMeta, WindowId,
+    RectI32, RedactionReport, SizeU32, SnapshotMeta, WindowId,
 };
 use serde::Serialize;
 
 use crate::image_ops::{
     crop_rgba, downscaled, encode_annotated, fnv1a_64, CaptureOptions, RgbaImage,
 };
+use crate::redaction::{apply_gate, RedactionGate, RedactionOutcome, SecureFieldScan};
 
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 16;
@@ -66,11 +67,63 @@ pub struct FrameRequest {
     options: DeliveryOptions,
     id: Arc<OnceLock<String>>,
     transfer: OnceLock<FrameTransfer>,
+    redaction: Option<Arc<RedactionGate>>,
+    redaction_outcome: OnceLock<RedactionOutcome>,
 }
 
 impl FrameRequest {
     pub fn full(target: &CaptureTarget) -> Self {
         Self::new("", None, target, (0, 0), DeliveryOptions::default())
+    }
+
+    /// Require secure-field masking for every image rendered for this request.
+    pub fn with_redaction(mut self, gate: Arc<RedactionGate>) -> Self {
+        self.redaction = Some(gate);
+        self
+    }
+
+    /// True when pixels must pass the secure-field gate. Backends must not bypass
+    /// [`FrameCache::render`] (for example with a pre-encoded image) unless they call
+    /// [`Self::record_direct_release`] after a clean scan.
+    pub fn requires_redaction(&self) -> bool {
+        self.redaction.is_some()
+    }
+
+    /// Lets a backend that detects secure fields itself (CDP) answer the gate.
+    pub fn publish_secure_fields(&self, scan: SecureFieldScan) {
+        if let Some(gate) = &self.redaction {
+            gate.publish(scan);
+        }
+    }
+
+    /// For backends that return encoder output directly: succeeds only when the gate reports
+    /// a completed scan with nothing to paint inside `capture_rect`.
+    pub fn record_direct_release(&self, capture_rect: RectI32) -> bool {
+        let Some(gate) = &self.redaction else {
+            return true;
+        };
+        let (scan, scan_ms) = gate.wait();
+        match crate::redaction::plan_redaction(&scan, capture_rect) {
+            crate::redaction::RedactionPlan::Mask { source, regions } if regions.is_empty() => {
+                let _ = self
+                    .redaction_outcome
+                    .set(RedactionOutcome::Masked(RedactionReport {
+                        source: source.into(),
+                        masked_regions: 0,
+                        scan_ms,
+                    }));
+                true
+            }
+            crate::redaction::RedactionPlan::Unchecked => {
+                let _ = self.redaction_outcome.set(RedactionOutcome::Unchecked);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn redaction_outcome(&self) -> Option<&RedactionOutcome> {
+        self.redaction_outcome.get()
     }
 
     pub(crate) fn new(
@@ -90,6 +143,8 @@ impl FrameRequest {
             options,
             id: Arc::new(OnceLock::new()),
             transfer: OnceLock::new(),
+            redaction: None,
+            redaction_outcome: OnceLock::new(),
         }
     }
 
@@ -215,6 +270,35 @@ impl FrameCache {
                 reason: "Invalid frame bounds / 画像の範囲が不正です".into(),
             });
         }
+        // Secure-field masking runs on the full-resolution crop, before resize, diff,
+        // caching, grid annotation and encoding.
+        let mut report = None;
+        let (img, source) = match &request.redaction {
+            None => (img, source),
+            Some(gate) => {
+                let (masked, outcome) = apply_gate(gate, img, capture_rect);
+                let _ = request.redaction_outcome.set(outcome.clone());
+                match (masked, outcome) {
+                    (Some(img), RedactionOutcome::Masked(r)) => {
+                        let painted = r.masked_regions > 0;
+                        report = Some(r);
+                        // Never reuse the encoder output of unmasked pixels.
+                        (img, if painted { None } else { source })
+                    }
+                    (Some(img), _) => (img, source),
+                    (None, RedactionOutcome::Withheld(reason)) => {
+                        self.invalidate(window_id);
+                        return CaptureResult::failed(CaptureStatus::Unavailable { reason });
+                    }
+                    (None, _) => {
+                        self.invalidate(window_id);
+                        return CaptureResult::failed(CaptureStatus::Unavailable {
+                            reason: crate::redaction::withheld_reason("no result"),
+                        });
+                    }
+                }
+            }
+        };
         let img = downscaled(&img, options.max_width, options.max_height)
             .map(Arc::new)
             .unwrap_or(img);
@@ -344,6 +428,7 @@ impl FrameCache {
             mime_type: options.format.mime_type().into(),
             pixel_digest: Some(digest),
             diff,
+            redaction: report,
         }
     }
 }

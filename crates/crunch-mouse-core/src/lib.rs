@@ -53,7 +53,7 @@ pub use replay::{
 };
 pub use resources::{LockGrant, LockMode, LockWaitPolicy, ResourceKind, ResourceManager};
 pub use ui::{
-    CaptureResult, CaptureStatus, CaptureTarget, ImageFormat, UiElementNode, UiSnapshotDigest,
-    UiTreeSnapshot,
+    CaptureResult, CaptureStatus, CaptureTarget, ImageFormat, RedactionReport, UiElementNode,
+    UiSnapshotDigest, UiTreeSnapshot,
 };
 pub use window::{WindowId, WindowInfo};

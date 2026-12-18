@@ -143,6 +143,13 @@ fn one_pinned_connection_scales_input_and_rejects_a_changed_viewport() {
                         json!({"data":jpeg_data})
                     }
                     "Page.captureScreenshot" => json!({"data":encoded}),
+                    "Runtime.evaluate" => {
+                        assert!(msg["params"]["expression"]
+                            .as_str()
+                            .unwrap()
+                            .contains("password"));
+                        json!({"result":{"type":"object","value":{"rects":[]}}})
+                    }
                     "Target.getTargets" => {
                         json!({"targetInfos":[{"type":"page","title":"Fixture","targetId":"1"}]})
                     }
@@ -198,6 +205,12 @@ fn one_pinned_connection_scales_input_and_rejects_a_changed_viewport() {
         .unwrap();
     assert_eq!(transfer, FrameTransfer::Full);
     assert_eq!(direct.png_bytes, jpeg);
+    // A clean DOM scan keeps the pre-encoded JPEG fast path and is reported.
+    let report = direct.redaction.as_ref().expect("CDP frames are checked");
+    assert_eq!(
+        (report.source.as_str(), report.masked_regions),
+        ("cdp_dom_password", 0)
+    );
     assert_eq!(
         direct.meta.as_ref().unwrap().image_size,
         SizeU32::new(400, 300)

@@ -2272,6 +2272,10 @@ fn cross_platform_core_window_id_backends_permissions_human_and_boundary() {
     assert!(!BackendKind::WaylandEi.supports_strict_isolated());
     assert!(!BackendKind::QuartzEvent.is_non_interfering());
     assert!(!BackendKind::QuartzEvent.supports_strict_isolated());
+    // Pid-targeted keyboard posting never touches the shared pointer or focus.
+    assert!(BackendKind::QuartzPostToPid.is_non_interfering());
+    assert!(BackendKind::QuartzPostToPid.supports_strict_isolated());
+    assert!(!BackendKind::QuartzPostToPid.supports_virtual_display());
 
     // 3. Default denied apps include Windows, Linux, and macOS privilege/auth processes.
     let perms = AgentPermissions::default();

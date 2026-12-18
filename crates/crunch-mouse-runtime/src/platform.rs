@@ -210,6 +210,23 @@ pub trait PlatformBackend: Send + Sync + 'static {
         false
     }
 
+    /// True when [`Self::secure_field_regions`] runs a real detector on this platform.
+    /// Window images are then released only after the detector answered (fail-closed).
+    fn supports_secure_field_scan(&self) -> bool {
+        false
+    }
+
+    /// Lists the secure (password) input fields of `window` in the desktop coordinate space
+    /// of `WindowInfo::window_rect`. Must answer within `budget`, must not read field values,
+    /// move the pointer or change focus. Runs next to the capture on a separate thread.
+    fn secure_field_regions(
+        &self,
+        _window: &WindowInfo,
+        _budget: std::time::Duration,
+    ) -> crate::redaction::SecureFieldScan {
+        crate::redaction::SecureFieldScan::Unsupported
+    }
+
     /// Fast structural digest of the native UI tree for post-action verification (FR-012).
     fn compute_ui_tree_digest(&self, _window: &WindowInfo) -> Option<u64> {
         None

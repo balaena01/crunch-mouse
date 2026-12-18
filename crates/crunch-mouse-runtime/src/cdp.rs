@@ -444,8 +444,12 @@ impl CdpBackend {
         if capture.is_empty() || win.client_rect.is_empty() {
             return Err(CoreError::TargetMismatch);
         }
-        let direct_jpeg =
-            request.direct_encoded_image(options) && options.format == ImageFormat::Jpeg;
+        if request.requires_redaction() {
+            request.publish_secure_fields(self.secure_fields_via_dom(&mut ws, win, view));
+        }
+        let direct_jpeg = request.direct_encoded_image(options)
+            && options.format == ImageFormat::Jpeg
+            && request.record_direct_release(capture);
         let mut params = if direct_jpeg {
             json!({"format":"jpeg", "quality":options.quality.clamp(10, 100), "captureBeyondViewport":false})
         } else {
@@ -486,6 +490,7 @@ impl CdpBackend {
                 png_bytes: bytes,
                 mime_type: options.format.mime_type().into(),
                 diff: None,
+                redaction: None,
             });
         }
         let image = crate::image_ops::decode_png_to_rgba(&bytes).map_err(cdp_err)?;
@@ -582,7 +587,49 @@ impl CdpBackend {
             mime_type: format.mime_type().to_string(),
             pixel_digest: Some(digest),
             diff: None,
+            redaction: None,
         })
+    }
+
+    /// Lists password inputs (and `-webkit-text-security` fields) of the pinned page in desktop
+    /// coordinates. Same-origin frames and open shadow roots are searched; frames whose
+    /// document cannot be read are returned whole, so their pixels are masked too.
+    fn secure_fields_via_dom(
+        &self,
+        ws: &mut WsClient,
+        win: &WindowInfo,
+        view: Viewport,
+    ) -> crate::redaction::SecureFieldScan {
+        use crate::redaction::SecureFieldScan;
+        let res = match self.send_cdp(
+            ws,
+            "Runtime.evaluate",
+            json!({"expression": SECURE_FIELD_JS, "returnByValue": true, "silent": true}),
+        ) {
+            Ok(res) => res,
+            Err(_) => return SecureFieldScan::failed("page did not answer"),
+        };
+        if res.get("exceptionDetails").is_some() {
+            return SecureFieldScan::failed("page script failed");
+        }
+        let Some(rects) = res["result"]["value"]["rects"].as_array() else {
+            return SecureFieldScan::failed("unexpected page answer");
+        };
+        let mut regions = Vec::with_capacity(rects.len());
+        for rect in rects {
+            let edge = |i: usize| rect.get(i).and_then(Value::as_f64).filter(|v| v.is_finite());
+            let (Some(l), Some(t), Some(r), Some(b)) = (edge(0), edge(1), edge(2), edge(3)) else {
+                return SecureFieldScan::failed("unexpected page answer");
+            };
+            match view.css_rect_to_desktop(win, l, t, r, b) {
+                Some(region) => regions.push(region),
+                None => return SecureFieldScan::failed("unmappable field bounds"),
+            }
+        }
+        SecureFieldScan::Complete {
+            source: "cdp_dom_password",
+            regions,
+        }
     }
 
     /// Reads the structured accessibility/DOM tree via CDP, tagged `untrusted_external_data = true` (FR-011 / FR-026).
@@ -1035,6 +1082,44 @@ fn build_cdp_element_js(element_id: &str, action: &ElementAction) -> String {
     format!("(() => {{ const s={selector}; const matches=document.querySelectorAll(document.getElementById(s) ? '#' + CSS.escape(s) : s); if (matches.length !== 1) return {{ok:false}}; const el=matches[0]; {operation} }})()")
 }
 
+/// Read-only page script. Returns visual-viewport CSS rectangles `[l, t, r, b]` of secure text
+/// inputs plus every frame whose document is not readable (masked as a whole). It never reads
+/// a field value.
+const SECURE_FIELD_JS: &str = r#"(() => {
+  const out = [];
+  const vv = window.visualViewport;
+  const secure = (el) => {
+    if (el.tagName === 'INPUT' && String(el.type).toLowerCase() === 'password') return true;
+    if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return false;
+    const s = getComputedStyle(el);
+    const t = s.webkitTextSecurity || s.getPropertyValue('-webkit-text-security');
+    return !!t && t !== 'none';
+  };
+  const add = (r, ox, oy) => {
+    if (r.width > 0 && r.height > 0) out.push([r.left + ox, r.top + oy, r.right + ox, r.bottom + oy]);
+  };
+  const walk = (root, ox, oy, depth) => {
+    if (depth > 16) throw new Error('nesting');
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot) walk(el.shadowRoot, ox, oy, depth + 1);
+      if (secure(el)) { for (const r of el.getClientRects()) add(r, ox, oy); continue; }
+      if (el.tagName !== 'IFRAME' && el.tagName !== 'FRAME') continue;
+      const box = el.getBoundingClientRect();
+      let doc = null;
+      try { doc = el.contentDocument; } catch (_) { doc = null; }
+      if (doc && doc.documentElement) {
+        const cs = getComputedStyle(el);
+        walk(doc, ox + box.left + el.clientLeft + (parseFloat(cs.paddingLeft) || 0),
+          oy + box.top + el.clientTop + (parseFloat(cs.paddingTop) || 0), depth + 1);
+      } else {
+        add(box, ox, oy);
+      }
+    }
+  };
+  walk(document, vv ? -vv.offsetLeft : 0, vv ? -vv.offsetTop : 0, 0);
+  return { rects: out };
+})()"#;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Viewport {
     width: f64,
@@ -1096,6 +1181,34 @@ impl Viewport {
             "y": self.scroll_y + f64::from(capture.top.checked_sub(rect.top)?) * sy,
             "width":width, "height":height, "scale":scale,
         }))
+    }
+
+    /// Visual-viewport CSS rectangle to desktop pixels, rounded outward.
+    fn css_rect_to_desktop(
+        self,
+        window: &WindowInfo,
+        left: f64,
+        top: f64,
+        right: f64,
+        bottom: f64,
+    ) -> Option<RectI32> {
+        let client = window.client_rect;
+        if client.is_empty() {
+            return None;
+        }
+        let sx = f64::from(client.width()) / self.width;
+        let sy = f64::from(client.height()) / self.height;
+        let edge = |v: f64, scale: f64, origin: i32, up: bool| {
+            let p = v * scale;
+            let p = if up { p.ceil() } else { p.floor() };
+            i32::try_from(p.clamp(-1e9, 1e9) as i64 + i64::from(origin)).ok()
+        };
+        Some(RectI32::new(
+            edge(left, sx, client.left, false)?,
+            edge(top, sy, client.top, false)?,
+            edge(right, sx, client.left, true)?,
+            edge(bottom, sy, client.top, true)?,
+        ))
     }
 
     fn map_axis(point: i32, client: i32, css: f64) -> f64 {
@@ -1999,6 +2112,45 @@ mod tests {
             .unwrap()
             .apply(&mut root, &HashSet::from([7]));
         assert!(root.children[0].offscreen && root.children[0].bounding_rect.is_empty());
+    }
+
+    #[test]
+    fn secure_field_css_rects_map_to_desktop_pixels_outward() {
+        // 400x300 CSS visual viewport shown in an 800x600 client area at (100, 50).
+        let view = Viewport::parse(&json!({"cssVisualViewport":
+            {"clientWidth":400.0,"clientHeight":300.0,"pageX":30.0,"pageY":900.0}}))
+        .unwrap();
+        let id = WindowId::new(1, 2, 3);
+        let mut win = WindowInfo {
+            window_id: id,
+            canonical_id: id.canonical(),
+            hwnd: 1,
+            pid: 2,
+            process_start_time_100ns: 3,
+            app_name: "chrome".into(),
+            title: "Sign in".into(),
+            class_name: "Chrome_WidgetWin_1".into(),
+            window_rect: RectI32::new(90, 0, 910, 660),
+            client_rect: RectI32::new(100, 50, 900, 650),
+            dpi: 192,
+            visible: true,
+            minimized: false,
+            owner_agent: None,
+            available_backends: vec![],
+            is_elevated: None,
+        };
+        assert_eq!(
+            view.css_rect_to_desktop(&win, 10.0, 20.0, 30.5, 40.25),
+            Some(RectI32::new(120, 90, 161, 131))
+        );
+        // Scrolling never shifts visual-viewport-relative rectangles.
+        assert_eq!(
+            view.css_rect_to_desktop(&win, -5.0, 0.0, 0.0, 1.0),
+            Some(RectI32::new(90, 50, 100, 52))
+        );
+        win.client_rect = RectI32::default();
+        assert_eq!(view.css_rect_to_desktop(&win, 0.0, 0.0, 1.0, 1.0), None);
+        assert!(SECURE_FIELD_JS.contains("password") && !SECURE_FIELD_JS.contains(".value"));
     }
 
     #[test]

@@ -2072,3 +2072,240 @@ fn win32_edit_newlines_tabs_surrogate_emoji_and_ctrl_shortcuts() {
         "unsupported Ctrl+S must NOT type literal 's'"
     );
 }
+
+#[test]
+fn win32_uia_is_password_masks_password_edit_pixels_in_screenshots() {
+    use std::ffi::c_void;
+    use std::sync::mpsc;
+
+    use crunch_mouse_core::RectI32;
+    use crunch_mouse_runtime::image_ops::decode_png_to_rgba;
+    use crunch_mouse_runtime::{SecureFieldScan, SECURE_SCAN_BUDGET};
+    use crunch_mouse_win32::{
+        hwnd_to_u64, u64_to_hwnd, window_info_from_hwnd, UiAutomationBackend,
+    };
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, PAINTSTRUCT,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        GetWindowRect, PostMessageW, PostQuitMessage, RegisterClassExW, ShowWindow,
+        TranslateMessage, CS_HREDRAW, CS_VREDRAW, MSG, SW_SHOWNOACTIVATE, WINDOW_STYLE, WM_CLOSE,
+        WM_DESTROY, WM_PAINT, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_EX_NOACTIVATE,
+        WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    };
+
+    const ES_PASSWORD_BIT: u32 = 0x0020;
+
+    unsafe extern "system" fn pwd_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x00E0_B060));
+                let _ = FillRect(hdc, &ps.rcPaint, brush);
+                let _ = DeleteObject(brush);
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    let _serial = serialize_win32_test();
+    let (tx, rx) = mpsc::channel::<(u64, u64)>();
+    let handle = thread::Builder::new()
+        .name("crunch-mouse-pwd-test".into())
+        .spawn(move || {
+            crunch_mouse_win32::init_dpi_awareness();
+            let class_name: Vec<u16> = "CrunchMousePasswordTestClass\0".encode_utf16().collect();
+            let hinst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(pwd_wnd_proc),
+                hInstance: hinst.into(),
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            unsafe {
+                let _ = RegisterClassExW(&wc);
+            }
+            let title: Vec<u16> = "CrunchMouse Password Redaction Test\0"
+                .encode_utf16()
+                .collect();
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE,
+                    PCWSTR(class_name.as_ptr()),
+                    PCWSTR(title.as_ptr()),
+                    WS_OVERLAPPEDWINDOW,
+                    160,
+                    160,
+                    420,
+                    260,
+                    HWND::default(),
+                    None,
+                    hinst,
+                    None,
+                )
+            }
+            .expect("create password test window");
+            let edit_class: Vec<u16> = "EDIT\0".encode_utf16().collect();
+            let secret_init: Vec<u16> = "SuperSecret123\0".encode_utf16().collect();
+            let edit_hwnd = unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    PCWSTR(edit_class.as_ptr()),
+                    PCWSTR(secret_init.as_ptr()),
+                    WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_PASSWORD_BIT),
+                    40,
+                    50,
+                    240,
+                    36,
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::HMENU(2001 as *mut c_void),
+                    hinst,
+                    None,
+                )
+            }
+            .expect("create ES_PASSWORD edit control");
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            let _ = tx.send((hwnd_to_u64(hwnd), hwnd_to_u64(edit_hwnd)));
+            let mut msg = MSG::default();
+            while unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) }.as_bool() {
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        })
+        .expect("spawn password test window thread");
+
+    let (hwnd_raw, edit_raw) = rx.recv_timeout(Duration::from_secs(3)).expect("window ready");
+    thread::sleep(Duration::from_millis(120));
+
+    let win = window_info_from_hwnd(u64_to_hwnd(hwnd_raw), &|_| None).expect("window_info");
+    let mut edit_rect_win = RECT::default();
+    unsafe { GetWindowRect(u64_to_hwnd(edit_raw), &mut edit_rect_win) }.expect("edit rect");
+    let edit_rect = RectI32::new(
+        edit_rect_win.left,
+        edit_rect_win.top,
+        edit_rect_win.right,
+        edit_rect_win.bottom,
+    );
+
+    // 1. Direct UIA IsPassword scan detects the ES_PASSWORD control.
+    let scan = UiAutomationBackend::secure_field_regions(&win, SECURE_SCAN_BUDGET);
+    let regions = match scan {
+        SecureFieldScan::Complete { source, regions } => {
+            assert_eq!(source, "uia_is_password");
+            regions
+        }
+        other => panic!("expected Complete UIA password scan, got {other:?}"),
+    };
+    assert_eq!(regions.len(), 1, "expected 1 ES_PASSWORD field: {regions:?}");
+    assert_eq!(regions[0], edit_rect);
+
+    // 2. Full client screenshot and cropped+resized+gridded screenshot both black out the field.
+    let runtime = Win32Runtime::new(RuntimeConfig {
+        mode: OperationMode::StrictIsolated,
+        enable_overlay: false,
+        enable_hotkey: false,
+        enable_human_monitor: false,
+        disable_lean_kernel: true,
+        ..Default::default()
+    });
+    let cur = runtime
+        .create_cursor("pwd-agent", None, None, None)
+        .unwrap();
+    runtime
+        .acquire_window("pwd-agent", win.window_id, Some(&cur.cursor_id))
+        .unwrap();
+
+    for opts in [
+        CaptureOptions {
+            force_print_window: true,
+            ..Default::default()
+        },
+        CaptureOptions {
+            crop_rect: Some(RectI32::new(20, 20, 320, 140)),
+            max_width: Some(200),
+            grid: true,
+            grid_step: 100,
+            force_print_window: true,
+            ..Default::default()
+        },
+    ] {
+        let shot = runtime
+            .screenshot(
+                "pwd-agent",
+                Some(&cur.cursor_id),
+                Some(win.window_id),
+                CaptureTarget::Client,
+                opts.clone(),
+            )
+            .expect("screenshot with password redaction");
+        assert!(matches!(shot.status, CaptureStatus::Captured { .. }));
+        let report = shot.redaction.as_ref().expect("redaction report");
+        assert_eq!(report.source, "uia_is_password");
+        assert_eq!(report.masked_regions, 1);
+
+        let meta = shot.meta.as_ref().expect("meta");
+        let img = decode_png_to_rgba(&shot.png_bytes).expect("decode PNG");
+        let cap = meta.capture_rect;
+        let to_px = |x: i32, y: i32| -> (u32, u32) {
+            (
+                ((x - cap.left) * img.width as i32 / cap.width()) as u32,
+                ((y - cap.top) * img.height as i32 / cap.height()) as u32,
+            )
+        };
+        let is_black = |x: u32, y: u32| -> bool {
+            let idx = ((y * img.width + x) * 4) as usize;
+            img.data[idx..idx + 3] == [0, 0, 0]
+        };
+
+        // Center of the password control must be solid black.
+        let (cx, cy) = to_px(
+            (edit_rect.left + edit_rect.right) / 2,
+            (edit_rect.top + edit_rect.bottom) / 2,
+        );
+        assert!(
+            is_black(cx, cy),
+            "password control center ({cx},{cy}) must be solid black"
+        );
+
+        // Background below the password control must stay non-black.
+        let (bx, by) = to_px(
+            (edit_rect.left + edit_rect.right) / 2,
+            edit_rect.bottom + 24,
+        );
+        assert!(
+            !is_black(bx, by),
+            "background outside password field ({bx},{by}) must stay visible"
+        );
+    }
+
+    unsafe {
+        let _ = PostMessageW(u64_to_hwnd(hwnd_raw), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+    let _ = handle.join();
+}

@@ -418,6 +418,21 @@ impl PlatformBackend for LinuxBackend {
         AtSpi2Backend::is_password_in_window(window, element_id)
     }
 
+    fn supports_secure_field_scan(&self) -> bool {
+        !self.is_active_display_isolated() && AtSpi2Backend::is_available()
+    }
+
+    fn secure_field_regions(
+        &self,
+        window: &WindowInfo,
+        budget: std::time::Duration,
+    ) -> crunch_mouse_runtime::SecureFieldScan {
+        if self.is_active_display_isolated() {
+            return crunch_mouse_runtime::SecureFieldScan::Unsupported;
+        }
+        AtSpi2Backend::secure_field_regions(window, budget)
+    }
+
     fn compute_ui_tree_digest(&self, window: &WindowInfo) -> Option<u64> {
         AtSpi2Backend::compute_tree_digest(window)
     }

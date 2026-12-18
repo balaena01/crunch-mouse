@@ -21,6 +21,7 @@ use crate::ffi::has_gui_window_server_session;
 use crate::hotkey::MacosHotkeyManager;
 use crate::model::MacosPermissionsStatus;
 use crate::overlay::MacosOverlayManager;
+use crate::pid_input::MacPidKeyboardBackend;
 use crate::window::{
     discover_owned_dialogs, enumerate_windows, get_frontmost_window_id, get_physical_cursor_pos,
     is_window_alive, list_monitors, monitor_for_window, query_tcc_permissions, resolve_window_id,
@@ -45,7 +46,10 @@ impl SideEffectProbe for MacosSideEffectProbe {
 /// - `CGWindowListCopyWindowInfo` + `proc_pidinfo(PROC_PIDTBSDINFO)` window discovery & reuse guard
 /// - `AXUIElement` non-interfering UI tree, `AXSecureTextField` redaction, and `AXPress`/`AXSetValue`
 /// - One-shot `screencapture` and optional window-only ScreenCaptureKit streams
-/// - `CGEventSourceSecondsSinceLastEventType` non-blocking human activity sampling
+/// - Listen-only `CGEventTap` human-input detection (self-tagged and remapper events filtered),
+///   with the `CGEventSourceSecondsSinceLastEventType` idle timer as fallback
+/// - Opt-in `CGEventPostToPid` keyboard input (`CRUNCH_MOUSE_MACOS_POST_TO_PID=1`)
+/// - `AXSecureTextField` masking of screenshots (fail-closed)
 /// - Transparent click-through `NSPanel` overlay & Carbon `RegisterEventHotKey` via helper subprocesses (no `.app` bundle required)
 pub struct MacosBackend {
     capture_cache: Arc<MacosCaptureCache>,
@@ -111,7 +115,9 @@ impl PlatformBackend for MacosBackend {
         let perms = query_tcc_permissions();
         let gui_session = has_gui_window_server_session();
         let mut notes = vec![
-            "Non-interfering STRICT_ISOLATED on macOS uses AXUIElement (MacAx), loopback CDP, and AppAdapter; CGEventPost / CGEventPostToPid is disabled in STRICT_ISOLATED.".into(),
+            "Non-interfering STRICT_ISOLATED on macOS uses AXUIElement (MacAx), loopback CDP, and AppAdapter. Global CGEventPost is never used.".into(),
+            "Opt-in keyboard input with CGEventPostToPid (CRUNCH_MOUSE_MACOS_POST_TO_PID=1): type_text and press_key only, to the app's focused window, never mouse input; needs Input Monitoring so posted keys are recognised by their tag.".into(),
+            "Screenshots black out AXSecureTextField regions; if they cannot be checked, no image is returned.".into(),
             "macOS shares one physical pointer/focus seat across all displays, so virtual-display input isolation is not supported.".into(),
             "Transparent click-through NSPanel virtual cursor overlay and Carbon RegisterEventHotKey run via dedicated helper subprocesses without requiring an .app bundle or Accessibility permission.".into(),
         ];
@@ -176,7 +182,12 @@ impl PlatformBackend for MacosBackend {
     }
 
     fn native_input_backends(&self) -> Vec<Box<dyn InputBackend>> {
-        vec![Box::new(MacAxBackend::new())]
+        let mut backends: Vec<Box<dyn InputBackend>> = vec![Box::new(MacAxBackend::new())];
+        let pid_keys = MacPidKeyboardBackend::from_env();
+        if pid_keys.enabled() {
+            backends.push(Box::new(pid_keys));
+        }
+        backends
     }
 
     fn get_ui_tree(
@@ -186,6 +197,18 @@ impl PlatformBackend for MacosBackend {
         max_nodes: usize,
     ) -> Result<UiTreeSnapshot, CoreError> {
         MacAxBackend::get_ui_tree(window, max_depth, max_nodes)
+    }
+
+    fn supports_secure_field_scan(&self) -> bool {
+        true
+    }
+
+    fn secure_field_regions(
+        &self,
+        window: &WindowInfo,
+        budget: std::time::Duration,
+    ) -> crunch_mouse_runtime::SecureFieldScan {
+        MacAxBackend::secure_field_regions(window, budget)
     }
 
     fn window_has_password_edit(&self, window: &WindowInfo) -> bool {

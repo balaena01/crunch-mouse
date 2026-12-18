@@ -1240,7 +1240,7 @@ fn dispatch_inner<B: PlatformBackend>(
                 agent_id, cursor_id, window_id, target, options, delivery, generation,
             )?;
 
-            let meta_json = json!({
+            let mut meta_json = json!({
                 "untrusted_external_data": true,
                 "status": cap.status,
                 "transfer": transfer,
@@ -1252,6 +1252,9 @@ fn dispatch_inner<B: PlatformBackend>(
                 "png_bytes_len": cap.png_bytes.len(),
                 "image_bytes_len": cap.png_bytes.len(),
             });
+            if let Some(ref redaction) = cap.redaction {
+                meta_json["redaction"] = json!(redaction);
+            }
 
             let mut content = vec![json!({
                 "type": "text",

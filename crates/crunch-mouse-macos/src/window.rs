@@ -233,7 +233,11 @@ pub fn get_frontmost_window_id() -> Option<u64> {
         .map(|rec| u64::from(rec.cg_window_id))
 }
 
-/// Non-blockingly samples live human activity using `CGEventSourceSecondsSinceLastEventType` (FR-018).
+/// Non-blockingly samples live human activity (FR-018). With the listen-only event tap running,
+/// only genuine human input moves the tick: events Crunch Mouse posted and modifier-only
+/// remapper traffic are filtered out, and the tap also reports keyboard and button activity.
+/// Without the tap (no Input Monitoring permission, headless, or opted out), the
+/// `CGEventSourceSecondsSinceLastEventType` idle timer is used as before.
 pub fn sample_macos_human_activity() -> HumanActivitySample {
     sample_with_foreground(get_frontmost_window_id())
 }
@@ -246,12 +250,36 @@ pub(crate) fn sample_with_foreground(fg: Option<u64>) -> HumanActivitySample {
             K_CG_ANY_INPUT_EVENT_TYPE,
         )
     };
-    let last_input_tick_ms = if idle_secs.is_finite() && idle_secs >= 0.0 {
+    let idle_human_ms = if idle_secs.is_finite() && idle_secs >= 0.0 {
         let idle_ms = (idle_secs * 1000.0).min(u64::MAX as f64) as u64;
-        now_ms.saturating_sub(idle_ms) as u32
+        now_ms.saturating_sub(idle_ms)
     } else {
         0
     };
     let cursor_pos = get_physical_cursor_pos();
-    HumanActivitySample::from_platform(last_input_tick_ms, fg, cursor_pos, None, now_ms)
+    let Some(tap) = crate::event_tap::human_event_tap() else {
+        return HumanActivitySample::from_platform(
+            idle_human_ms as u32,
+            fg,
+            cursor_pos,
+            None,
+            now_ms,
+        );
+    };
+    let activity = tap.activity(idle_human_ms);
+    let sample = HumanActivitySample::from_platform(
+        activity.last_input_tick_ms,
+        fg,
+        cursor_pos,
+        None,
+        now_ms,
+    );
+    if activity.missed_events {
+        // The tap was disabled for a moment: the kind of the missed input is unknown.
+        sample
+    } else {
+        sample
+            .with_keyboard_active(activity.keyboard_active)
+            .with_mouse_button_active(activity.mouse_button_active)
+    }
 }

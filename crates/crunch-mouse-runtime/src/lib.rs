@@ -9,6 +9,7 @@ mod order;
 pub use frames::{DeliveryOptions, FrameCache, FrameRequest, FrameTransfer};
 pub mod lean_kernel;
 pub mod platform;
+pub mod redaction;
 pub mod runtime;
 pub mod stub_backend;
 mod verify;
@@ -27,5 +28,6 @@ pub use platform::{
     EnvironmentReport, HotkeyConfig, HotkeyHost, NoopSideEffectProbe, OverlayHost, OverlayStats,
     PlatformBackend, PlatformCapabilities, SideEffectProbe,
 };
+pub use redaction::{RedactionGate, SecureFieldScan, SECURE_SCAN_BUDGET};
 pub use runtime::{ConfigurableBackend, MouseRuntime, RuntimeConfig};
 pub use stub_backend::StubPlatformBackend;

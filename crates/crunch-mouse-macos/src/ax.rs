@@ -1,7 +1,7 @@
 #![cfg(target_os = "macos")]
 
 use std::ptr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crunch_mouse_core::{
     AllowedOp, BackendCapabilities, BackendKind, CoreError, ElementAction, EngineState,
@@ -9,14 +9,20 @@ use crunch_mouse_core::{
     UiTreeSnapshot, VerificationStatus, WindowInfo,
 };
 
+use crunch_mouse_runtime::SecureFieldScan;
+
 use crate::ffi::{
-    cf_string, cf_string_to_rust, AXIsProcessTrusted, AXUIElementCopyActionNames,
-    AXUIElementCopyAttributeValue, AXUIElementCreateApplication, AXUIElementGetPid,
-    AXUIElementGetTypeID, AXUIElementIsAttributeSettable, AXUIElementPerformAction, AXUIElementRef,
-    AXUIElementSetAttributeValue, AXValueGetTypeID, AXValueGetValue, CFArrayGetCount,
-    CFArrayGetTypeID, CFArrayGetValueAtIndex, CFArrayRef, CFBooleanGetTypeID, CFBooleanGetValue,
-    CFGetTypeID, CFNumberGetTypeID, CFNumberGetValue, CFTypeRef, CGPoint, CGSize, CfOwned,
-    K_AX_ERROR_SUCCESS, K_AX_VALUE_TYPE_CGPOINT, K_AX_VALUE_TYPE_CGSIZE, K_CF_NUMBER_SINT64_TYPE,
+    cf_string, cf_string_array, cf_string_to_rust, AXError, AXIsProcessTrusted,
+    AXUIElementCopyActionNames, AXUIElementCopyAttributeValue,
+    AXUIElementCopyMultipleAttributeValues, AXUIElementCreateApplication, AXUIElementGetPid,
+    AXUIElementGetTypeID, AXUIElementIsAttributeSettable, AXUIElementPerformAction,
+    AXUIElementRef, AXUIElementSetAttributeValue, AXUIElementSetMessagingTimeout, AXValueGetTypeID,
+    AXValueGetValue, CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFArrayRef,
+    CFBooleanGetTypeID, CFBooleanGetValue, CFGetTypeID, CFNumberGetTypeID, CFNumberGetValue,
+    CFTypeID, CFTypeRef, CGPoint, CGSize, CfOwned, K_AX_ERROR_ATTRIBUTE_UNSUPPORTED,
+    K_AX_ERROR_INVALID_UI_ELEMENT, K_AX_ERROR_NO_VALUE, K_AX_ERROR_SUCCESS,
+    K_AX_VALUE_TYPE_AXERROR, K_AX_VALUE_TYPE_CGPOINT, K_AX_VALUE_TYPE_CGSIZE,
+    K_CF_NUMBER_SINT64_TYPE,
 };
 use crate::model::{decode_ax_element_id, encode_ax_element_id, is_macos_password_role};
 
@@ -37,6 +43,47 @@ fn require_accessibility_trusted() -> Result<(), CoreError> {
             reason: "macOS Accessibility permission is not granted (AXIsProcessTrusted=false). Grant access in System Settings -> Privacy & Security -> Accessibility.".into(),
         })
     }
+}
+
+/// Bounds the next Accessibility calls on `el` by what is left until `deadline`.
+fn arm_timeout(el: AXUIElementRef, deadline: Instant) -> Result<(), String> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err("Accessibility scan timed out".into());
+    }
+    unsafe { AXUIElementSetMessagingTimeout(el, left.as_secs_f32().max(0.01)) };
+    Ok(())
+}
+
+/// Decodes a per-attribute `AXValue(kAXValueTypeAXError)` returned by
+/// `AXUIElementCopyMultipleAttributeValues` when an attribute could not be read.
+fn decode_ax_slot_error(val: CFTypeRef, ax_val_tid: CFTypeID) -> Option<AXError> {
+    if val.is_null() {
+        return None;
+    }
+    unsafe {
+        if CFGetTypeID(val) != ax_val_tid {
+            return None;
+        }
+        let mut err: AXError = K_AX_ERROR_SUCCESS;
+        if AXValueGetValue(
+            val,
+            K_AX_VALUE_TYPE_AXERROR,
+            (&mut err as *mut AXError).cast(),
+        ) != 0
+        {
+            Some(err)
+        } else {
+            None
+        }
+    }
+}
+
+fn is_benign_missing_attr(err: AXError) -> bool {
+    matches!(
+        err,
+        K_AX_ERROR_ATTRIBUTE_UNSUPPORTED | K_AX_ERROR_NO_VALUE | K_AX_ERROR_INVALID_UI_ELEMENT
+    )
 }
 
 fn copy_ax_attr(el: AXUIElementRef, attr: &str) -> Option<CfOwned> {
@@ -158,7 +205,7 @@ fn copy_ax_actions(el: AXUIElementRef) -> Vec<String> {
 
 /// Non-interfering macOS Accessibility (`AXUIElement`) backend (`BackendKind::MacAx`).
 ///
-/// Never uses `CGEventPost` or `CGEventPostToPid` in `STRICT_ISOLATED` mode.
+/// Global `CGEventPost` is never used in `STRICT_ISOLATED` mode.
 #[derive(Debug, Default, Clone)]
 pub struct MacAxBackend;
 
@@ -198,6 +245,165 @@ impl MacAxBackend {
             }
         }
         Ok((windows_arr, chosen.ok_or(CoreError::TargetMismatch)?))
+    }
+
+    /// Bounds of every `AXSecureTextField` in `window`, for masking screenshots. Fail-closed:
+    /// missing permission, a timeout, an unreadable element role, a secure field without
+    /// bounds, or a tree beyond the node/depth limits all return `Failed`.
+    ///
+    /// One Accessibility round trip per element (`AXUIElementCopyMultipleAttributeValues` for
+    /// role, subrole and children), every call bounded by the remaining budget.
+    pub fn secure_field_regions(window: &WindowInfo, budget: Duration) -> SecureFieldScan {
+        match Self::scan_secure_fields(window, Instant::now() + budget) {
+            Ok(regions) => SecureFieldScan::Complete {
+                source: "ax_secure_text_field",
+                regions,
+            },
+            Err(reason) => SecureFieldScan::failed(reason),
+        }
+    }
+
+    fn scan_secure_fields(window: &WindowInfo, deadline: Instant) -> Result<Vec<RectI32>, String> {
+        const MAX_NODES: usize = 20_000;
+        const MAX_DEPTH: usize = 128;
+        if !Self::is_trusted() {
+            return Err("Accessibility permission is not granted".into());
+        }
+        let (_app, windows, root) = Self::window_element_before(window, deadline)?;
+        let attrs = cf_string_array(&["AXRole", "AXSubrole", "AXChildren"])
+            .ok_or("failed to allocate attribute names")?;
+        let (array_tid, ax_tid, ax_val_tid) =
+            unsafe { (CFArrayGetTypeID(), AXUIElementGetTypeID(), AXValueGetTypeID()) };
+        // Child element references are borrowed from these arrays; keep them alive.
+        let mut keep: Vec<CfOwned> = Vec::new();
+        let mut stack: Vec<(AXUIElementRef, usize)> = vec![(root, 0)];
+        let mut visited = 0usize;
+        let mut regions = Vec::new();
+        while let Some((el, depth)) = stack.pop() {
+            visited += 1;
+            if visited > MAX_NODES {
+                return Err(format!("more than {MAX_NODES} elements"));
+            }
+            arm_timeout(el, deadline)?;
+            let mut values: CFArrayRef = ptr::null();
+            let err = unsafe {
+                AXUIElementCopyMultipleAttributeValues(el, attrs.as_ptr(), 0, &mut values)
+            };
+            if err == K_AX_ERROR_INVALID_UI_ELEMENT {
+                if depth == 0 {
+                    return Err("target window disappeared during scan".into());
+                }
+                // A child element disappeared during the walk; it is no longer on screen.
+                continue;
+            }
+            if err != K_AX_ERROR_SUCCESS {
+                return Err(format!("AXError {err}"));
+            }
+            let values = CfOwned::from_owned(values).ok_or("no attribute values")?;
+            if unsafe {
+                CFGetTypeID(values.as_ptr()) != array_tid || CFArrayGetCount(values.as_ptr()) != 3
+            } {
+                return Err("malformed attribute values".into());
+            }
+            let slot = |i| unsafe { CFArrayGetValueAtIndex(values.as_ptr(), i) };
+            let role = cf_string_to_rust(slot(0)).ok_or("element role unreadable")?;
+            let subrole_val = slot(1);
+            if let Some(slot_err) = decode_ax_slot_error(subrole_val, ax_val_tid) {
+                if !is_benign_missing_attr(slot_err) {
+                    return Err(format!("AXSubrole AXError {slot_err}"));
+                }
+            }
+            let subrole = cf_string_to_rust(subrole_val);
+            if is_macos_password_role(&role, subrole.as_deref()) {
+                let bounds = copy_ax_bounds(el);
+                if bounds.width() <= 0 || bounds.height() <= 0 {
+                    return Err("secure field without bounds".into());
+                }
+                regions.push(bounds);
+                continue;
+            }
+            let children = slot(2);
+            if let Some(slot_err) = decode_ax_slot_error(children, ax_val_tid) {
+                if !is_benign_missing_attr(slot_err) {
+                    return Err(format!("AXChildren AXError {slot_err}"));
+                }
+            }
+            let mut pushed_child = false;
+            if !children.is_null() && unsafe { CFGetTypeID(children) == array_tid } {
+                let count = unsafe { CFArrayGetCount(children) };
+                if count > 0 && depth >= MAX_DEPTH {
+                    return Err(format!("tree deeper than {MAX_DEPTH}"));
+                }
+                for idx in 0..count {
+                    let child = unsafe { CFArrayGetValueAtIndex(children, idx) };
+                    if !child.is_null() && unsafe { CFGetTypeID(child) == ax_tid } {
+                        stack.push((child, depth + 1));
+                        pushed_child = true;
+                    }
+                }
+            }
+            if pushed_child {
+                keep.push(values);
+            }
+        }
+        drop(windows);
+        Ok(regions)
+    }
+
+    /// Like `find_window_element`, but every Accessibility call is bounded by `deadline`.
+    /// Returns the application element, the `AXWindows` array, and the matching window
+    /// (borrowed from that array).
+    fn window_element_before(
+        window: &WindowInfo,
+        deadline: Instant,
+    ) -> Result<(CfOwned, CfOwned, AXUIElementRef), String> {
+        let pid = i32::try_from(window.pid).map_err(|_| "invalid pid".to_string())?;
+        let app = CfOwned::from_owned(unsafe { AXUIElementCreateApplication(pid) })
+            .ok_or("AXUIElementCreateApplication returned null")?;
+        arm_timeout(app.as_ptr(), deadline)?;
+        let windows = copy_ax_attr(app.as_ptr(), "AXWindows")
+            .filter(|arr| unsafe { CFGetTypeID(arr.as_ptr()) == CFArrayGetTypeID() })
+            .ok_or("AXWindows unavailable")?;
+        let ax_tid = unsafe { AXUIElementGetTypeID() };
+        let mut chosen = None;
+        for idx in 0..unsafe { CFArrayGetCount(windows.as_ptr()) } {
+            let item = unsafe { CFArrayGetValueAtIndex(windows.as_ptr(), idx) };
+            if item.is_null() || unsafe { CFGetTypeID(item) != ax_tid } {
+                continue;
+            }
+            arm_timeout(item, deadline)?;
+            if Self::matches_window(item, window) && chosen.replace(item).is_some() {
+                return Err("window is ambiguous in Accessibility".into());
+            }
+        }
+        let root = chosen.ok_or("window not found in Accessibility")?;
+        Ok((app, windows, root))
+    }
+
+    /// True only when Accessibility confirms `window` is its application's focused window,
+    /// so keys posted to the process land in it. Any error answers false.
+    pub fn is_focused_window(window: &WindowInfo) -> bool {
+        const PROBE: Duration = Duration::from_millis(500);
+        let deadline = Instant::now() + PROBE;
+        if !Self::is_trusted() {
+            return false;
+        }
+        let Ok(pid) = i32::try_from(window.pid) else {
+            return false;
+        };
+        let Some(app) = CfOwned::from_owned(unsafe { AXUIElementCreateApplication(pid) }) else {
+            return false;
+        };
+        if arm_timeout(app.as_ptr(), deadline).is_err() {
+            return false;
+        }
+        let Some(focused) = copy_ax_attr(app.as_ptr(), "AXFocusedWindow") else {
+            return false;
+        };
+        let is_element = unsafe { CFGetTypeID(focused.as_ptr()) == AXUIElementGetTypeID() };
+        is_element
+            && arm_timeout(focused.as_ptr(), deadline).is_ok()
+            && Self::matches_window(focused.as_ptr(), window)
     }
 
     fn matches_window(item: AXUIElementRef, window: &WindowInfo) -> bool {
@@ -491,7 +697,7 @@ impl InputBackend for MacAxBackend {
         let notes = if trusted {
             vec![
                 "macOS AXUIElement Accessibility granted (non-interfering element actions)".into(),
-                "Coordinate-based CGEventPost / CGEventPostToPid is disabled in STRICT_ISOLATED; use AXUIElement, CDP, or AppAdapter".into(),
+                "Global CGEventPost is disabled in STRICT_ISOLATED; use AXUIElement, CDP, AppAdapter, or opt-in CGEventPostToPid for keyboard input".into(),
             ]
         } else {
             vec![

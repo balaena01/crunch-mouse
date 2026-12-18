@@ -93,6 +93,10 @@ pub struct CaptureResult {
     /// Optional structured diff against the previous capture of this window (FR-012 / Phase 4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<ImageDiffResult>,
+    /// Present when the target window was checked for secure (password) input fields before
+    /// the image was released. Never contains field contents, only counts and the detector name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redaction: Option<RedactionReport>,
 }
 
 impl CaptureResult {
@@ -104,8 +108,20 @@ impl CaptureResult {
             mime_type: ImageFormat::Png.mime_type().to_string(),
             pixel_digest: None,
             diff: None,
+            redaction: None,
         }
     }
+}
+
+/// Safe metadata about secure-field masking applied to a released image.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedactionReport {
+    /// Detector that produced the regions (e.g. `uia_is_password`, `ax_secure_text_field`).
+    pub source: String,
+    /// Number of solid black rectangles painted on this image.
+    pub masked_regions: u32,
+    /// Time the detector needed, in milliseconds.
+    pub scan_ms: u32,
 }
 
 /// Digest used for pre/post operation state comparison (FR-012).

@@ -466,3 +466,153 @@ fn mcp_cross_platform_image_delivery_keeps_full_coordinates_and_scopes_bases() {
     assert_eq!(foreign["transfer"]["kind"], "full");
     println!("MCP serialized JSON bytes: full={full_len} metadata={meta_len} unchanged={same_len} patch={patch_len}");
 }
+
+#[test]
+fn mcp_screenshot_reports_redaction_and_withholds_image_when_fail_closed() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use crunch_mouse_core::{CaptureResult, CaptureTarget, CoreError, UiTreeSnapshot};
+    use crunch_mouse_runtime::{
+        CaptureOptions, FrameCache, FrameRequest, PlatformBackend, PlatformCapabilities, RgbaImage,
+        SecureFieldScan,
+    };
+
+    struct SecureFixture {
+        window: WindowInfo,
+        cache: FrameCache,
+        fail_scan: AtomicBool,
+    }
+
+    impl PlatformBackend for SecureFixture {
+        fn platform_name(&self) -> &'static str {
+            "fixture"
+        }
+        fn platform_capabilities(&self) -> PlatformCapabilities {
+            StubPlatformBackend::new("fixture").platform_capabilities()
+        }
+        fn list_windows(
+            &self,
+            _: bool,
+            _: &std::collections::HashSet<u64>,
+            _: &dyn Fn(WindowId) -> Option<String>,
+        ) -> Vec<WindowInfo> {
+            vec![self.window.clone()]
+        }
+        fn resolve_window(
+            &self,
+            id: WindowId,
+            _: &dyn Fn(WindowId) -> Option<String>,
+        ) -> Option<WindowInfo> {
+            (id == self.window.window_id).then(|| self.window.clone())
+        }
+        fn get_ui_tree(&self, _: &WindowInfo, _: usize, _: usize) -> Result<UiTreeSnapshot, CoreError> {
+            Err(CoreError::TargetMismatch)
+        }
+        fn supports_secure_field_scan(&self) -> bool {
+            true
+        }
+        fn secure_field_regions(&self, _: &WindowInfo, _: Duration) -> SecureFieldScan {
+            if self.fail_scan.load(Ordering::SeqCst) {
+                SecureFieldScan::failed("detector unavailable")
+            } else {
+                SecureFieldScan::Complete {
+                    source: "fixture_password",
+                    regions: vec![RectI32::new(40, 20, 120, 44)],
+                }
+            }
+        }
+        fn capture(&self, w: Option<&WindowInfo>, t: &CaptureTarget, o: &CaptureOptions) -> CaptureResult {
+            self.capture_for_delivery(w, t, o, &FrameRequest::full(t))
+        }
+        fn capture_for_delivery(
+            &self,
+            w: Option<&WindowInfo>,
+            _: &CaptureTarget,
+            options: &CaptureOptions,
+            request: &FrameRequest,
+        ) -> CaptureResult {
+            let w = w.unwrap();
+            let img = RgbaImage {
+                width: 200,
+                height: 100,
+                data: vec![240; 200 * 100 * 4],
+            };
+            self.cache.render(
+                request,
+                img,
+                "fixture".into(),
+                w.window_id,
+                w.window_rect,
+                w.client_rect,
+                w.client_rect,
+                w.dpi,
+                options,
+            )
+        }
+    }
+
+    let id = WindowId::new(77, 900, 12);
+    let backend = SecureFixture {
+        window: WindowInfo {
+            window_id: id,
+            canonical_id: id.canonical(),
+            hwnd: id.native_id(),
+            pid: id.pid,
+            process_start_time_100ns: id.process_start_time_100ns,
+            app_name: "fixture".into(),
+            title: "Login".into(),
+            class_name: "Mock".into(),
+            window_rect: RectI32::new(0, 0, 200, 100),
+            client_rect: RectI32::new(0, 0, 200, 100),
+            dpi: 96,
+            visible: true,
+            minimized: false,
+            owner_agent: None,
+            available_backends: vec![],
+            is_elevated: Some(false),
+        },
+        cache: FrameCache::default(),
+        fail_scan: AtomicBool::new(false),
+    };
+    let rt = MouseRuntime::with_backend(
+        backend,
+        RuntimeConfig {
+            enable_overlay: false,
+            enable_hotkey: false,
+            enable_human_monitor: false,
+            disable_lean_kernel: true,
+            ..Default::default()
+        },
+    );
+
+    let msg = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "screenshot",
+            "arguments": {
+                "agent_id": "a",
+                "window_id": id.canonical(),
+                "target": "client"
+            }
+        }
+    });
+    let masked = handle_jsonrpc_message(&rt, &msg).unwrap();
+    let meta = parse_tool_json(&masked);
+    assert_eq!(meta["redaction"]["source"], "fixture_password");
+    assert_eq!(meta["redaction"]["masked_regions"], 1);
+    assert_eq!(masked["result"]["content"].as_array().unwrap().len(), 2);
+
+    rt.backend().fail_scan.store(true, Ordering::SeqCst);
+    let withheld = handle_jsonrpc_message(&rt, &msg).unwrap();
+    let withheld_meta = parse_tool_json(&withheld);
+    assert_eq!(withheld["result"]["content"].as_array().unwrap().len(), 1);
+    assert!(withheld_meta["redaction"].is_null());
+    assert_eq!(withheld_meta["status"]["status"], "unavailable");
+    assert!(withheld_meta["status"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("detector unavailable"));
+}

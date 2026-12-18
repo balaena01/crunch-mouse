@@ -409,6 +409,7 @@ pub fn finalize_capture_with_prev(
                 mime_type: options.format.mime_type().to_string(),
                 pixel_digest: Some(digest),
                 diff,
+                redaction: None,
             }
         }
         Err(reason) => CaptureResult::failed(CaptureStatus::Unavailable {

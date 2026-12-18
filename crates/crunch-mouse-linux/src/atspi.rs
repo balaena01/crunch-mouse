@@ -1,10 +1,11 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crunch_mouse_core::{
     AllowedOp, BackendCapabilities, BackendKind, CoreError, ElementAction, EngineState,
     ExecutionOutcome, InputAction, InputBackend, RectI32, SideEffectReport, UiElementNode,
     UiTreeSnapshot, VerificationStatus, WindowInfo,
 };
+use crunch_mouse_runtime::SecureFieldScan;
 use zbus::blocking::connection::Builder as ConnectionBuilder;
 use zbus::blocking::{Connection, Proxy};
 use zbus::zvariant::OwnedObjectPath;
@@ -442,6 +443,92 @@ impl AtSpi2Backend {
             .call::<_, _, String>("GetRoleName", &())
             .unwrap_or_default();
         role_id == 0 || is_password_role(role_id, &role_name)
+    }
+
+    /// Bounding rectangles of every `password text` (`ATSPI_ROLE_PASSWORD_TEXT`) control under
+    /// `window`, in desktop screen pixels. Returns `Unsupported` when no AT-SPI2 bus is reachable
+    /// (for example headless or `NO_AT_BRIDGE=1`), and fails closed (`Failed`) when a bus is
+    /// reachable but the window tree cannot be checked within `budget`.
+    pub fn secure_field_regions(window: &WindowInfo, budget: Duration) -> SecureFieldScan {
+        let Ok(conn) = Self::connect_a11y_bus() else {
+            return SecureFieldScan::Unsupported;
+        };
+        match Self::scan_secure_fields(&conn, window, Instant::now() + budget) {
+            Ok(regions) => SecureFieldScan::Complete {
+                source: "atspi_password_text",
+                regions,
+            },
+            Err(reason) => SecureFieldScan::failed(reason),
+        }
+    }
+
+    fn scan_secure_fields(
+        conn: &Connection,
+        window: &WindowInfo,
+        deadline: Instant,
+    ) -> Result<Vec<RectI32>, String> {
+        const MAX_NODES: usize = 20_000;
+        const MAX_DEPTH: usize = 128;
+        if Instant::now() >= deadline {
+            return Err("AT-SPI2 scan timed out".into());
+        }
+        let (root_bus, root_path) = Self::find_window_root(conn, window)
+            .map_err(|_| "window not found in AT-SPI2".to_string())?;
+        let mut stack: Vec<(String, String, usize)> =
+            vec![(root_bus.clone(), root_path.to_string(), 0)];
+        let mut visited = 0usize;
+        let mut regions = Vec::new();
+        while let Some((bus, path, depth)) = stack.pop() {
+            visited += 1;
+            if visited > MAX_NODES {
+                return Err(format!("more than {MAX_NODES} elements"));
+            }
+            if Instant::now() >= deadline {
+                return Err("AT-SPI2 scan timed out".into());
+            }
+            let acc = Proxy::new(conn, bus.as_str(), path.as_str(), "org.a11y.atspi.Accessible")
+                .map_err(|_| "AT-SPI2 accessible proxy failed".to_string())?;
+            let role_id: u32 = acc
+                .call("GetRole", &())
+                .map_err(|_| "element role unreadable".to_string())?;
+            let role_name: String = acc
+                .call("GetRoleName", &())
+                .map_err(|_| "element role name unreadable".to_string())?;
+            if is_password_role(role_id, &role_name) {
+                let (x, y, w, h): (i32, i32, i32, i32) = Proxy::new(
+                    conn,
+                    bus.as_str(),
+                    path.as_str(),
+                    "org.a11y.atspi.Component",
+                )
+                .and_then(|p| p.call("GetExtents", &(ATSPI_COORD_TYPE_SCREEN)))
+                .map_err(|_| "secure field without bounds".to_string())?;
+                if w <= 0 || h <= 0 {
+                    return Err("secure field without bounds".into());
+                }
+                let right = x
+                    .checked_add(w)
+                    .ok_or_else(|| "secure field bounds overflow".to_string())?;
+                let bottom = y
+                    .checked_add(h)
+                    .ok_or_else(|| "secure field bounds overflow".to_string())?;
+                regions.push(RectI32::new(x, y, right, bottom));
+                continue;
+            }
+            let raw_children: Vec<AtSpiRef> = acc
+                .call("GetChildren", &())
+                .map_err(|_| "AT-SPI2 GetChildren failed".to_string())?;
+            if !raw_children.is_empty() && depth >= MAX_DEPTH {
+                return Err(format!("tree deeper than {MAX_DEPTH}"));
+            }
+            for (cbus, cpath) in raw_children {
+                if cbus != root_bus {
+                    continue;
+                }
+                stack.push((cbus, cpath.to_string(), depth + 1));
+            }
+        }
+        Ok(regions)
     }
 
     /// Best-effort scan to detect password fields inside `window` for automatic redaction (FR-029).

@@ -5,8 +5,8 @@ use crunch_mouse_core::{
     OperationMode, RectI32, WindowId, WindowInfo,
 };
 use crunch_mouse_macos::{
-    has_gui_window_server_session, MacAxBackend, MacosBackend, MacosRuntime, PlatformBackend,
-    RuntimeConfig,
+    has_gui_window_server_session, MacAxBackend, MacPidKeyboardBackend, MacosBackend, MacosRuntime,
+    PlatformBackend, RuntimeConfig,
 };
 use crunch_mouse_runtime::CaptureOptions;
 
@@ -95,5 +95,21 @@ fn mac_ax_backend_rejects_physical_click_in_strict_isolated() {
         )
         .unwrap_err();
     assert!(matches!(err, CoreError::NoCompatibleBackend { .. }));
-    assert_eq!(MacosBackend::new().platform_name(), "macos");
+    let backend = MacosBackend::new();
+    assert_eq!(backend.platform_name(), "macos");
+    assert!(backend.supports_secure_field_scan());
+
+    let pid_backend = MacPidKeyboardBackend::from_env();
+    assert_eq!(pid_backend.kind(), BackendKind::QuartzPostToPid);
+    let click_err = pid_backend
+        .execute(
+            &win,
+            &InputAction::Click {
+                x: 20,
+                y: 20,
+                button: MouseButton::Left,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(click_err, CoreError::NoCompatibleBackend { .. }));
 }

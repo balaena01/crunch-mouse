@@ -1,17 +1,20 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crunch_mouse_core::{
     AllowedOp, BackendCapabilities, BackendKind, CoreError, ElementAction, EngineState,
     ExecutionOutcome, InputAction, InputBackend, RectI32, SideEffectReport, UiElementNode,
     UiTreeSnapshot, VerificationStatus, WindowInfo,
 };
-use windows::core::{Interface, BSTR};
+use crunch_mouse_runtime::SecureFieldScan;
+use windows::core::{Interface, BSTR, VARIANT};
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
+    AutomationElementMode_None, CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2,
+    IUIAutomationElement, TreeScope_Subtree, UIA_BoundingRectanglePropertyId,
+    UIA_IsPasswordPropertyId,
     IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationScrollPattern,
     IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
     IUIAutomationValuePattern, ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement,
@@ -75,6 +78,13 @@ impl UiAutomationBackend {
     }
 
     fn create_uia() -> Result<(ComGuard, IUIAutomation), CoreError> {
+        Self::create_uia_bounded(2_000, 3_000)
+    }
+
+    fn create_uia_bounded(
+        connection_ms: u32,
+        transaction_ms: u32,
+    ) -> Result<(ComGuard, IUIAutomation), CoreError> {
         let guard = ComGuard::init()?;
         // Prefer CUIAutomation8 so we can bound connection & transaction timeouts via IUIAutomation2,
         // preventing indefinite hangs on headless Windows Server CI or stalled target windows.
@@ -87,11 +97,51 @@ impl UiAutomationBackend {
                 })?;
         if let Ok(uia2) = uia.cast::<IUIAutomation2>() {
             unsafe {
-                let _ = uia2.SetConnectionTimeout(2_000);
-                let _ = uia2.SetTransactionTimeout(3_000);
+                let _ = uia2.SetConnectionTimeout(connection_ms);
+                let _ = uia2.SetTransactionTimeout(transaction_ms);
             }
         }
         Ok((guard, uia))
+    }
+
+    /// Bounding rectangles of every `IsPassword == true` element under `window`, in physical
+    /// desktop pixels. One provider-side `FindAllBuildCache` call with only the bounding
+    /// rectangle cached keeps this cheap; values are never requested.
+    pub fn secure_field_regions(window: &WindowInfo, budget: Duration) -> SecureFieldScan {
+        let ms = u32::try_from(budget.as_millis()).unwrap_or(u32::MAX).clamp(100, 5_000);
+        // CUIAutomation (v1) cannot bound a stalled provider. Require the v8 timeouts.
+        let Ok((_guard, uia)) = Self::create_uia_bounded(ms, ms) else {
+            return SecureFieldScan::failed("UI Automation unavailable");
+        };
+        if uia.cast::<IUIAutomation2>().is_err() {
+            return SecureFieldScan::failed("UI Automation timeouts unavailable");
+        }
+        let scan = || -> windows::core::Result<Vec<RectI32>> {
+            let root = unsafe { uia.ElementFromHandle(u64_to_hwnd(window.hwnd)) }?;
+            let condition = unsafe {
+                uia.CreatePropertyCondition(UIA_IsPasswordPropertyId, &VARIANT::from(true))
+            }?;
+            let cache = unsafe { uia.CreateCacheRequest() }?;
+            unsafe {
+                cache.AddProperty(UIA_BoundingRectanglePropertyId)?;
+                cache.SetAutomationElementMode(AutomationElementMode_None)?;
+            }
+            let found = unsafe { root.FindAllBuildCache(TreeScope_Subtree, &condition, &cache) }?;
+            let count = unsafe { found.Length() }?;
+            let mut regions = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+            for i in 0..count {
+                let r = unsafe { found.GetElement(i)?.CachedBoundingRectangle() }?;
+                regions.push(RectI32::new(r.left, r.top, r.right, r.bottom));
+            }
+            Ok(regions)
+        };
+        match scan() {
+            Ok(regions) => SecureFieldScan::Complete {
+                source: "uia_is_password",
+                regions,
+            },
+            Err(e) => SecureFieldScan::failed(format!("UI Automation 0x{:08X}", e.code().0)),
+        }
     }
 
     /// Captures a structured UI Automation tree for `window` without stealing focus (FR-011).

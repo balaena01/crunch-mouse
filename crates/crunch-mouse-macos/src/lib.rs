@@ -1,3 +1,4 @@
+pub mod event_filter;
 pub mod model;
 pub mod protocol;
 
@@ -13,11 +14,15 @@ pub mod backend;
 #[cfg(target_os = "macos")]
 pub mod capture;
 #[cfg(target_os = "macos")]
+mod event_tap;
+#[cfg(target_os = "macos")]
 pub(crate) mod ffi;
 #[cfg(target_os = "macos")]
 pub mod hotkey;
 #[cfg(target_os = "macos")]
 pub mod overlay;
+#[cfg(target_os = "macos")]
+pub mod pid_input;
 #[cfg(target_os = "macos")]
 pub mod window;
 
@@ -54,6 +59,8 @@ pub use ffi::has_gui_window_server_session;
 pub use hotkey::{run_macos_hotkey_helper, MacosHotkeyManager};
 #[cfg(target_os = "macos")]
 pub use overlay::{run_macos_overlay_helper, MacosOverlayManager};
+#[cfg(target_os = "macos")]
+pub use pid_input::MacPidKeyboardBackend;
 #[cfg(target_os = "macos")]
 pub use window::{
     discover_owned_dialogs, enumerate_windows, get_frontmost_window_id, get_physical_cursor_pos,

@@ -11,7 +11,7 @@ use crunch_mouse_core::{
 pub use crunch_mouse_runtime::{ConfigurableBackend, MouseRuntime, RuntimeConfig};
 use crunch_mouse_runtime::{
     CaptureOptions, HotkeyConfig, HotkeyHost, OverlayHost, PlatformBackend, PlatformCapabilities,
-    SideEffectProbe,
+    SecureFieldScan, SideEffectProbe,
 };
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
@@ -196,6 +196,14 @@ impl PlatformBackend for Win32Backend {
 
     fn is_password_element(&self, window: &WindowInfo, element_id: &str) -> bool {
         UiAutomationBackend::is_password_element(window, element_id)
+    }
+
+    fn supports_secure_field_scan(&self) -> bool {
+        true
+    }
+
+    fn secure_field_regions(&self, window: &WindowInfo, budget: Duration) -> SecureFieldScan {
+        UiAutomationBackend::secure_field_regions(window, budget)
     }
 
     fn compute_ui_tree_digest(&self, window: &WindowInfo) -> Option<u64> {

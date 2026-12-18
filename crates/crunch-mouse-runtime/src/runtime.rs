@@ -29,6 +29,7 @@ use crate::order::Order;
 use crate::platform::{
     HotkeyConfig, HotkeyHost, OverlayHost, OverlayStats, PlatformBackend, PlatformCapabilities,
 };
+use crate::redaction::{RedactionGate, RedactionOutcome, SecureFieldScan, SECURE_SCAN_BUDGET};
 use crate::verify::{tree_identity, unique_element, BeforeAction, TreeStamp};
 use crate::{ActionExpectation, ActionOptions, DeliveryOptions, FrameRequest, FrameTransfer};
 
@@ -1672,7 +1673,7 @@ impl<B: PlatformBackend> MouseRuntime<B> {
                 delivery.since_snapshot_id = None;
             }
         }
-        let request = FrameRequest::new(agent_id, cursor_id, &target, generation, delivery);
+        let mut request = FrameRequest::new(agent_id, cursor_id, &target, generation, delivery);
         if window_id.is_some_and(|wid| self.backend.observation_only(wid)) {
             return Err(CoreError::PermissionDenied {
                 agent_id: agent_id.into(),
@@ -1689,19 +1690,39 @@ impl<B: PlatformBackend> MouseRuntime<B> {
             _ => None,
         };
         let mut cdp = false;
-        let mut res = if let Some(win) = live.as_ref() {
-            if win.minimized && !is_desktop {
-                return Ok((
-                    CaptureResult::failed(CaptureStatus::Minimized),
-                    FrameTransfer::Unavailable,
-                ));
+        if live.as_ref().is_some_and(|w| w.minimized) && !is_desktop {
+            return Ok((
+                CaptureResult::failed(CaptureStatus::Minimized),
+                FrameTransfer::Unavailable,
+            ));
+        }
+        let can_use_cdp = match live.as_ref() {
+            Some(win) => {
+                matches!(
+                    target,
+                    CaptureTarget::Window | CaptureTarget::Client | CaptureTarget::SubRect { .. }
+                ) && !options.force_print_window
+                    && self.cdp_backend.resolve_endpoint(win)?.is_some()
             }
-            let can_use_cdp = matches!(
-                target,
-                CaptureTarget::Window | CaptureTarget::Client | CaptureTarget::SubRect { .. }
-            ) && !options.force_print_window
-                && self.cdp_backend.resolve_endpoint(win)?.is_some();
-            if can_use_cdp {
+            None => false,
+        };
+        // Window images pass a secure-field gate. CDP answers it from the page DOM; native
+        // captures run the platform detector next to the capture so the costs overlap.
+        let native_scan = live.as_ref().filter(|_| {
+            !is_desktop && !can_use_cdp && self.backend.supports_secure_field_scan()
+        });
+        let gate = (!is_desktop && (can_use_cdp || native_scan.is_some()))
+            .then(|| RedactionGate::new(SECURE_SCAN_BUDGET));
+        if let Some(gate) = &gate {
+            request = request.with_redaction(Arc::clone(gate));
+        }
+        let mut capture = || -> Result<CaptureResult, CoreError> {
+            let Some(win) = live.as_ref() else {
+                return Ok(self
+                    .backend
+                    .capture_for_delivery(None, &target, &options, &request));
+            };
+            Ok(if can_use_cdp {
                 let result = self
                     .cdp_backend
                     .capture_for_delivery(win, &target, &options, &request)?;
@@ -1741,11 +1762,46 @@ impl<B: PlatformBackend> MouseRuntime<B> {
             } else {
                 self.backend
                     .capture_for_delivery(Some(win), &target, &options, &request)
-            }
-        } else {
-            self.backend
-                .capture_for_delivery(None, &target, &options, &request)
+            })
         };
+        let mut res = std::thread::scope(|scope| {
+            if let (Some(gate), Some(win)) = (gate.as_ref(), native_scan) {
+                let backend = &self.backend;
+                scope.spawn(move || {
+                    let scan = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        backend.secure_field_regions(win, SECURE_SCAN_BUDGET)
+                    }))
+                    .unwrap_or_else(|_| SecureFieldScan::failed("detector panicked"));
+                    gate.publish(scan);
+                });
+            }
+            let result = capture();
+            if let Some(gate) = &gate {
+                // A capture that never reached the renderer must not leave the gate open.
+                gate.publish(SecureFieldScan::failed("capture finished first"));
+            }
+            result
+        })?;
+        if gate.is_some() && matches!(res.status, CaptureStatus::Captured { .. }) {
+            match request.redaction_outcome() {
+                Some(RedactionOutcome::Masked(report)) => res.redaction = Some(report.clone()),
+                Some(RedactionOutcome::Unchecked) => {}
+                Some(RedactionOutcome::Withheld(reason)) => {
+                    res = CaptureResult::failed(CaptureStatus::Unavailable {
+                        reason: reason.clone(),
+                    });
+                }
+                None => {
+                    // The backend released pixels without consulting the gate.
+                    if let Some(win) = live.as_ref() {
+                        self.invalidate_capture_session(win.window_id);
+                    }
+                    res = CaptureResult::failed(CaptureStatus::Unavailable {
+                        reason: crate::redaction::withheld_reason("capture path skipped masking"),
+                    });
+                }
+            }
+        }
         validate()?;
         if let Some(win) = live.as_ref().filter(|_| !is_desktop) {
             if matches!(res.status, CaptureStatus::Captured { .. }) {
@@ -2529,6 +2585,7 @@ impl<B: PlatformBackend> MouseRuntime<B> {
             matches!(
                 kind,
                 crunch_mouse_core::BackendKind::MacAx
+                    | crunch_mouse_core::BackendKind::QuartzPostToPid
                     | crunch_mouse_core::BackendKind::AtSpi2
                     | crunch_mouse_core::BackendKind::Win32Message
                     | crunch_mouse_core::BackendKind::UiAutomation

@@ -28,6 +28,9 @@ pub enum BackendKind {
     // macOS backends
     MacAx,
     QuartzEvent,
+    /// Keyboard events delivered to one process with `CGEventPostToPid`. Never moves the
+    /// pointer, never activates the app, and never merges the human's held modifiers.
+    QuartzPostToPid,
 }
 
 impl BackendKind {
@@ -47,6 +50,7 @@ impl BackendKind {
                 | Self::AppAdapter
                 | Self::AtSpi2
                 | Self::MacAx
+                | Self::QuartzPostToPid
                 | Self::VirtualDisplayInput
         )
     }
@@ -456,6 +460,7 @@ impl BackendSelector {
                 BackendKind::AppAdapter => 2,
                 BackendKind::Win32Message
                 | BackendKind::X11SendEvent
+                | BackendKind::QuartzPostToPid
                 | BackendKind::VirtualDisplayInput => 3,
                 BackendKind::SendInput | BackendKind::WaylandEi | BackendKind::QuartzEvent => 99,
             },
@@ -463,7 +468,9 @@ impl BackendSelector {
                 BackendKind::AppAdapter => 0,
                 BackendKind::Cdp => 1,
                 BackendKind::VirtualDisplayInput => 2,
-                BackendKind::Win32Message | BackendKind::X11SendEvent => 3,
+                BackendKind::Win32Message
+                | BackendKind::X11SendEvent
+                | BackendKind::QuartzPostToPid => 3,
                 BackendKind::UiAutomation | BackendKind::AtSpi2 | BackendKind::MacAx => 4,
                 BackendKind::SendInput | BackendKind::WaylandEi | BackendKind::QuartzEvent => 99,
             },

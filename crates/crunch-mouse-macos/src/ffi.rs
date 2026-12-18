@@ -17,6 +17,8 @@ pub type CFTypeID = usize;
 pub type CFStringEncoding = u32;
 pub type CFNumberType = isize;
 pub type CFRunLoopRef = *mut c_void;
+pub type CFRunLoopSourceRef = CFTypeRef;
+pub type CFMachPortRef = CFTypeRef;
 
 pub type CGWindowID = u32;
 pub type CGWindowListOption = u32;
@@ -27,6 +29,11 @@ pub type CGEventType = u32;
 pub type CGColorSpaceRef = *mut c_void;
 pub type CGContextRef = *mut c_void;
 pub type CGImageRef = *mut c_void;
+pub type CGEventRef = CFTypeRef;
+pub type CGEventSourceRef = CFTypeRef;
+pub type CGEventTapProxy = *mut c_void;
+pub type CGEventTapCallBack =
+    unsafe extern "C" fn(CGEventTapProxy, CGEventType, CGEventRef, *mut c_void) -> CGEventRef;
 
 pub type AXUIElementRef = CFTypeRef;
 pub type AXValueRef = CFTypeRef;
@@ -56,12 +63,22 @@ pub const K_CG_NULL_WINDOW_ID: CGWindowID = 0;
 pub const K_CG_ERROR_SUCCESS: CGError = 0;
 pub const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION: CGEventSourceStateID = 0;
 pub const K_CG_ANY_INPUT_EVENT_TYPE: CGEventType = !0u32;
+/// `kCGEventSourceStatePrivate`: a source whose modifier state is not shared with the hardware.
+pub const K_CG_EVENT_SOURCE_STATE_PRIVATE: CGEventSourceStateID = -1;
+/// `kCGSessionEventTap`, `kCGHeadInsertEventTap`, `kCGEventTapOptionListenOnly`.
+pub const K_CG_SESSION_EVENT_TAP: u32 = 1;
+pub const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
+pub const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
 /// `kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast` -> `[R, G, B, A]` byte order.
 pub const K_CG_BITMAP_RGBA_PREMULTIPLIED: u32 = (4u32 << 12) | 1u32;
 
 pub const K_AX_ERROR_SUCCESS: AXError = 0;
+pub const K_AX_ERROR_INVALID_UI_ELEMENT: AXError = -25202;
+pub const K_AX_ERROR_ATTRIBUTE_UNSUPPORTED: AXError = -25205;
+pub const K_AX_ERROR_NO_VALUE: AXError = -25212;
 pub const K_AX_VALUE_TYPE_CGPOINT: AXValueType = 1;
 pub const K_AX_VALUE_TYPE_CGSIZE: AXValueType = 2;
+pub const K_AX_VALUE_TYPE_AXERROR: AXValueType = 5;
 
 /// Carbon `kEventClassKeyboard` (`'keyb'`), `kEventHotKeyPressed` (`5`), and parameter tags.
 pub const K_EVENT_CLASS_KEYBOARD: u32 = u32::from_be_bytes(*b"keyb");
@@ -143,8 +160,35 @@ impl Default for ProcBsdInfo {
     }
 }
 
+/// `CFArrayCallBacks`. Only its address is used (`kCFTypeArrayCallBacks`).
+#[repr(C)]
+#[allow(dead_code)]
+pub struct CFArrayCallBacks {
+    version: CFIndex,
+    retain: *const c_void,
+    release: *const c_void,
+    copy_description: *const c_void,
+    equal: *const c_void,
+}
+
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
+    pub static kCFTypeArrayCallBacks: CFArrayCallBacks;
+    pub static kCFRunLoopCommonModes: CFStringRef;
+    pub fn CFArrayCreate(
+        allocator: CFAllocatorRef,
+        values: *const *const c_void,
+        num_values: CFIndex,
+        callbacks: *const CFArrayCallBacks,
+    ) -> CFArrayRef;
+    pub fn CFMachPortCreateRunLoopSource(
+        allocator: CFAllocatorRef,
+        port: CFMachPortRef,
+        order: CFIndex,
+    ) -> CFRunLoopSourceRef;
+    pub fn CFRunLoopGetCurrent() -> CFRunLoopRef;
+    pub fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+    pub fn CFRunLoopRun();
     pub fn CFRelease(cf: CFTypeRef);
     pub fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
     pub fn CFArrayGetCount(the_array: CFArrayRef) -> CFIndex;
@@ -205,6 +249,31 @@ extern "C" {
         event_type: CGEventType,
     ) -> f64;
     pub fn CGEventCreate(source: *const c_void) -> CFTypeRef;
+    pub fn CGEventTapCreate(
+        tap: u32,
+        place: u32,
+        options: u32,
+        events_of_interest: u64,
+        callback: CGEventTapCallBack,
+        user_info: *mut c_void,
+    ) -> CFMachPortRef;
+    pub fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+    pub fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+    pub fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+    pub fn CGEventGetFlags(event: CGEventRef) -> u64;
+    pub fn CGEventSetFlags(event: CGEventRef, flags: u64);
+    pub fn CGEventSourceCreate(state_id: CGEventSourceStateID) -> CGEventSourceRef;
+    pub fn CGEventCreateKeyboardEvent(
+        source: CGEventSourceRef,
+        virtual_key: u16,
+        key_down: bool,
+    ) -> CGEventRef;
+    pub fn CGEventKeyboardSetUnicodeString(
+        event: CGEventRef,
+        string_length: usize,
+        unicode_string: *const u16,
+    );
+    pub fn CGEventPostToPid(pid: i32, event: CGEventRef);
     pub fn CGEventGetLocation(event: CFTypeRef) -> CGPoint;
     pub fn CGColorSpaceCreateDeviceRGB() -> CGColorSpaceRef;
     pub fn CGColorSpaceRelease(space: CGColorSpaceRef);
@@ -295,6 +364,14 @@ extern "C" {
     ) -> AXError;
     pub fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXError;
     pub fn AXUIElementGetTypeID() -> CFTypeID;
+    pub fn AXUIElementCopyMultipleAttributeValues(
+        element: AXUIElementRef,
+        attributes: CFArrayRef,
+        options: u32,
+        values: *mut CFArrayRef,
+    ) -> AXError;
+    pub fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout_seconds: f32)
+        -> AXError;
     pub fn AXValueGetTypeID() -> CFTypeID;
     pub fn AXValueGetValue(
         value: AXValueRef,
@@ -304,6 +381,7 @@ extern "C" {
 }
 
 extern "C" {
+    pub fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     pub fn proc_pidinfo(
         pid: c_int,
         flavor: c_int,
@@ -349,6 +427,41 @@ pub fn cf_string(s: &str) -> Option<CfOwned> {
         )
     };
     CfOwned::from_owned(raw)
+}
+
+/// Immutable `CFArray` of `CFString`s (retained by the array).
+pub fn cf_string_array(items: &[&str]) -> Option<CfOwned> {
+    let owned = items
+        .iter()
+        .copied()
+        .map(cf_string)
+        .collect::<Option<Vec<_>>>()?;
+    let ptrs: Vec<*const c_void> = owned.iter().map(CfOwned::as_ptr).collect();
+    CfOwned::from_owned(unsafe {
+        CFArrayCreate(
+            ptr::null(),
+            ptrs.as_ptr(),
+            ptrs.len() as CFIndex,
+            ptr::addr_of!(kCFTypeArrayCallBacks),
+        )
+    })
+}
+
+/// `RTLD_DEFAULT` lookup of an optional system symbol (absent on older macOS releases).
+pub fn optional_symbol(name: &CStr) -> *mut c_void {
+    const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
+    unsafe { dlsym(RTLD_DEFAULT, name.as_ptr()) }
+}
+
+/// Input Monitoring (`CGPreflightListenEventAccess`, macOS 10.15+) without ever prompting.
+/// Before 10.15 keyboard taps need Accessibility trust instead.
+pub fn listen_event_access_granted() -> bool {
+    let sym = optional_symbol(c"CGPreflightListenEventAccess");
+    if sym.is_null() {
+        return unsafe { AXIsProcessTrusted() != 0 };
+    }
+    let preflight = unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> bool>(sym) };
+    unsafe { preflight() }
 }
 
 pub fn cf_string_to_rust(cf_str: CFStringRef) -> Option<String> {
