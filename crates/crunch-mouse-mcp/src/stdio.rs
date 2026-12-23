@@ -225,11 +225,13 @@ impl QueuedJob {
     }
 }
 
+type RunningJob = (u64, Option<Lane>, Option<(String, WindowId)>);
+
 #[derive(Default)]
 struct Queue {
     next_job_id: u64,
     pending: VecDeque<QueuedJob>,
-    running: Vec<(u64, Option<Lane>, Option<(String, WindowId)>)>,
+    running: Vec<RunningJob>,
     latest_acquire: HashMap<(String, WindowId), AcquireSlot>,
     disconnected: bool,
 }
@@ -668,29 +670,30 @@ pub fn serve_stdio_responsive<B: PlatformBackend, R: BufRead, W: Write + Send>(
                         }
                     };
 
-                    let (reply, acquired_gen) = if job
-                        .lane
-                        .as_ref()
-                        .is_some_and(|l| l.interrupted(runtime))
-                        || resolved_owner_gen.is_err()
-                    {
-                        (
+                    let (reply, acquired_gen) = match resolved_owner_gen {
+                        Ok(owner_gen)
+                            if !job
+                                .lane
+                                .as_ref()
+                                .is_some_and(|l| l.interrupted(runtime)) =>
+                        {
+                            let queued_ctx =
+                                job.lane.as_ref().and_then(|l| l.generation).map(|gen| {
+                                    QueuedContext {
+                                        generation: gen,
+                                        owner_gen,
+                                    }
+                                });
+                            handle_queued_message_with_context(runtime, &job.request, queued_ctx)
+                        }
+                        _ => (
                             Some(jsonrpc_error(
                                 job.request["id"].clone(),
                                 -32001,
                                 "Interrupted in queue. Not sent. / 待機中に中断したため送信しませんでした。",
                             )),
                             None,
-                        )
-                    } else {
-                        let owner_gen = resolved_owner_gen.unwrap();
-                        let queued_ctx = job.lane.as_ref().and_then(|l| l.generation).map(|gen| {
-                            QueuedContext {
-                                generation: gen,
-                                owner_gen,
-                            }
-                        });
-                        handle_queued_message_with_context(runtime, &job.request, queued_ctx)
+                        ),
                     };
 
                     guard.set_acquired_gen(acquired_gen);
