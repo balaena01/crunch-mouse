@@ -702,8 +702,12 @@ fn mcp_compact_list_windows_grid_screenshot_smooth_move_and_click_wait() {
             "params": {"name": "screenshot", "arguments": {"agent_id": "grid-agent", "cursor_id": cur_id, "window_id": wid_str, "target": "client", "grid": true, "grid_step": 100}}
         }),
     );
-    let plain_b64 = shot_plain["result"]["content"][1]["data"].as_str().unwrap();
-    let grid_b64 = shot_grid["result"]["content"][1]["data"].as_str().unwrap();
+    let plain_b64 = shot_plain["result"]["content"][1]["data"]
+        .as_str()
+        .unwrap_or_else(|| panic!("shot_plain missing image data: {shot_plain}"));
+    let grid_b64 = shot_grid["result"]["content"][1]["data"]
+        .as_str()
+        .unwrap_or_else(|| panic!("shot_grid missing image data: {shot_grid}"));
     assert_ne!(
         plain_b64, grid_b64,
         "grid=true screenshot must annotate the image buffer with coordinate lines/labels"
@@ -807,6 +811,7 @@ fn mcp_get_ui_tree_compact_default_and_full_tree_mode() {
 
 #[test]
 fn mcp_wait_until_text_appears_and_disappears_on_real_win32_window() {
+    let _serial = serialize_mcp_e2e_test();
     let app =
         TestWin32App::spawn("crunch-mouse WaitUntil E2E", 160, 160, 420, 320).expect("spawn app");
     let runtime = Win32Runtime::new(RuntimeConfig {
