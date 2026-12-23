@@ -1,19 +1,59 @@
 //! Responsive stdio for the CLI. The synchronous embedding API remains available.
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, Read, Write};
-use std::sync::{mpsc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 
 use crunch_mouse_core::WindowId;
-use crunch_mouse_runtime::{MouseRuntime, PlatformBackend};
-use serde_json::Value;
+use crunch_mouse_runtime::{
+    MouseRuntime, OwnerGenCheck, PlatformBackend, QueuedContext, MAX_CONCURRENT_WAITS,
+};
+use serde_json::{json, Value};
 
-use crate::server::{handle_jsonrpc_message, handle_queued_message, jsonrpc_error};
+use crate::server::{handle_jsonrpc_message, handle_queued_message_with_context, jsonrpc_error};
 
 const PENDING_LIMIT: usize = 16;
 // Four independent agents can slide at once (FR-002). This does not limit cursor count.
 const WORKER_COUNT: usize = 4;
 const MAX_LINE: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcquireSlotState {
+    Pending,
+    Acquired(u64),
+    Failed,
+}
+
+type AcquireSlot = Arc<Mutex<AcquireSlotState>>;
+
+#[derive(Clone)]
+enum OwnerGenExpectation {
+    Fixed(u64),
+    FromAcquire(AcquireSlot),
+    Unowned,
+    #[allow(dead_code)]
+    Unchecked,
+}
+
+#[derive(Clone)]
+struct JobOwnershipMeta {
+    publishes: Option<(String, WindowId, AcquireSlot)>,
+    #[allow(dead_code)]
+    clears: Option<(String, WindowId)>,
+    expects: OwnerGenExpectation,
+    wait_key: Option<(String, WindowId)>,
+}
+
+impl Default for JobOwnershipMeta {
+    fn default() -> Self {
+        Self {
+            publishes: None,
+            clears: None,
+            expects: OwnerGenExpectation::Unchecked,
+            wait_key: None,
+        }
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct Lane {
@@ -21,10 +61,29 @@ struct Lane {
     window: Option<WindowId>,
     cursor: Option<String>,
     waiting: bool,
+    wait_until: bool,
     releasing: bool,
     agent_wide: bool,
     control: bool,
     generation: Option<(u64, u64)>,
+}
+
+fn is_read_only_barrier(request: &Value) -> bool {
+    let Some(tool) = request.pointer("/params/name").and_then(Value::as_str) else {
+        return false;
+    };
+    matches!(
+        tool,
+        "get_state"
+            | "list_windows"
+            | "get_kernel_status"
+            | "get_events"
+            | "get_audit_log"
+            | "get_locks"
+            | "list_adapters"
+            | "list_dialogs"
+            | "get_capabilities"
+    )
 }
 
 impl Lane {
@@ -41,6 +100,7 @@ impl Lane {
                 window: None,
                 cursor: None,
                 waiting: false,
+                wait_until: false,
                 releasing: false,
                 agent_wide: true,
                 control: true,
@@ -52,6 +112,7 @@ impl Lane {
                 tool,
                 "screenshot"
                     | "get_ui_tree"
+                    | "wait_until"
                     | "acquire_window"
                     | "acquire_resource"
                     | "release_resource"
@@ -83,6 +144,7 @@ impl Lane {
             window,
             cursor: args["cursor_id"].as_str().map(str::to_owned),
             waiting: tool == "acquire_resource",
+            wait_until: tool == "wait_until",
             releasing: matches!(
                 tool,
                 "release_resource" | "release_window" | "unassign_window"
@@ -114,6 +176,14 @@ impl Lane {
                 if a.control || b.control || (a.waiting && b.waiting) {
                     return true;
                 }
+                // `wait_until` never blocks release/unassign (same or different agent),
+                // and never blocks another `wait_until` in the Lane layer.
+                if (a.wait_until && b.releasing)
+                    || (b.wait_until && a.releasing)
+                    || (a.wait_until && b.wait_until)
+                {
+                    return false;
+                }
                 if a.agent != b.agent && ((a.waiting && b.releasing) || (b.waiting && a.releasing))
                 {
                     return false;
@@ -127,45 +197,339 @@ impl Lane {
     }
 }
 
+struct QueuedJob {
+    lane: Option<Lane>,
+    meta: JobOwnershipMeta,
+    request: Value,
+    read_only_barrier: bool,
+}
+
+impl QueuedJob {
+    fn from_lane_and_request(lane: Option<Lane>, meta: JobOwnershipMeta, request: Value) -> Self {
+        let read_only_barrier = lane.is_none() && is_read_only_barrier(&request);
+        Self {
+            lane,
+            meta,
+            request,
+            read_only_barrier,
+        }
+    }
+
+    /// Must only be called under `Queue` lock (`queue -> AcquireSlot`).
+    fn is_pending_acquire(&self) -> bool {
+        matches!(
+            &self.meta.expects,
+            OwnerGenExpectation::FromAcquire(slot)
+                if *slot.lock().unwrap() == AcquireSlotState::Pending
+        )
+    }
+}
+
 #[derive(Default)]
 struct Queue {
-    pending: VecDeque<(Option<Lane>, Value)>,
-    running: Vec<Option<Lane>>,
+    next_job_id: u64,
+    pending: VecDeque<QueuedJob>,
+    running: Vec<(u64, Option<Lane>, Option<(String, WindowId)>)>,
+    latest_acquire: HashMap<(String, WindowId), AcquireSlot>,
     disconnected: bool,
 }
 
+/// Single finalization helper for acquire slots on every exit path.
+/// Lock order: `queue (shared.0) -> AcquireSlot`.
+fn finalize_acquire_slot(queue: &mut Queue, meta: &JobOwnershipMeta, outcome: AcquireSlotState) {
+    if let Some((ref agent, wid, ref slot)) = meta.publishes {
+        {
+            let mut st = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if *st == AcquireSlotState::Pending {
+                *st = outcome;
+            }
+        }
+        let key = (agent.clone(), wid);
+        if queue
+            .latest_acquire
+            .get(&key)
+            .is_some_and(|cur| Arc::ptr_eq(cur, slot))
+        {
+            queue.latest_acquire.remove(&key);
+        }
+    }
+}
+
+fn parse_wait_key(request: &Value) -> Option<(String, WindowId)> {
+    if request.pointer("/params/name").and_then(Value::as_str) != Some("wait_until") {
+        return None;
+    }
+    let args = request.pointer("/params/arguments")?;
+    let agent = args["agent_id"].as_str().filter(|s| !s.trim().is_empty())?;
+    let wid: WindowId = args["window_id"].as_str()?.parse().ok()?;
+    Some((agent.to_string(), wid))
+}
+
+/// Builds `JobOwnershipMeta` under `Queue` lock (`queue -> state`).
+fn build_job_ownership_meta<B: PlatformBackend>(
+    queue: &mut Queue,
+    runtime: &MouseRuntime<B>,
+    request: &Value,
+) -> JobOwnershipMeta {
+    let mut meta = JobOwnershipMeta::default();
+    let Some(tool) = request.pointer("/params/name").and_then(Value::as_str) else {
+        return meta;
+    };
+    let Some(args) = request.pointer("/params/arguments") else {
+        return meta;
+    };
+    let wid_opt: Option<WindowId> = args["window_id"].as_str().and_then(|s| s.parse().ok());
+
+    match tool {
+        "acquire_window" | "assign_window" => {
+            if let (Some(agent), Some(wid)) = (
+                args["agent_id"].as_str().filter(|s| !s.trim().is_empty()),
+                wid_opt,
+            ) {
+                let slot = Arc::new(Mutex::new(AcquireSlotState::Pending));
+                queue
+                    .latest_acquire
+                    .insert((agent.to_string(), wid), Arc::clone(&slot));
+                meta.publishes = Some((agent.to_string(), wid, slot));
+            }
+        }
+        "acquire_resource" => {
+            let is_win = args["resource_kind"].as_str() == Some("window");
+            let is_excl = matches!(
+                args["lock_mode"].as_str(),
+                None | Some("exclusive_write")
+            );
+            if is_win && is_excl {
+                if let (Some(agent), Some(wid)) = (
+                    args["agent_id"].as_str().filter(|s| !s.trim().is_empty()),
+                    wid_opt,
+                ) {
+                    let slot = Arc::new(Mutex::new(AcquireSlotState::Pending));
+                    queue
+                        .latest_acquire
+                        .insert((agent.to_string(), wid), Arc::clone(&slot));
+                    meta.publishes = Some((agent.to_string(), wid, slot));
+                }
+            }
+        }
+        "handoff_window" => {
+            if let Some(wid) = wid_opt {
+                if let Some(from_agent) = args["from_agent_id"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    queue.latest_acquire.remove(&(from_agent.to_string(), wid));
+                    meta.clears = Some((from_agent.to_string(), wid));
+                }
+                if let Some(to_agent) = args["to_agent_id"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let slot = Arc::new(Mutex::new(AcquireSlotState::Pending));
+                    queue
+                        .latest_acquire
+                        .insert((to_agent.to_string(), wid), Arc::clone(&slot));
+                    meta.publishes = Some((to_agent.to_string(), wid, slot));
+                }
+            }
+        }
+        "release_window" | "unassign_window" => {
+            if let (Some(agent), Some(wid)) = (
+                args["agent_id"].as_str().filter(|s| !s.trim().is_empty()),
+                wid_opt,
+            ) {
+                queue.latest_acquire.remove(&(agent.to_string(), wid));
+                meta.clears = Some((agent.to_string(), wid));
+            }
+        }
+        "release_resource" => {
+            if args["resource_kind"].as_str() == Some("window") {
+                if let (Some(agent), Some(wid)) = (
+                    args["agent_id"].as_str().filter(|s| !s.trim().is_empty()),
+                    wid_opt,
+                ) {
+                    queue.latest_acquire.remove(&(agent.to_string(), wid));
+                    meta.clears = Some((agent.to_string(), wid));
+                }
+            }
+        }
+        _ if crate::tools::is_action(tool) || tool == "wait_until" => {
+            if let (Some(agent), Some(wid)) = (
+                args["agent_id"].as_str().filter(|s| !s.trim().is_empty()),
+                wid_opt,
+            ) {
+                let key = (agent.to_string(), wid);
+                if tool == "wait_until" {
+                    meta.wait_key = Some(key.clone());
+                }
+                if let Some(slot) = queue.latest_acquire.get(&key) {
+                    meta.expects = OwnerGenExpectation::FromAcquire(Arc::clone(slot));
+                } else {
+                    let (owner, gen) = runtime.owner_and_generation(wid);
+                    if owner.as_deref() == Some(agent) {
+                        meta.expects = OwnerGenExpectation::Fixed(gen);
+                    } else {
+                        meta.expects = OwnerGenExpectation::Unowned;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    meta
+}
+
 impl Queue {
-    fn blocks_release(&self, earlier: &Option<Lane>, next: &Option<Lane>) -> bool {
-        let (Some(earlier), Some(next)) = (earlier, next) else {
-            return true;
-        };
-        // The waiter may already have queued an action on the window it does not
-        // own yet. That action cannot run until the current owner releases it.
-        !(next.releasing
-            && !earlier.control
-            && next.agent != earlier.agent
-            && self.running.iter().flatten().any(|active| {
-                active.waiting
-                    && active.agent == earlier.agent
-                    && active.window == next.window
-                    && active.window == earlier.window
-            }))
+    /// Finalizes a finished (or unwinding) running job's acquire slot and removes its unique
+    /// `job_id` from `running`. Lock order: caller holds `queue (shared.0)` (`queue -> AcquireSlot`).
+    fn finish_job(
+        &mut self,
+        job_id: u64,
+        meta: &JobOwnershipMeta,
+        outcome: AcquireSlotState,
+    ) {
+        finalize_acquire_slot(self, meta, outcome);
+        self.running.retain(|(id, _, _)| *id != job_id);
     }
 
-    fn take(&mut self) -> Option<(Option<Lane>, Value)> {
+    fn has_active_wait_on(&self, wid: WindowId) -> bool {
+        self.running.iter().any(|(_, lane, _)| {
+            lane.as_ref()
+                .is_some_and(|l| l.wait_until && l.window == Some(wid))
+        })
+    }
+
+    fn blocks_release(&self, earlier: &QueuedJob, next: &QueuedJob) -> bool {
+        let Some(ref next_lane) = next.lane else {
+            return true;
+        };
+        if !next_lane.releasing {
+            return true;
+        }
+        // 1. Existing resource-waiter rule: holder can release a window waited on by another agent.
+        if let Some(ref earlier_lane) = earlier.lane {
+            if !earlier_lane.control
+                && next_lane.agent != earlier_lane.agent
+                && self.running.iter().any(|(_, active, _)| {
+                    active.as_ref().is_some_and(|a| {
+                        a.waiting
+                            && a.agent == earlier_lane.agent
+                            && a.window == next_lane.window
+                            && a.window == earlier_lane.window
+                    })
+                })
+            {
+                return false;
+            }
+        }
+        // 2. Active `wait_until(W)` rule: release/unassign of `W` overtakes pending non-control
+        //    actions on `W` (which are then cancelled) and read-only global query barriers.
+        if let Some(w) = next_lane.window {
+            if self.has_active_wait_on(w) {
+                if let Some(ref earlier_lane) = earlier.lane {
+                    if !earlier_lane.control
+                        && !earlier_lane.releasing
+                        && earlier_lane.window == Some(w)
+                    {
+                        return false;
+                    }
+                } else if earlier.read_only_barrier {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn take(&mut self) -> Option<(u64, QueuedJob, Vec<Value>)> {
         // Global changes (registration, handoff, reset) are barriers. Independent windows
         // may overlap, but no request can overtake a conflicting request.
-        let index = self.pending.iter().enumerate().position(|(i, (lane, _))| {
-            !self.running.iter().any(|a| Lane::conflicts(a, lane))
+        let index = self.pending.iter().enumerate().position(|(i, job)| {
+            !job.is_pending_acquire()
+                && !self
+                    .running
+                    .iter()
+                    .any(|(_, a, _)| Lane::conflicts(a, &job.lane))
                 && !self
                     .pending
                     .iter()
                     .take(i)
-                    .any(|(a, _)| Lane::conflicts(a, lane) && self.blocks_release(a, lane))
+                    .any(|earlier| {
+                        Lane::conflicts(&earlier.lane, &job.lane)
+                            && self.blocks_release(earlier, job)
+                    })
         })?;
         let job = self.pending.remove(index)?;
-        self.running.push(job.0.clone());
-        Some(job)
+
+        // When a release overtakes earlier pending operations on the same (agent, window),
+        // cancel those overtaken operations immediately so a subsequent re-acquire can never run them.
+        let mut overtaken = Vec::new();
+        if let Some(ref nl) = job.lane {
+            if nl.releasing {
+                if let Some(w) = nl.window {
+                    let drained: Vec<_> = self.pending.drain(..).collect();
+                    let mut remaining = VecDeque::with_capacity(drained.len());
+                    for (pos, earlier) in drained.into_iter().enumerate() {
+                        let should_cancel = pos < index
+                            && earlier.lane.as_ref().is_some_and(|el| {
+                                !el.control
+                                    && !el.releasing
+                                    && el.agent == nl.agent
+                                    && el.window == Some(w)
+                            });
+                        if should_cancel {
+                            finalize_acquire_slot(self, &earlier.meta, AcquireSlotState::Failed);
+                            overtaken.push(earlier.request);
+                        } else {
+                            remaining.push_back(earlier);
+                        }
+                    }
+                    self.pending = remaining;
+                }
+            }
+        }
+
+        let job_id = self.next_job_id;
+        self.next_job_id = self.next_job_id.wrapping_add(1);
+        self.running
+            .push((job_id, job.lane.clone(), job.meta.wait_key.clone()));
+        Some((job_id, job, overtaken))
+    }
+
+    fn wait_limit_conflict<B: PlatformBackend>(
+        &self,
+        runtime: &MouseRuntime<B>,
+        agent: &str,
+        wid: WindowId,
+    ) -> bool {
+        let key = (agent.to_string(), wid);
+        if self
+            .pending
+            .iter()
+            .any(|j| j.meta.wait_key.as_ref() == Some(&key))
+            || self
+                .running
+                .iter()
+                .any(|(_, _, wk)| wk.as_ref() == Some(&key))
+            || runtime.has_active_wait(agent, wid)
+        {
+            return true;
+        }
+        let mut union: HashSet<(String, WindowId)> = HashSet::new();
+        for j in &self.pending {
+            if let Some(ref wk) = j.meta.wait_key {
+                union.insert(wk.clone());
+            }
+        }
+        for (_, _, wk) in &self.running {
+            if let Some(ref wk) = wk {
+                union.insert(wk.clone());
+            }
+        }
+        for wk in runtime.active_wait_keys() {
+            union.insert(wk);
+        }
+        union.len() >= MAX_CONCURRENT_WAITS
     }
 }
 
@@ -173,6 +537,68 @@ fn is_stop(request: &Value) -> bool {
     request["method"] == "tools/call"
         && request["params"]["name"] == "emergency_stop"
         && request["params"]["arguments"]["reset"] != true
+}
+
+fn wait_limit_error_response(id: Value) -> Value {
+    let err = json!({
+        "error_code": "wait_limit_exceeded",
+        "error": "Concurrent wait_until limit reached. / wait_until の同時実行上限に達しました。"
+    });
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "content": [{ "type": "text", "text": err.to_string() }],
+            "isError": true
+        }
+    })
+}
+
+/// RAII guard guaranteeing `Queue::finish_job` and `Condvar::notify_all` run on both normal
+/// completion and unwinding panics. Always constructed in the worker loop and dropped BEFORE
+/// sending the reply, and AFTER any inner `ActiveWaitGuard` or `state` lock is dropped
+/// (preserving strict lock order `queue -> AcquireSlot`).
+struct RunningJobGuard<'a> {
+    shared: &'a (Mutex<Queue>, Condvar),
+    job_id: u64,
+    meta: &'a JobOwnershipMeta,
+    outcome: AcquireSlotState,
+}
+
+impl<'a> RunningJobGuard<'a> {
+    fn new(
+        shared: &'a (Mutex<Queue>, Condvar),
+        job_id: u64,
+        meta: &'a JobOwnershipMeta,
+    ) -> Self {
+        Self {
+            shared,
+            job_id,
+            meta,
+            outcome: AcquireSlotState::Failed,
+        }
+    }
+
+    fn set_acquired_gen(&mut self, gen: Option<u64>) {
+        self.outcome = match gen {
+            Some(g) => AcquireSlotState::Acquired(g),
+            None => AcquireSlotState::Failed,
+        };
+    }
+}
+
+impl Drop for RunningJobGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut queue = self
+                .shared
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            queue.finish_job(self.job_id, self.meta, self.outcome);
+        }
+        self.shared.1.notify_all();
+    }
 }
 
 /// Read stop requests even when a window is busy. Only the writer thread touches stdout.
@@ -184,7 +610,7 @@ pub fn serve_stdio_responsive<B: PlatformBackend, R: BufRead, W: Write + Send>(
     let shared = (Mutex::new(Queue::default()), Condvar::new());
     let mut agents = HashSet::new();
     let result = thread::scope(|scope| {
-        let (out, replies) = mpsc::sync_channel::<Value>(PENDING_LIMIT + 2);
+        let (out, replies) = mpsc::sync_channel::<Value>(PENDING_LIMIT + 4);
         let writer_thread = scope.spawn(move || -> io::Result<()> {
             for reply in replies {
                 if let Err(e) = writeln!(writer, "{reply}").and_then(|_| writer.flush()) {
@@ -198,43 +624,88 @@ pub fn serve_stdio_responsive<B: PlatformBackend, R: BufRead, W: Write + Send>(
             let shared = &shared;
             let out = out.clone();
             scope.spawn(move || loop {
-                    let (lane, reply) = {
-                        let mut queue = shared.0.lock().unwrap();
-                        let (lane, request) = loop {
-                            if queue.disconnected {
-                                return;
-                            }
-                            if let Some(job) = queue.take() {
-                                break job;
-                            }
-                            queue = shared.1.wait(queue).unwrap();
-                        };
-                        // Even reset and resume recheck the original generation at commit.
-                        // Keep the reader free to interrupt a worker waiting on the kernel.
-                        drop(queue);
-                        let reply = if lane.as_ref().is_some_and(|l| l.interrupted(runtime)) {
-                            Some(jsonrpc_error(
-                                request["id"].clone(),
-                                -32001,
-                                "Interrupted in queue. Not sent. / 待機中に中断したため送信しませんでした。",
-                            ))
-                        } else {
-                            handle_queued_message(
-                                runtime,
-                                &request,
-                                lane.as_ref().and_then(|l| l.generation),
-                            )
-                        };
-                        (lane, reply)
-                    };
-                    if let Some(value) = reply {
-                        if out.send(value).is_err() {
+                let (job_id, job, overtaken) = {
+                    let mut queue = shared.0.lock().unwrap();
+                    loop {
+                        if queue.disconnected {
                             return;
                         }
+                        if let Some(taken) = queue.take() {
+                            break taken;
+                        }
+                        queue = shared.1.wait(queue).unwrap();
                     }
-                    shared.0.lock().unwrap().running.retain(|key| *key != lane);
-                    shared.1.notify_all();
-                });
+                };
+                // Even reset and resume recheck the original generation at commit.
+                // Keep the reader free to interrupt a worker waiting on the kernel.
+                // RAII guard ensures `running` and `AcquireSlot` are finalized even on panic,
+                // BEFORE checking reply send errors and AFTER inner `ActiveWaitGuard` drops.
+                let (reply, send_failed) = {
+                    let mut guard = RunningJobGuard::new(shared, job_id, &job.meta);
+                    let mut send_failed = false;
+                    for cancelled in overtaken {
+                        if out
+                            .send(jsonrpc_error(
+                                cancelled["id"].clone(),
+                                -32001,
+                                "Cancelled before dispatch / 送信前に中止しました",
+                            ))
+                            .is_err()
+                        {
+                            send_failed = true;
+                        }
+                    }
+
+                    let resolved_owner_gen = match &job.meta.expects {
+                        OwnerGenExpectation::Fixed(g) => Ok(OwnerGenCheck::Fixed(*g)),
+                        OwnerGenExpectation::Unowned => Ok(OwnerGenCheck::Unowned),
+                        OwnerGenExpectation::Unchecked => Ok(OwnerGenCheck::Unchecked),
+                        OwnerGenExpectation::FromAcquire(slot) => {
+                            match *slot.lock().unwrap_or_else(|e| e.into_inner()) {
+                                AcquireSlotState::Acquired(g) => Ok(OwnerGenCheck::Fixed(g)),
+                                AcquireSlotState::Failed | AcquireSlotState::Pending => Err(()),
+                            }
+                        }
+                    };
+
+                    let (reply, acquired_gen) = if job
+                        .lane
+                        .as_ref()
+                        .is_some_and(|l| l.interrupted(runtime))
+                        || resolved_owner_gen.is_err()
+                    {
+                        (
+                            Some(jsonrpc_error(
+                                job.request["id"].clone(),
+                                -32001,
+                                "Interrupted in queue. Not sent. / 待機中に中断したため送信しませんでした。",
+                            )),
+                            None,
+                        )
+                    } else {
+                        let owner_gen = resolved_owner_gen.unwrap();
+                        let queued_ctx = job.lane.as_ref().and_then(|l| l.generation).map(|gen| {
+                            QueuedContext {
+                                generation: gen,
+                                owner_gen,
+                            }
+                        });
+                        handle_queued_message_with_context(runtime, &job.request, queued_ctx)
+                    };
+
+                    guard.set_acquired_gen(acquired_gen);
+                    (reply, send_failed)
+                };
+
+                if let Some(value) = reply {
+                    if out.send(value).is_err() {
+                        return;
+                    }
+                }
+                if send_failed {
+                    return;
+                }
+            });
         }
         let read_result = (|| -> io::Result<()> {
             let mut line = String::new();
@@ -292,9 +763,10 @@ pub fn serve_stdio_responsive<B: PlatformBackend, R: BufRead, W: Write + Send>(
                         if stop
                             || ["agent_id", "from_agent_id", "to_agent_id"]
                                 .iter()
-                                .any(|key| job.1["params"]["arguments"][*key] == args["agent_id"])
+                                .any(|key| job.request["params"]["arguments"][*key] == args["agent_id"])
                         {
-                            skipped.push(job.1);
+                            finalize_acquire_slot(&mut queue, &job.meta, AcquireSlotState::Failed);
+                            skipped.push(job.request);
                         } else {
                             queue.pending.push_back(job);
                         }
@@ -329,6 +801,14 @@ pub fn serve_stdio_responsive<B: PlatformBackend, R: BufRead, W: Write + Send>(
                     )?;
                     continue;
                 }
+                // Check duplicate/global `wait_until` limit atomically across pending + running + active_waits.
+                if let Some((ref w_agent, w_wid)) = parse_wait_key(&msg) {
+                    if queue.wait_limit_conflict(runtime, w_agent, w_wid) {
+                        drop(queue);
+                        send_control(&out, wait_limit_error_response(msg["id"].clone()))?;
+                        continue;
+                    }
+                }
                 if msg["method"] == "tools/call" {
                     for key in ["agent_id", "from_agent_id", "to_agent_id"] {
                         if let Some(id) = args[key].as_str() {
@@ -336,7 +816,11 @@ pub fn serve_stdio_responsive<B: PlatformBackend, R: BufRead, W: Write + Send>(
                         }
                     }
                 }
-                queue.pending.push_back((Lane::enqueue(runtime, &msg), msg));
+                let lane = Lane::enqueue(runtime, &msg);
+                let meta = build_job_ownership_meta(&mut queue, runtime, &msg);
+                queue
+                    .pending
+                    .push_back(QueuedJob::from_lane_and_request(lane, meta, msg));
                 shared.1.notify_all();
             }
             Ok(())
@@ -344,7 +828,10 @@ pub fn serve_stdio_responsive<B: PlatformBackend, R: BufRead, W: Write + Send>(
         let busy = {
             let mut queue = shared.0.lock().unwrap();
             queue.disconnected = true;
-            queue.pending.clear();
+            let drained: Vec<_> = queue.pending.drain(..).collect();
+            for job in drained {
+                finalize_acquire_slot(&mut queue, &job.meta, AcquireSlotState::Failed);
+            }
             !queue.running.is_empty()
         };
         shared.1.notify_all();
@@ -469,10 +956,12 @@ mod tests {
         });
     }
 
-    fn job(agent: &str, window: &str) -> (Option<Lane>, Value) {
+    use crate::server::handle_queued_message;
+
+    fn job(agent: &str, window: &str) -> QueuedJob {
         let msg = json!({"method":"tools/call", "params":{"name":"click",
             "arguments":{"agent_id":agent, "window_id":format!("win:{window}:2:3")}}});
-        (Lane::for_request(&msg), msg)
+        QueuedJob::from_lane_and_request(Lane::for_request(&msg), JobOwnershipMeta::default(), msg)
     }
 
     fn register_window(rt: &MouseRuntime<StubPlatformBackend>, hwnd: u64, title: &str) -> WindowId {
@@ -706,8 +1195,8 @@ mod tests {
             },
         );
         rt.create_cursor("first", None, None, None).unwrap();
-        let first = Lane::enqueue(&rt, &job("first", "1").1).unwrap();
-        let other = Lane::enqueue(&rt, &job("other", "2").1).unwrap();
+        let first = Lane::enqueue(&rt, &job("first", "1").request).unwrap();
+        let other = Lane::enqueue(&rt, &job("other", "2").request).unwrap();
         let reset = Lane::enqueue(
             &rt,
             &json!({"params":{"name":"emergency_stop","arguments":{"reset":true}}}),
@@ -769,16 +1258,20 @@ mod tests {
         queue
             .pending
             .extend([job("a", "1"), job("b", "1"), job("c", "2")]);
-        queue.pending.push_back((None, Value::Null));
+        queue.pending.push_back(QueuedJob::from_lane_and_request(
+            None,
+            JobOwnershipMeta::default(),
+            Value::Null,
+        ));
         queue.pending.push_back(job("d", "3"));
-        assert_eq!(queue.take().unwrap().0.unwrap().agent, "a");
-        assert_eq!(queue.take().unwrap().0.unwrap().agent, "c");
+        assert_eq!(queue.take().unwrap().1.lane.unwrap().agent, "a");
+        assert_eq!(queue.take().unwrap().1.lane.unwrap().agent, "c");
         assert!(queue.take().is_none());
         queue.running.clear();
-        assert_eq!(queue.take().unwrap().0.unwrap().agent, "b");
+        assert_eq!(queue.take().unwrap().1.lane.unwrap().agent, "b");
         assert!(queue.take().is_none());
         queue.running.clear();
-        assert!(queue.take().unwrap().0.is_none());
+        assert!(queue.take().unwrap().1.lane.is_none());
         assert!(queue.take().is_none());
         let mut stop =
             json!({"method":"tools/call", "params":{"name":"emergency_stop","arguments":{}}});
@@ -789,21 +1282,554 @@ mod tests {
 
     #[test]
     fn scheduler_allows_the_holder_to_release_the_waited_window() {
+        let rt = MouseRuntime::with_backend(
+            StubPlatformBackend::new("fixture"),
+            RuntimeConfig {
+                enable_hotkey: false,
+                enable_overlay: false,
+                enable_human_monitor: false,
+                disable_lean_kernel: true,
+                ..Default::default()
+            },
+        );
         for release in ["release_resource", "release_window", "unassign_window"] {
             let mut queue = Queue::default();
             for (agent, name) in [("pending", "acquire_resource"), ("holder", release)] {
                 let msg = json!({"method":"tools/call", "params":{"name":name,
                     "arguments":{"agent_id":agent, "window_id":"win:1:2:3","resource_kind":"window"}}});
-                queue.pending.push_back((Lane::for_request(&msg), msg));
+                let meta = build_job_ownership_meta(&mut queue, &rt, &msg);
+                queue
+                    .pending
+                    .push_back(QueuedJob::from_lane_and_request(Lane::for_request(&msg), meta, msg));
                 if agent == "pending" {
-                    queue.pending.push_back(job("pending", "1"));
+                    let click_msg = json!({"method":"tools/call", "params":{"name":"click",
+                        "arguments":{"agent_id":"pending", "window_id":"win:1:2:3"}}});
+                    let click_meta = build_job_ownership_meta(&mut queue, &rt, &click_msg);
+                    queue.pending.push_back(QueuedJob::from_lane_and_request(
+                        Lane::for_request(&click_msg),
+                        click_meta,
+                        click_msg,
+                    ));
                 }
             }
-            assert!(queue.take().unwrap().0.unwrap().waiting);
-            assert_eq!(queue.take().unwrap().0.unwrap().agent, "holder");
+            let (acq_id, acq_job, _) = queue.take().unwrap();
+            assert!(acq_job.lane.as_ref().unwrap().waiting);
+            let (rel_id, rel_job, _) = queue.take().unwrap();
+            assert_eq!(rel_job.lane.as_ref().unwrap().agent, "holder");
+            // While `acquire_resource` slot is still Pending, dependent `click` cannot be taken.
             assert!(queue.take().is_none());
-            queue.running.clear();
-            assert_eq!(queue.take().unwrap().0.unwrap().agent, "pending");
+            // Finalize holder release first; dependent `click` is STILL Pending until acquire finishes.
+            queue.running.retain(|(id, _, _)| *id != rel_id);
+            assert!(queue.take().is_none());
+            // Finalize acquire slot with Acquired(1) -> remove from running -> dependent click unlocks.
+            finalize_acquire_slot(&mut queue, &acq_job.meta, AcquireSlotState::Acquired(1));
+            queue.running.retain(|(id, _, _)| *id != acq_id);
+            let (_, click_job, _) = queue.take().unwrap();
+            assert_eq!(click_job.lane.unwrap().agent, "pending");
         }
+    }
+
+    #[test]
+    fn running_job_removal_uses_unique_job_id_not_lane_equality() {
+        let mut queue = Queue::default();
+        let w_msg = json!({"id":1,"method":"tools/call","params":{"name":"wait_until",
+            "arguments":{"agent_id":"a","window_id":"win:1:2:3","condition":{"kind":"text_appears","text":"ok"}}}});
+        queue.pending.push_back(QueuedJob::from_lane_and_request(
+            Lane::for_request(&w_msg),
+            JobOwnershipMeta::default(),
+            w_msg.clone(),
+        ));
+        queue.pending.push_back(QueuedJob::from_lane_and_request(
+            Lane::for_request(&w_msg),
+            JobOwnershipMeta::default(),
+            w_msg,
+        ));
+        let (id1, _job1, _) = queue.take().unwrap();
+        let (id2, job2, _) = queue.take().unwrap();
+        assert_ne!(id1, id2);
+        assert_eq!(queue.running.len(), 2);
+        // Exercise the production removal helper directly.
+        queue.finish_job(id2, &job2.meta, AcquireSlotState::Failed);
+        assert_eq!(queue.running.len(), 1);
+        assert_eq!(queue.running[0].0, id1);
+    }
+
+    #[test]
+    fn running_job_guard_cleans_up_running_and_acquire_slot_on_panic() {
+        let rt = MouseRuntime::with_backend(
+            StubPlatformBackend::new("fixture"),
+            RuntimeConfig {
+                enable_hotkey: false,
+                enable_overlay: false,
+                enable_human_monitor: false,
+                disable_lean_kernel: true,
+                ..Default::default()
+            },
+        );
+        let shared = (Mutex::new(Queue::default()), Condvar::new());
+        let acq_msg = json!({"id":1,"method":"tools/call","params":{"name":"assign_window",
+            "arguments":{"agent_id":"a","window_id":"win:1:2:3"}}});
+        let click_msg = json!({"id":2,"method":"tools/call","params":{"name":"click",
+            "arguments":{"agent_id":"a","window_id":"win:1:2:3","x":1,"y":1}}});
+
+        let (acq_id, acq_job) = {
+            let mut queue = shared.0.lock().unwrap();
+            let acq_meta = build_job_ownership_meta(&mut queue, &rt, &acq_msg);
+            queue.pending.push_back(QueuedJob::from_lane_and_request(
+                Lane::for_request(&acq_msg),
+                acq_meta,
+                acq_msg,
+            ));
+            let click_meta = build_job_ownership_meta(&mut queue, &rt, &click_msg);
+            queue.pending.push_back(QueuedJob::from_lane_and_request(
+                Lane::for_request(&click_msg),
+                click_meta,
+                click_msg,
+            ));
+            let (id, job, _) = queue.take().unwrap();
+            // Dependent click cannot be taken while assign_window slot is Pending.
+            assert!(queue.take().is_none());
+            (id, job)
+        };
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = RunningJobGuard::new(&shared, acq_id, &acq_job.meta);
+            panic!("simulated worker panic");
+        }));
+        assert!(panicked.is_err());
+
+        let mut queue = shared.0.lock().unwrap();
+        assert!(
+            queue.running.is_empty(),
+            "RAII guard must remove panicked job_id from running"
+        );
+        assert!(
+            queue.latest_acquire.is_empty(),
+            "RAII guard must clear latest_acquire entry on panic"
+        );
+        let (_, _, ref slot) = acq_job.meta.publishes.as_ref().unwrap();
+        assert_eq!(*slot.lock().unwrap(), AcquireSlotState::Failed);
+        // Dependent click is now unblocked to run (and fail its FromAcquire check cleanly).
+        let (_click_id, click_job, _) = queue.take().expect("dependent job must not wedge");
+        assert!(matches!(
+            click_job.meta.expects,
+            OwnerGenExpectation::FromAcquire(ref s) if *s.lock().unwrap() == AcquireSlotState::Failed
+        ));
+    }
+
+    #[test]
+    fn wait_until_release_overtakes_pending_click_and_read_only_barrier_and_cancels_stale_click() {
+        use crunch_mouse_core::{
+            AdapterInfo, AllowedOp, AppAdapter, BackendKind, CaptureResult, CaptureStatus,
+            CaptureTarget, CoreError, ExecutionOutcome, FieldProtection, InputAction, RectI32,
+            SideEffectReport, UiElementNode, UiTreeSnapshot, VerificationStatus, WindowInfo,
+            WindowLiveness,
+        };
+        use crunch_mouse_runtime::{CaptureOptions, PlatformCapabilities};
+
+        struct WaitStubBackend {
+            inner: StubPlatformBackend,
+        }
+        impl PlatformBackend for WaitStubBackend {
+            fn platform_name(&self) -> &'static str {
+                "wait-fixture"
+            }
+            fn platform_capabilities(&self) -> PlatformCapabilities {
+                self.inner.platform_capabilities()
+            }
+            fn list_windows(
+                &self,
+                i: bool,
+                e: &HashSet<u64>,
+                o: &dyn Fn(WindowId) -> Option<String>,
+            ) -> Vec<WindowInfo> {
+                self.inner.list_windows(i, e, o)
+            }
+            fn resolve_window(
+                &self,
+                w: WindowId,
+                o: &dyn Fn(WindowId) -> Option<String>,
+            ) -> Option<WindowInfo> {
+                self.inner.resolve_window(w, o)
+            }
+            fn window_liveness(&self, w: WindowId) -> WindowLiveness {
+                self.inner.window_liveness(w)
+            }
+            fn get_ui_tree(
+                &self,
+                w: &WindowInfo,
+                _: usize,
+                _: usize,
+            ) -> Result<UiTreeSnapshot, CoreError> {
+                Ok(UiTreeSnapshot {
+                    window_id: w.window_id,
+                    captured_at_ms: 1,
+                    untrusted_external_data: true,
+                    element_count: 1,
+                    complete: true,
+                    root: UiElementNode {
+                        element_id: "r".into(),
+                        name: "Idle".into(),
+                        control_type: "Window".into(),
+                        automation_id: String::new(),
+                        class_name: "fake".into(),
+                        bounding_rect: w.client_rect,
+                        enabled: true,
+                        offscreen: false,
+                        value: None,
+                        toggle_state: None,
+                        supported_patterns: vec![],
+                        parent_id: None,
+                        children: vec![],
+                        protection: FieldProtection::Public,
+                    },
+                })
+            }
+            fn capture(
+                &self,
+                w: Option<&WindowInfo>,
+                t: &CaptureTarget,
+                o: &CaptureOptions,
+            ) -> CaptureResult {
+                let _ = (w, t, o);
+                CaptureResult::failed(CaptureStatus::Unavailable {
+                    reason: "fixture".into(),
+                })
+            }
+        }
+
+        struct ClickCounter(Arc<std::sync::atomic::AtomicUsize>);
+        impl AppAdapter for ClickCounter {
+            fn info(&self) -> AdapterInfo {
+                AdapterInfo {
+                    adapter_id: "cnt".into(),
+                    name: "cnt".into(),
+                    endpoint: None,
+                    matched_apps: vec!["fixture".into()],
+                    non_interfering: true,
+                    supported_ops: vec![AllowedOp::Click],
+                    semantic_actions: vec![],
+                }
+            }
+            fn execute(&self, _: &WindowInfo, _: &InputAction) -> Result<ExecutionOutcome, CoreError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(ExecutionOutcome {
+                    backend: BackendKind::AppAdapter,
+                    dispatched: true,
+                    verification: VerificationStatus::Verified {
+                        evidence: "ok".into(),
+                    },
+                    side_effects: SideEffectReport {
+                        dispatched_to_target: true,
+                        ..Default::default()
+                    },
+                    latency_ms: 0.0,
+                    diff: None,
+                })
+            }
+        }
+
+        let clicks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stub = StubPlatformBackend::new("fixture");
+        let wid = WindowId::new(10, 2, 3);
+        stub.register_window(WindowInfo {
+            window_id: wid,
+            canonical_id: wid.canonical(),
+            hwnd: 10,
+            pid: 2,
+            process_start_time_100ns: 3,
+            app_name: "fixture".into(),
+            class_name: "fake".into(),
+            title: "T".into(),
+            visible: true,
+            minimized: false,
+            window_rect: RectI32::new(0, 0, 80, 60),
+            client_rect: RectI32::new(0, 0, 80, 60),
+            owner_agent: None,
+            available_backends: vec![BackendKind::AppAdapter],
+            dpi: 96,
+            is_elevated: Some(false),
+        });
+        let rt = MouseRuntime::with_backend(
+            WaitStubBackend { inner: stub },
+            RuntimeConfig {
+                enable_hotkey: false,
+                enable_overlay: false,
+                enable_human_monitor: false,
+                disable_lean_kernel: true,
+                ..Default::default()
+            },
+        );
+        rt.register_adapter(Arc::new(ClickCounter(Arc::clone(&clicks))));
+        let (cursor, _) = rt
+            .assign_window("a", wid, None, None, None, None, true)
+            .unwrap();
+        let cid = cursor.cursor_id;
+
+        let (input, lines) = mpsc::channel();
+        let (output, replies) = mpsc::channel();
+        thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                serve_stdio_responsive(
+                    &rt,
+                    io::BufReader::new(Pipe(lines)),
+                    Replies(Vec::new(), output),
+                )
+            });
+            let send = |id: u64, name: &str, args: Value| {
+                let msg = json!({"id":id,"jsonrpc":"2.0","method":"tools/call",
+                    "params":{"name":name,"arguments":args}});
+                input.send(format!("{msg}\n")).unwrap();
+            };
+
+            // Start long wait_until on W.
+            send(
+                1,
+                "wait_until",
+                json!({"agent_id":"a","window_id":wid.canonical(),
+                    "condition":{"kind":"text_appears","text":"Never"},
+                    "timeout_ms":5000,"poll_interval_ms":2000}),
+            );
+            let spin = std::time::Instant::now() + Duration::from_secs(2);
+            while !rt.has_active_wait("a", wid) && std::time::Instant::now() < spin {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(rt.has_active_wait("a", wid));
+
+            // Queue pending click, duplicate wait_until (must immediately fail wait_limit_exceeded),
+            // read-only get_state barrier, then release_window + re-acquire_window.
+            send(
+                2,
+                "click",
+                json!({"agent_id":"a","cursor_id":cid,"window_id":wid.canonical(),"x":5,"y":5}),
+            );
+            send(
+                3,
+                "wait_until",
+                json!({"agent_id":"a","window_id":wid.canonical(),
+                    "condition":{"kind":"text_appears","text":"Dup"},
+                    "timeout_ms":1000,"poll_interval_ms":100}),
+            );
+            // Duplicate wait_until must be rejected immediately without waiting behind click.
+            let dup_reply = replies.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(dup_reply["id"], 3);
+            assert_eq!(dup_reply["result"]["isError"], true);
+            assert!(dup_reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("wait_limit_exceeded"));
+
+            send(4, "get_state", json!({}));
+            send(
+                5,
+                "release_window",
+                json!({"agent_id":"a","window_id":wid.canonical()}),
+            );
+            send(
+                6,
+                "acquire_window",
+                json!({"agent_id":"a","cursor_id":cid,"window_id":wid.canonical()}),
+            );
+
+            let mut map = HashMap::new();
+            for _ in 0..5 {
+                let r = replies.recv_timeout(Duration::from_secs(2)).unwrap();
+                map.insert(r["id"].as_u64().unwrap(), r);
+            }
+            // Wait #1 must terminate with ownership_lost (fast, not 5s timeout).
+            let w1_text = map[&1]["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(w1_text.contains("\"ownership_lost\""), "got: {w1_text}");
+            // Pending click #2 must be cancelled with -32001 and NEVER executed even after re-acquire #6.
+            assert_eq!(map[&2]["error"]["code"], -32001);
+            assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 0);
+            // Read-only get_state #4, release #5, and re-acquire #6 all succeed.
+            assert_ne!(map[&4]["result"]["isError"], true);
+            assert_ne!(map[&5]["result"]["isError"], true);
+            assert_ne!(map[&6]["result"]["isError"], true);
+
+            drop(input);
+            server.join().unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn unowned_acquire_slot_handoff_and_batch_sleep_enforce_ownership_generation() {
+        use crunch_mouse_core::{
+            AdapterInfo, AllowedOp, AppAdapter, BackendKind, CoreError, ExecutionOutcome,
+            InputAction, SideEffectReport, VerificationStatus, WindowInfo,
+        };
+
+        struct Counter(Arc<std::sync::atomic::AtomicUsize>);
+        impl AppAdapter for Counter {
+            fn info(&self) -> AdapterInfo {
+                AdapterInfo {
+                    adapter_id: "c".into(),
+                    name: "c".into(),
+                    endpoint: None,
+                    matched_apps: vec!["fixture".into()],
+                    non_interfering: true,
+                    supported_ops: vec![AllowedOp::Click],
+                    semantic_actions: vec![],
+                }
+            }
+            fn execute(&self, _: &WindowInfo, _: &InputAction) -> Result<ExecutionOutcome, CoreError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(ExecutionOutcome {
+                    backend: BackendKind::AppAdapter,
+                    dispatched: true,
+                    verification: VerificationStatus::Verified {
+                        evidence: "ok".into(),
+                    },
+                    side_effects: SideEffectReport {
+                        dispatched_to_target: true,
+                        ..Default::default()
+                    },
+                    latency_ms: 0.0,
+                    diff: None,
+                })
+            }
+        }
+
+        let clicks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rt = Arc::new(MouseRuntime::with_backend(
+            StubPlatformBackend::new("fixture"),
+            RuntimeConfig {
+                enable_hotkey: false,
+                enable_overlay: false,
+                enable_human_monitor: false,
+                disable_lean_kernel: true,
+                ..Default::default()
+            },
+        ));
+        rt.register_adapter(Arc::new(Counter(Arc::clone(&clicks))));
+        let wid = register_window(&rt, 77, "Title");
+        let cid_a = rt.create_cursor("a", None, None, None).unwrap().cursor_id;
+        let cid_b = rt.create_cursor("b", None, None, None).unwrap().cursor_id;
+
+        // 1. Unowned operation queued without prior acquire is rejected even if acquired out-of-band.
+        let unowned_ctx = QueuedContext {
+            generation: rt.interruption_generation("a"),
+            owner_gen: OwnerGenCheck::Unowned,
+        };
+        rt.acquire_window("a", wid, Some(&cid_a)).unwrap();
+        let (unowned_res, _) = crate::tools::call_queued_tool_with_context(
+            &rt,
+            "click",
+            &json!({"agent_id":"a","cursor_id":cid_a,"window_id":wid.canonical(),"x":1,"y":1}),
+            Some(unowned_ctx),
+        );
+        assert_eq!(unowned_res["isError"], true);
+        assert!(unowned_res["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("window_not_owned"));
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 2. Queued acquire_window -> click fails if out-of-band release+reacquire happens in between.
+        rt.release_window("a", wid).unwrap();
+        let (acq_res, acq_gen) = crate::tools::call_queued_tool_with_context(
+            &rt,
+            "acquire_window",
+            &json!({"agent_id":"a","cursor_id":cid_a,"window_id":wid.canonical()}),
+            None,
+        );
+        assert_ne!(acq_res["isError"], true);
+        let gen_from_acq = acq_gen.expect("acquire_window must return ownership_generation");
+        // Simulate HTTP release + re-acquire bumping ownership_generation.
+        rt.release_window("a", wid).unwrap();
+        rt.acquire_window("a", wid, Some(&cid_a)).unwrap();
+        let stale_ctx = QueuedContext {
+            generation: rt.interruption_generation("a"),
+            owner_gen: OwnerGenCheck::Fixed(gen_from_acq),
+        };
+        let (stale_click, _) = crate::tools::call_queued_tool_with_context(
+            &rt,
+            "click",
+            &json!({"agent_id":"a","cursor_id":cid_a,"window_id":wid.canonical(),"x":1,"y":1}),
+            Some(stale_ctx),
+        );
+        assert_eq!(stale_click["isError"], true);
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 3. assign_window & handoff_window publish ownership_generation via JobOwnershipMeta.
+        rt.release_window("a", wid).unwrap();
+        let (assign_res, assign_gen) = crate::tools::call_queued_tool_with_context(
+            &rt,
+            "assign_window",
+            &json!({"agent_id":"a","window_id":wid.canonical()}),
+            None,
+        );
+        assert_ne!(assign_res["isError"], true);
+        let assign_gen = assign_gen.expect("assign_window must return ownership_generation");
+        let (handoff_res, handoff_gen) = crate::tools::call_queued_tool_with_context(
+            &rt,
+            "handoff_window",
+            &json!({"from_agent_id":"a","to_agent_id":"b","window_id":wid.canonical()}),
+            None,
+        );
+        assert_ne!(handoff_res["isError"], true);
+        let handoff_gen = handoff_gen.expect("handoff_window must return ownership_generation");
+        assert!(handoff_gen > assign_gen);
+
+        // 4. batch_actions Sleep is interrupted immediately if ownership is released + re-acquired mid-sleep.
+        let rt_bg = Arc::clone(&rt);
+        let cid_b_bg = cid_b.clone();
+        let batch_handle = thread::spawn(move || {
+            crate::tools::call_queued_tool_with_context(
+                &rt_bg,
+                "batch_actions",
+                &json!({
+                    "agent_id":"b",
+                    "cursor_id":cid_b_bg,
+                    "window_id":wid.canonical(),
+                    "actions":[
+                        {"op":"sleep","duration_ms":1500},
+                        {"op":"click","x":2,"y":2}
+                    ]
+                }),
+                Some(QueuedContext {
+                    generation: rt_bg.interruption_generation("b"),
+                    owner_gen: OwnerGenCheck::Fixed(handoff_gen),
+                }),
+            )
+            .0
+        });
+        thread::sleep(Duration::from_millis(60));
+        rt.release_window("b", wid).unwrap();
+        rt.acquire_window("b", wid, Some(&cid_b)).unwrap();
+        let batch_res = batch_handle.join().unwrap();
+        assert_eq!(batch_res["isError"], true);
+        assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 5. Failed acquire_window cancels dependent click in stdio queue with -32001.
+        let (input, lines) = mpsc::channel();
+        let (output, replies) = mpsc::channel();
+        thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                serve_stdio_responsive(
+                    &rt,
+                    io::BufReader::new(Pipe(lines)),
+                    Replies(Vec::new(), output),
+                )
+            });
+            // Window is currently owned by `b`; `a`'s acquire_window fails -> `a`'s click must get -32001.
+            let m1 = json!({"id":1,"jsonrpc":"2.0","method":"tools/call",
+                "params":{"name":"acquire_window","arguments":{"agent_id":"a","cursor_id":cid_a,"window_id":wid.canonical()}}});
+            let m2 = json!({"id":2,"jsonrpc":"2.0","method":"tools/call",
+                "params":{"name":"click","arguments":{"agent_id":"a","cursor_id":cid_a,"window_id":wid.canonical(),"x":3,"y":3}}});
+            input.send(format!("{m1}\n")).unwrap();
+            input.send(format!("{m2}\n")).unwrap();
+            let r1 = replies.recv_timeout(Duration::from_secs(2)).unwrap();
+            let r2 = replies.recv_timeout(Duration::from_secs(2)).unwrap();
+            let by_id: HashMap<u64, Value> = [r1, r2]
+                .into_iter()
+                .map(|r| (r["id"].as_u64().unwrap(), r))
+                .collect();
+            assert_eq!(by_id[&1]["result"]["isError"], true);
+            assert_eq!(by_id[&2]["error"]["code"], -32001);
+            assert_eq!(clicks.load(std::sync::atomic::Ordering::SeqCst), 0);
+            drop(input);
+            server.join().unwrap().unwrap();
+        });
     }
 }

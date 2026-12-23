@@ -8,7 +8,7 @@ use x11rb::rust_connection::RustConnection;
 use crunch_mouse_core::{
     CaptureResult, CaptureStatus, CaptureTarget, CoreError, DialogInfo, DialogInheritancePolicy,
     HeldInputRelease, HumanActivitySample, InputBackend, MonitorInfo, PointI32, RectI32,
-    UiTreeSnapshot, WindowId, WindowInfo,
+    UiTreeSnapshot, WindowId, WindowInfo, WindowLiveness,
 };
 pub use crunch_mouse_runtime::{ConfigurableBackend, MouseRuntime, RuntimeConfig};
 use crunch_mouse_runtime::{
@@ -162,13 +162,20 @@ impl LinuxBackend {
         Some(host)
     }
 
-    fn connect_x11(&self) -> Option<X11Client> {
-        let disp = self.active_display.read().unwrap().clone()?;
-        let client = X11Client::connect(Some(&disp)).ok()?;
-        if self.registry.is_isolated(&disp) && !self.registry.verify(&client) {
+    fn connect_x11_for_display(
+        disp: &str,
+        registry: &VirtualDisplayRegistry,
+    ) -> Option<X11Client> {
+        let client = X11Client::connect(Some(disp)).ok()?;
+        if registry.is_isolated(disp) && !registry.verify(&client) {
             return None;
         }
         Some(client)
+    }
+
+    fn connect_x11(&self) -> Option<X11Client> {
+        let disp = self.active_display.read().unwrap().clone()?;
+        Self::connect_x11_for_display(&disp, &self.registry)
     }
 }
 
@@ -341,6 +348,42 @@ impl PlatformBackend for LinuxBackend {
         x11.resolve_window_id(window_id, isolated, owner_lookup)
     }
 
+    fn resolve_window_with_deadline(
+        &self,
+        window_id: WindowId,
+        owner_lookup: &dyn Fn(WindowId) -> Option<String>,
+        deadline: std::time::Instant,
+    ) -> Option<WindowInfo> {
+        let isolated = self.is_active_display_isolated();
+        if self.observation_only(window_id) {
+            if isolated {
+                return None;
+            }
+            let mut matches = crate::wayland::list_accessible_windows_with_deadline(
+                Some(window_id),
+                &HashSet::new(),
+                owner_lookup,
+                deadline,
+            );
+            return if matches.len() == 1 {
+                matches.pop()
+            } else {
+                None
+            };
+        }
+        let disp = self.active_display.read().unwrap().clone()?;
+        let registry = Arc::clone(&self.registry);
+        crate::x11_window::run_x11_with_deadline(deadline, move || {
+            let x11 = Self::connect_x11_for_display(&disp, &registry)?;
+            x11.resolve_window_id(window_id, isolated, &|_| None)
+        })
+        .flatten()
+        .map(|mut info| {
+            info.owner_agent = owner_lookup(info.window_id);
+            info
+        })
+    }
+
     fn is_window_alive(&self, window_id: WindowId) -> bool {
         if self.observation_only(window_id) {
             return self.resolve_window(window_id, &|_| None).is_some();
@@ -351,6 +394,43 @@ impl PlatformBackend for LinuxBackend {
         u32::try_from(window_id.native_id())
             .ok()
             .is_some_and(|w| x11.is_window_alive(w))
+    }
+
+    fn window_liveness(&self, window_id: WindowId) -> WindowLiveness {
+        if self.observation_only(window_id) {
+            return WindowLiveness::Unknown;
+        }
+        let Some(x11) = self.connect_x11() else {
+            return WindowLiveness::Unknown;
+        };
+        let Ok(w) = u32::try_from(window_id.native_id()) else {
+            return WindowLiveness::Closed;
+        };
+        x11.window_liveness(w)
+    }
+
+    fn window_liveness_with_deadline(
+        &self,
+        window_id: WindowId,
+        deadline: std::time::Instant,
+    ) -> WindowLiveness {
+        if self.observation_only(window_id) {
+            return WindowLiveness::Unknown;
+        }
+        let Some(disp) = self.active_display.read().unwrap().clone() else {
+            return WindowLiveness::Unknown;
+        };
+        let Ok(w) = u32::try_from(window_id.native_id()) else {
+            return WindowLiveness::Closed;
+        };
+        let registry = Arc::clone(&self.registry);
+        crate::x11_window::run_x11_with_deadline(deadline, move || {
+            let Some(x11) = Self::connect_x11_for_display(&disp, &registry) else {
+                return WindowLiveness::Unknown;
+            };
+            x11.window_liveness(w)
+        })
+        .unwrap_or(WindowLiveness::Unknown)
     }
 
     fn list_monitors(&self) -> Vec<MonitorInfo> {
@@ -408,6 +488,16 @@ impl PlatformBackend for LinuxBackend {
         max_nodes: usize,
     ) -> Result<UiTreeSnapshot, CoreError> {
         AtSpi2Backend::get_ui_tree(window, max_depth, max_nodes)
+    }
+
+    fn get_ui_tree_with_deadline(
+        &self,
+        window: &WindowInfo,
+        max_depth: usize,
+        max_nodes: usize,
+        deadline: std::time::Instant,
+    ) -> Result<UiTreeSnapshot, CoreError> {
+        AtSpi2Backend::get_ui_tree_with_deadline(window, max_depth, max_nodes, deadline)
     }
 
     fn window_has_password_edit(&self, window: &WindowInfo) -> bool {

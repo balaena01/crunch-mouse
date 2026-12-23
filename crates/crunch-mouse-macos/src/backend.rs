@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crunch_mouse_core::{
     CaptureResult, CaptureTarget, CoreError, DialogInfo, DialogInheritancePolicy,
     HumanActivitySample, InputBackend, MonitorInfo, PointI32, RectI32, UiTreeSnapshot, WindowId,
-    WindowInfo,
+    WindowInfo, WindowLiveness,
 };
 pub use crunch_mouse_runtime::{ConfigurableBackend, MouseRuntime, RuntimeConfig};
 use crunch_mouse_runtime::{
@@ -25,7 +25,7 @@ use crate::pid_input::MacPidKeyboardBackend;
 use crate::window::{
     discover_owned_dialogs, enumerate_windows, get_frontmost_window_id, get_physical_cursor_pos,
     is_window_alive, list_monitors, monitor_for_window, query_tcc_permissions, resolve_window_id,
-    sample_macos_human_activity,
+    sample_macos_human_activity, window_liveness,
 };
 
 /// macOS side-effect probe for verifying zero physical cursor / focus interference on CDP / AppAdapter.
@@ -165,6 +165,10 @@ impl PlatformBackend for MacosBackend {
         is_window_alive(window_id)
     }
 
+    fn window_liveness(&self, window_id: WindowId) -> WindowLiveness {
+        window_liveness(window_id)
+    }
+
     fn list_monitors(&self) -> Vec<MonitorInfo> {
         list_monitors()
     }
@@ -197,6 +201,16 @@ impl PlatformBackend for MacosBackend {
         max_nodes: usize,
     ) -> Result<UiTreeSnapshot, CoreError> {
         MacAxBackend::get_ui_tree(window, max_depth, max_nodes)
+    }
+
+    fn get_ui_tree_with_deadline(
+        &self,
+        window: &WindowInfo,
+        max_depth: usize,
+        max_nodes: usize,
+        deadline: std::time::Instant,
+    ) -> Result<UiTreeSnapshot, CoreError> {
+        MacAxBackend::get_ui_tree_with_deadline(window, max_depth, max_nodes, deadline)
     }
 
     fn supports_secure_field_scan(&self) -> bool {

@@ -2,35 +2,34 @@ use std::time::{Duration, Instant};
 
 use crunch_mouse_core::{
     AllowedOp, BackendCapabilities, BackendKind, CoreError, ElementAction, EngineState,
-    ExecutionOutcome, InputAction, InputBackend, RectI32, SideEffectReport, UiElementNode,
-    UiTreeSnapshot, VerificationStatus, WindowInfo,
+    ExecutionOutcome, FieldProtection, InputAction, InputBackend, RectI32, SideEffectReport,
+    UiElementNode, UiTreeSnapshot, VerificationStatus, WindowInfo,
 };
 use crunch_mouse_runtime::SecureFieldScan;
-use windows::core::{Interface, BSTR, VARIANT};
-use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+use windows::core::{Interface, BSTR, HRESULT, VARIANT};
+use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL, RPC_E_CHANGED_MODE, S_OK};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::UI::Accessibility::{
     AutomationElementMode_None, CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2,
-    IUIAutomationElement, TreeScope_Subtree, UIA_BoundingRectanglePropertyId,
-    UIA_IsPasswordPropertyId,
-    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationScrollPattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
-    IUIAutomationValuePattern, ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement,
-    ScrollAmount_NoAmount, ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement,
-    ToggleState_Indeterminate, ToggleState_Off, ToggleState_On, UIA_ButtonControlTypeId,
+    IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
+    IUIAutomationTreeWalker, IUIAutomationValuePattern, ScrollAmount_LargeDecrement,
+    ScrollAmount_LargeIncrement, ScrollAmount_NoAmount, ScrollAmount_SmallDecrement,
+    ScrollAmount_SmallIncrement, ToggleState_Indeterminate, ToggleState_Off, ToggleState_On,
+    TreeScope_Subtree, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
     UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId, UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId,
-    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId,
-    UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId,
-    UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_PaneControlTypeId,
-    UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId, UIA_ScrollPatternId,
-    UIA_SelectionItemPatternId, UIA_SliderControlTypeId, UIA_StatusBarControlTypeId,
-    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
-    UIA_TitleBarControlTypeId, UIA_TogglePatternId, UIA_ToolBarControlTypeId,
-    UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
-    UIA_WindowControlTypeId, UIA_CONTROLTYPE_ID,
+    UIA_E_NOTSUPPORTED, UIA_EditControlTypeId, UIA_ExpandCollapsePatternId,
+    UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
+    UIA_InvokePatternId, UIA_IsPasswordPropertyId, UIA_ListControlTypeId,
+    UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
+    UIA_ScrollBarControlTypeId, UIA_ScrollPatternId, UIA_SelectionItemPatternId,
+    UIA_SliderControlTypeId, UIA_StatusBarControlTypeId, UIA_TabControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TitleBarControlTypeId,
+    UIA_TogglePatternId, UIA_ToolBarControlTypeId, UIA_TreeControlTypeId,
+    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId, UIA_CONTROLTYPE_ID,
 };
 
 use crate::window_discovery::{get_foreground_hwnd, u64_to_hwnd};
@@ -144,6 +143,60 @@ impl UiAutomationBackend {
         }
     }
 
+    fn create_uia_strict_deadline(
+        deadline: Instant,
+    ) -> Result<(ComGuard, IUIAutomation, IUIAutomation2), CoreError> {
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
+            return Err(CoreError::BackendExecutionFailed {
+                backend: "ui_automation".into(),
+                message: "ui tree poll timed out before UIA init".into(),
+            });
+        }
+        let guard = ComGuard::init()?;
+        // Strict deadline mode requires CUIAutomation8 + IUIAutomation2 timeouts (no v1 fallback).
+        let uia: IUIAutomation =
+            unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }.map_err(
+                |e| CoreError::BackendExecutionFailed {
+                    backend: "ui_automation".into(),
+                    message: format!("CoCreateInstance(CUIAutomation8) failed: {e}"),
+                },
+            )?;
+        let uia2 = uia
+            .cast::<IUIAutomation2>()
+            .map_err(|e| CoreError::BackendExecutionFailed {
+                backend: "ui_automation".into(),
+                message: format!("IUIAutomation2 cast failed: {e}"),
+            })?;
+        Self::rearm_uia_deadline(&uia2, deadline)?;
+        Ok((guard, uia, uia2))
+    }
+
+    fn rearm_uia_deadline(uia2: &IUIAutomation2, deadline: Instant) -> Result<(), CoreError> {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(CoreError::BackendExecutionFailed {
+                backend: "ui_automation".into(),
+                message: "ui tree poll timed out".into(),
+            });
+        }
+        let ms = u32::try_from(rem.as_millis()).unwrap_or(u32::MAX).max(1);
+        unsafe {
+            uia2.SetConnectionTimeout(ms).map_err(|e| {
+                CoreError::BackendExecutionFailed {
+                    backend: "ui_automation".into(),
+                    message: format!("SetConnectionTimeout failed: {e}"),
+                }
+            })?;
+            uia2.SetTransactionTimeout(ms).map_err(|e| {
+                CoreError::BackendExecutionFailed {
+                    backend: "ui_automation".into(),
+                    message: format!("SetTransactionTimeout failed: {e}"),
+                }
+            })?;
+        }
+        Ok(())
+    }
+
     /// Captures a structured UI Automation tree for `window` without stealing focus (FR-011).
     pub fn get_ui_tree(
         window: &WindowInfo,
@@ -166,6 +219,7 @@ impl UiAutomationBackend {
         })?;
 
         let mut count = 0usize;
+        let mut complete = true;
         let root = Self::build_node(
             &walker,
             &root_el,
@@ -175,7 +229,9 @@ impl UiAutomationBackend {
             max_depth,
             max_nodes.max(1),
             &mut count,
-        );
+            &mut complete,
+            None,
+        )?;
 
         Ok(UiTreeSnapshot {
             window_id: window.window_id,
@@ -183,6 +239,56 @@ impl UiAutomationBackend {
             untrusted_external_data: true,
             element_count: count,
             root,
+            complete,
+        })
+    }
+
+    /// Captures a structured UI Automation tree strictly bounded by an absolute `deadline`.
+    pub fn get_ui_tree_with_deadline(
+        window: &WindowInfo,
+        max_depth: usize,
+        max_nodes: usize,
+        deadline: Instant,
+    ) -> Result<UiTreeSnapshot, CoreError> {
+        let (_guard, uia, uia2) = Self::create_uia_strict_deadline(deadline)?;
+        Self::rearm_uia_deadline(&uia2, deadline)?;
+        let hwnd = u64_to_hwnd(window.hwnd);
+        let root_el = unsafe { uia.ElementFromHandle(hwnd) }.map_err(|e| {
+            CoreError::BackendExecutionFailed {
+                backend: "ui_automation".into(),
+                message: format!("ElementFromHandle failed: {e}"),
+            }
+        })?;
+        Self::rearm_uia_deadline(&uia2, deadline)?;
+        let walker = unsafe { uia.ControlViewWalker() }.map_err(|e| {
+            CoreError::BackendExecutionFailed {
+                backend: "ui_automation".into(),
+                message: format!("ControlViewWalker failed: {e}"),
+            }
+        })?;
+
+        let mut count = 0usize;
+        let mut complete = true;
+        let root = Self::build_node(
+            &walker,
+            &root_el,
+            "uia:0",
+            None,
+            0,
+            max_depth,
+            max_nodes.max(1),
+            &mut count,
+            &mut complete,
+            Some((&uia2, deadline)),
+        )?;
+
+        Ok(UiTreeSnapshot {
+            window_id: window.window_id,
+            captured_at_ms: EngineState::now_ms(),
+            untrusted_external_data: true,
+            element_count: count,
+            root,
+            complete,
         })
     }
 
@@ -285,6 +391,15 @@ impl UiAutomationBackend {
         false
     }
 
+    fn rearm_if_deadline(
+        deadline_ctx: Option<(&IUIAutomation2, Instant)>,
+    ) -> Result<(), CoreError> {
+        if let Some((uia2, deadline)) = deadline_ctx {
+            Self::rearm_uia_deadline(uia2, deadline)?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_node(
         walker: &IUIAutomationTreeWalker,
@@ -295,25 +410,49 @@ impl UiAutomationBackend {
         max_depth: usize,
         max_nodes: usize,
         count: &mut usize,
-    ) -> UiElementNode {
+        complete: &mut bool,
+        deadline_ctx: Option<(&IUIAutomation2, Instant)>,
+    ) -> Result<UiElementNode, CoreError> {
         *count += 1;
-        let name = unsafe { el.CurrentName() }
-            .map(|b| b.to_string())
-            .unwrap_or_default();
+
+        Self::rearm_if_deadline(deadline_ctx)?;
+        let protection = match unsafe { el.CurrentIsPassword() } {
+            Ok(flag) if !flag.as_bool() => FieldProtection::Public,
+            Ok(_) => FieldProtection::Protected,
+            Err(_) => {
+                *complete = false;
+                FieldProtection::Unknown
+            }
+        };
+
+        Self::rearm_if_deadline(deadline_ctx)?;
+        let name = match unsafe { el.CurrentName() } {
+            Ok(b) => b.to_string(),
+            Err(_) => {
+                *complete = false;
+                String::new()
+            }
+        };
+        Self::rearm_if_deadline(deadline_ctx)?;
         let automation_id = unsafe { el.CurrentAutomationId() }
             .map(|b| b.to_string())
             .unwrap_or_default();
+        Self::rearm_if_deadline(deadline_ctx)?;
         let class_name = unsafe { el.CurrentClassName() }
             .map(|b| b.to_string())
             .unwrap_or_default();
+        Self::rearm_if_deadline(deadline_ctx)?;
         let control_type = unsafe { el.CurrentControlType() }
             .map(control_type_name)
             .unwrap_or("Unknown")
             .to_string();
+        Self::rearm_if_deadline(deadline_ctx)?;
         let bounding_rect = unsafe { el.CurrentBoundingRectangle() }
             .map(|r| RectI32::new(r.left, r.top, r.right, r.bottom))
             .unwrap_or_default();
+        Self::rearm_if_deadline(deadline_ctx)?;
         let enabled = unsafe { el.CurrentIsEnabled() }.ok().map(|b| b.as_bool());
+        Self::rearm_if_deadline(deadline_ctx)?;
         let offscreen = unsafe { el.CurrentIsOffscreen() }
             .map(|b| b.as_bool())
             .unwrap_or(true);
@@ -326,23 +465,35 @@ impl UiAutomationBackend {
         let mut value = None;
         let mut toggle_state = None;
 
+        Self::rearm_if_deadline(deadline_ctx)?;
         if unsafe { el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
             .is_ok()
         {
             supported_patterns.push("Invoke".to_string());
         }
-        if let Ok(vp) =
-            unsafe { el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
-        {
-            supported_patterns.push("Value".to_string());
-            if matches!(unsafe { el.CurrentIsPassword() }, Ok(flag) if !flag.as_bool()) {
-                value = unsafe { vp.CurrentValue() }.ok().map(|v| v.to_string());
+        Self::rearm_if_deadline(deadline_ctx)?;
+        match unsafe { el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) } {
+            Ok(vp) => {
+                supported_patterns.push("Value".to_string());
+                if protection == FieldProtection::Public {
+                    Self::rearm_if_deadline(deadline_ctx)?;
+                    match unsafe { vp.CurrentValue() } {
+                        Ok(v) => value = Some(v.to_string()),
+                        Err(_) => *complete = false,
+                    }
+                }
+            }
+            Err(err) if is_uia_pattern_absent(err.code()) => {}
+            Err(_) => {
+                *complete = false;
             }
         }
+        Self::rearm_if_deadline(deadline_ctx)?;
         if let Ok(tp) =
             unsafe { el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) }
         {
             supported_patterns.push("Toggle".to_string());
+            Self::rearm_if_deadline(deadline_ctx)?;
             if let Ok(st) = unsafe { tp.CurrentToggleState() } {
                 let s = if st == ToggleState_On {
                     "on"
@@ -356,6 +507,7 @@ impl UiAutomationBackend {
                 toggle_state = Some(s.to_string());
             }
         }
+        Self::rearm_if_deadline(deadline_ctx)?;
         if unsafe {
             el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
                 UIA_ExpandCollapsePatternId,
@@ -365,11 +517,13 @@ impl UiAutomationBackend {
         {
             supported_patterns.push("ExpandCollapse".to_string());
         }
+        Self::rearm_if_deadline(deadline_ctx)?;
         if unsafe { el.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId) }
             .is_ok()
         {
             supported_patterns.push("Scroll".to_string());
         }
+        Self::rearm_if_deadline(deadline_ctx)?;
         if unsafe {
             el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
         }
@@ -379,34 +533,63 @@ impl UiAutomationBackend {
         }
 
         let mut children = Vec::new();
-        if depth < max_depth && *count < max_nodes {
-            if let Ok(mut child) = unsafe { walker.GetFirstChildElement(el) } {
-                let mut idx = 0usize;
-                loop {
-                    if *count >= max_nodes {
-                        break;
-                    }
-                    let child_id = format!("{id}.{idx}");
-                    children.push(Self::build_node(
-                        walker,
-                        &child,
-                        &child_id,
-                        Some(id.to_string()),
-                        depth + 1,
-                        max_depth,
-                        max_nodes,
-                        count,
-                    ));
-                    idx += 1;
-                    match unsafe { walker.GetNextSiblingElement(&child) } {
-                        Ok(next) => child = next,
-                        Err(_) => break,
+        Self::rearm_if_deadline(deadline_ctx)?;
+        match unsafe { walker.GetFirstChildElement(el) } {
+            Ok(mut child) => {
+                if depth >= max_depth || *count >= max_nodes {
+                    *complete = false;
+                } else {
+                    let mut idx = 0usize;
+                    loop {
+                        if *count >= max_nodes {
+                            *complete = false;
+                            break;
+                        }
+                        let child_id = format!("{id}.{idx}");
+                        children.push(Self::build_node(
+                            walker,
+                            &child,
+                            &child_id,
+                            Some(id.to_string()),
+                            depth + 1,
+                            max_depth,
+                            max_nodes,
+                            count,
+                            complete,
+                            deadline_ctx,
+                        )?);
+                        idx += 1;
+                        Self::rearm_if_deadline(deadline_ctx)?;
+                        match unsafe { walker.GetNextSiblingElement(&child) } {
+                            Ok(next) => child = next,
+                            Err(err) if is_uia_walker_end(err.code()) => break,
+                            Err(_) => {
+                                if deadline_ctx.is_some_and(|(_, dl)| Instant::now() >= dl) {
+                                    return Err(CoreError::BackendExecutionFailed {
+                                        backend: "ui_automation".into(),
+                                        message: "ui tree poll timed out".into(),
+                                    });
+                                }
+                                *complete = false;
+                                break;
+                            }
+                        }
                     }
                 }
             }
+            Err(err) if is_uia_walker_end(err.code()) => {}
+            Err(_) => {
+                if deadline_ctx.is_some_and(|(_, dl)| Instant::now() >= dl) {
+                    return Err(CoreError::BackendExecutionFailed {
+                        backend: "ui_automation".into(),
+                        message: "ui tree poll timed out".into(),
+                    });
+                }
+                *complete = false;
+            }
         }
 
-        UiElementNode {
+        Ok(UiElementNode {
             element_id: id.to_string(),
             name,
             control_type,
@@ -420,7 +603,8 @@ impl UiAutomationBackend {
             supported_patterns,
             parent_id,
             children,
-        }
+            protection,
+        })
     }
 
     fn locate_element(
@@ -812,6 +996,17 @@ impl InputBackend for UiAutomationBackend {
     }
 }
 
+fn is_uia_pattern_absent(code: HRESULT) -> bool {
+    code == S_OK
+        || code == E_NOINTERFACE
+        || code == E_NOTIMPL
+        || code == HRESULT(UIA_E_NOTSUPPORTED as i32)
+}
+
+fn is_uia_walker_end(code: HRESULT) -> bool {
+    code == S_OK
+}
+
 #[allow(non_upper_case_globals)]
 fn control_type_name(id: UIA_CONTROLTYPE_ID) -> &'static str {
     match id {
@@ -842,5 +1037,46 @@ fn control_type_name(id: UIA_CONTROLTYPE_ID) -> &'static str {
         UIA_TreeItemControlTypeId => "TreeItem",
         UIA_WindowControlTypeId => "Window",
         _ => "Control",
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::E_FAIL;
+
+    #[test]
+    fn uia_pattern_absence_and_walker_end_classification() {
+        assert!(is_uia_pattern_absent(S_OK));
+        assert!(is_uia_pattern_absent(windows::core::Error::empty().code()));
+        assert!(is_uia_pattern_absent(E_NOINTERFACE));
+        assert!(is_uia_pattern_absent(E_NOTIMPL));
+        assert!(is_uia_pattern_absent(HRESULT(UIA_E_NOTSUPPORTED as i32)));
+        assert!(!is_uia_pattern_absent(E_FAIL));
+
+        assert!(is_uia_walker_end(S_OK));
+        assert!(is_uia_walker_end(windows::core::Error::empty().code()));
+        assert!(!is_uia_walker_end(E_FAIL));
+    }
+
+    #[test]
+    fn uia_tree_with_deadline_is_complete_for_window_without_value_pattern_nodes() {
+        let app = crate::test_app::TestWin32App::spawn("crunch-mouse-uia-complete", 120, 120, 320, 220)
+            .expect("spawn test app");
+        let win = crate::window_discovery::resolve_window_id(
+            app.window_id().expect("window_id"),
+            &|_| None,
+        )
+            .expect("resolve test app");
+        let tree = UiAutomationBackend::get_ui_tree_with_deadline(
+            &win,
+            8,
+            512,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .expect("get_ui_tree_with_deadline");
+        assert!(tree.complete, "TestWin32App tree without ValuePattern controls should be complete");
+        assert_eq!(tree.root.protection, FieldProtection::Public);
     }
 }

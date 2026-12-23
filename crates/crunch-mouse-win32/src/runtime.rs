@@ -6,14 +6,14 @@ use std::time::Duration;
 use crunch_mouse_core::{
     CaptureResult, CaptureTarget, CoreError, DialogInfo, DialogInheritancePolicy, HeldInputRelease,
     HumanActivitySample, InputBackend, MonitorInfo, PointI32, RectI32, UiTreeSnapshot, WindowId,
-    WindowInfo,
+    WindowInfo, WindowLiveness,
 };
 pub use crunch_mouse_runtime::{ConfigurableBackend, MouseRuntime, RuntimeConfig};
 use crunch_mouse_runtime::{
     CaptureOptions, HotkeyConfig, HotkeyHost, OverlayHost, PlatformBackend, PlatformCapabilities,
     SecureFieldScan, SideEffectProbe,
 };
-use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
 
 use crate::capture_pool::WgcSessionPool;
 use crate::cdp::AutoChromeCdpBackend;
@@ -135,6 +135,25 @@ impl PlatformBackend for Win32Backend {
         !hwnd.0.is_null() && unsafe { IsWindow(hwnd) }.as_bool()
     }
 
+    fn window_liveness(&self, window_id: WindowId) -> WindowLiveness {
+        let hwnd = u64_to_hwnd(window_id.hwnd);
+        if hwnd.0.is_null() || !unsafe { IsWindow(hwnd) }.as_bool() {
+            return WindowLiveness::Closed;
+        }
+        if resolve_window_id(window_id, &|_| None)
+            .is_some_and(|info| info.window_id == window_id)
+        {
+            return WindowLiveness::Alive;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid != 0 && pid != window_id.pid {
+            WindowLiveness::Closed
+        } else {
+            WindowLiveness::Unknown
+        }
+    }
+
     fn list_monitors(&self) -> Vec<MonitorInfo> {
         list_monitors()
     }
@@ -188,6 +207,16 @@ impl PlatformBackend for Win32Backend {
         max_nodes: usize,
     ) -> Result<UiTreeSnapshot, CoreError> {
         UiAutomationBackend::get_ui_tree(window, max_depth, max_nodes)
+    }
+
+    fn get_ui_tree_with_deadline(
+        &self,
+        window: &WindowInfo,
+        max_depth: usize,
+        max_nodes: usize,
+        deadline: std::time::Instant,
+    ) -> Result<UiTreeSnapshot, CoreError> {
+        UiAutomationBackend::get_ui_tree_with_deadline(window, max_depth, max_nodes, deadline)
     }
 
     fn window_has_password_edit(&self, window: &WindowInfo) -> bool {

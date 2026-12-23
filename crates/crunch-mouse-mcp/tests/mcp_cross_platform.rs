@@ -62,7 +62,7 @@ fn mcp_cross_platform_stub_backend_lifecycle_and_capabilities() {
         &runtime,
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
     );
-    assert_eq!(list_tools["result"]["tools"].as_array().unwrap().len(), 36);
+    assert_eq!(list_tools["result"]["tools"].as_array().unwrap().len(), 37);
     assert_eq!(
         list_tools["result"]["tools"]
             .as_array()

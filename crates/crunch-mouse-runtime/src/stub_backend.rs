@@ -3,6 +3,7 @@ use std::sync::RwLock;
 
 use crunch_mouse_core::{
     CaptureResult, CaptureStatus, CaptureTarget, CoreError, UiTreeSnapshot, WindowId, WindowInfo,
+    WindowLiveness,
 };
 
 use crate::image_ops::CaptureOptions;
@@ -36,6 +37,13 @@ impl StubPlatformBackend {
         let mut guard = self.virtual_windows.write().unwrap();
         guard.retain(|w| w.window_id != window.window_id);
         guard.push(window);
+    }
+
+    pub fn remove_window(&self, window_id: WindowId) {
+        self.virtual_windows
+            .write()
+            .unwrap()
+            .retain(|w| w.window_id != window_id);
     }
 
     pub fn clear_windows(&self) {
@@ -110,6 +118,20 @@ impl PlatformBackend for StubPlatformBackend {
                 w.owner_agent = owner_lookup(w.window_id);
                 w
             })
+    }
+
+    fn window_liveness(&self, window_id: WindowId) -> WindowLiveness {
+        if self
+            .virtual_windows
+            .read()
+            .unwrap()
+            .iter()
+            .any(|w| w.window_id == window_id)
+        {
+            WindowLiveness::Alive
+        } else {
+            WindowLiveness::Closed
+        }
     }
 
     fn get_ui_tree(

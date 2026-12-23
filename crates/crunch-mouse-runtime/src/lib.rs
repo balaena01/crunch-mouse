@@ -13,8 +13,16 @@ pub mod redaction;
 pub mod runtime;
 pub mod stub_backend;
 mod verify;
+pub mod wait;
 
 pub use verify::{ActionExpectation, ActionOptions};
+pub use wait::{
+    OwnerGenCheck, QueuedContext, WaitCondition, WaitMatchMode, WaitOptions, WaitOutcome,
+    WaitPauseReason, WaitStatus, WaitTimeoutReason, MAX_CONCURRENT_WAITS, WAIT_DEFAULT_MAX_DEPTH,
+    WAIT_DEFAULT_MAX_NODES, WAIT_DEFAULT_POLL_INTERVAL_MS, WAIT_DEFAULT_TIMEOUT_MS,
+    WAIT_MAX_DEPTH, WAIT_MAX_NODES, WAIT_MAX_POLL_INTERVAL_MS, WAIT_MAX_TEXT_BYTES,
+    WAIT_MAX_TEXT_CHARS, WAIT_MAX_TIMEOUT_MS, WAIT_MIN_POLL_INTERVAL_MS, WAIT_SINGLE_POLL_CAP_MS,
+};
 
 pub use app_adapter::{JsonRpcAppAdapter, JsonRpcAppAdapterConfig};
 pub use cdp::{validate_loopback_host, CdpBackend, CdpEndpointConfig};

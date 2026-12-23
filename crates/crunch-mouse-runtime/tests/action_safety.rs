@@ -318,6 +318,7 @@ impl PlatformBackend for Fixture {
             captured_at_ms: 0,
             element_count: 1,
             untrusted_external_data: true,
+            complete: true,
             root: UiElementNode {
                 element_id: "adapter:submit".into(),
                 automation_id: "submit".into(),
@@ -337,6 +338,7 @@ impl PlatformBackend for Fixture {
                 supported_patterns: vec![],
                 parent_id: None,
                 children: vec![],
+                protection: crunch_mouse_core::FieldProtection::Public,
             },
         })
     }

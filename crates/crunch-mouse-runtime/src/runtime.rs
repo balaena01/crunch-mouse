@@ -17,7 +17,7 @@ use crunch_mouse_core::{
     KernelMode, KernelRequest, KernelResource, KernelStatus, LockGrant, LockMode, LockWaitPolicy,
     OperationMode, PointF64, PointI32, PreemptionTransition, RectI32, ReplayMode, ReplayStepResult,
     ReplayStepStatus, ReplaySummary, ResourceKind, ResumePolicy, RustMirrorGate, UiTreeSnapshot,
-    VerificationStatus, VirtualCursor, WindowId, WindowInfo,
+    VerificationStatus, VirtualCursor, WindowId, WindowInfo, WindowLiveness,
 };
 
 use crate::app_adapter::{JsonRpcAppAdapter, JsonRpcAppAdapterConfig};
@@ -31,7 +31,12 @@ use crate::platform::{
 };
 use crate::redaction::{RedactionGate, RedactionOutcome, SecureFieldScan, SECURE_SCAN_BUDGET};
 use crate::verify::{tree_identity, unique_element, BeforeAction, TreeStamp};
-use crate::{ActionExpectation, ActionOptions, DeliveryOptions, FrameRequest, FrameTransfer};
+use crate::wait::{compute_poll_deadline, validate_agent_cursor, ActiveWaits};
+use crate::{
+    ActionExpectation, ActionOptions, DeliveryOptions, FrameRequest, FrameTransfer, OwnerGenCheck,
+    QueuedContext, WaitCondition, WaitOptions, WaitOutcome, WaitPauseReason, WaitStatus,
+    WaitTimeoutReason,
+};
 
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -268,6 +273,7 @@ pub struct MouseRuntime<B: PlatformBackend> {
     kernel_registered_agents: Mutex<HashSet<String>>,
     request_order: Order,
     operation_order: Order,
+    active_waits: ActiveWaits,
     tree_stamps: Mutex<(u64, HashMap<String, TreeStamp>)>,
     snapshot_scopes: Mutex<HashMap<String, SnapshotScope>>,
     operation_ids: Mutex<HashMap<(String, String), Instant>>,
@@ -464,6 +470,7 @@ impl<B: PlatformBackend> MouseRuntime<B> {
             kernel_registered_agents: Mutex::new(HashSet::new()),
             request_order: Order::default(),
             operation_order: Order::default(),
+            active_waits: ActiveWaits::default(),
             tree_stamps: Mutex::new((0, HashMap::new())),
             snapshot_scopes: Mutex::new(HashMap::new()),
             operation_ids: Mutex::new(HashMap::new()),
@@ -491,7 +498,20 @@ impl<B: PlatformBackend> MouseRuntime<B> {
         cursor: Option<&str>,
         active_agent: Option<(&str, (u64, u64))>,
     ) -> Result<impl Drop + '_, CoreError> {
-        let Some((agent, generation)) = active_agent else {
+        self.begin_window_request_with_context(
+            window,
+            cursor,
+            active_agent.map(|(agent, generation)| (agent, QueuedContext::unchecked(generation))),
+        )
+    }
+
+    pub fn begin_window_request_with_context(
+        &self,
+        window: WindowId,
+        cursor: Option<&str>,
+        active_agent: Option<(&str, QueuedContext)>,
+    ) -> Result<impl Drop + '_, CoreError> {
+        let Some((agent, ctx)) = active_agent else {
             // Cleanup and release must also work during a pause or stop.
             return Ok(self.request_order.enter(window, cursor));
         };
@@ -499,7 +519,7 @@ impl<B: PlatformBackend> MouseRuntime<B> {
         self.request_order.enter_checked(
             window,
             cursor,
-            Some(&|| self.check_generation(agent, generation)),
+            Some(&|| self.check_generation_and_owner(agent, window, ctx)),
         )
     }
 
@@ -530,6 +550,44 @@ impl<B: PlatformBackend> MouseRuntime<B> {
         st.check_agent_not_paused_or_stopped(agent)
     }
 
+    fn check_owner_gen_locked(
+        st: &EngineState,
+        agent: &str,
+        window: WindowId,
+        owner_gen: OwnerGenCheck,
+    ) -> Result<(), CoreError> {
+        match owner_gen {
+            OwnerGenCheck::Unchecked => Ok(()),
+            OwnerGenCheck::Unowned => Err(CoreError::WindowNotAcquired {
+                window_id: window,
+                agent_id: agent.to_string(),
+            }),
+            OwnerGenCheck::Fixed(expected) => {
+                if st.owner_of(window) != Some(agent) || st.ownership_generation(window) != expected
+                {
+                    Err(CoreError::TargetMismatch)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    fn check_generation_and_owner(
+        &self,
+        agent: &str,
+        window: WindowId,
+        ctx: QueuedContext,
+    ) -> Result<(), CoreError> {
+        self.check_emergency_atomic()?;
+        let st = self.state.lock().unwrap();
+        if st.interruption_generation(agent) != ctx.generation {
+            return Err(CoreError::TargetMismatch);
+        }
+        st.check_agent_not_paused_or_stopped(agent)?;
+        Self::check_owner_gen_locked(&st, agent, window, ctx.owner_gen)
+    }
+
     pub fn platform_name(&self) -> &'static str {
         self.backend.platform_name()
     }
@@ -538,6 +596,25 @@ impl<B: PlatformBackend> MouseRuntime<B> {
     /// even if the agent has already resumed before a worker becomes available.
     pub fn interruption_generation(&self, agent: &str) -> (u64, u64) {
         self.state.lock().unwrap().interruption_generation(agent)
+    }
+
+    pub fn ownership_generation(&self, window_id: WindowId) -> u64 {
+        self.state.lock().unwrap().ownership_generation(window_id)
+    }
+
+    /// Reads both current owner and ownership generation in a single `state.lock()` critical section.
+    pub fn owner_and_generation(&self, window_id: WindowId) -> (Option<String>, u64) {
+        let st = self.state.lock().unwrap();
+        let (owner, gen) = st.owner_and_generation(window_id);
+        (owner.map(str::to_string), gen)
+    }
+
+    pub fn has_active_wait(&self, agent_id: &str, window_id: WindowId) -> bool {
+        self.active_waits.contains(agent_id, window_id)
+    }
+
+    pub fn active_wait_keys(&self) -> Vec<(String, WindowId)> {
+        self.active_waits.keys()
     }
 
     /// One reservation covers preparation, dispatch, and verification. Do not store payloads
@@ -811,6 +888,24 @@ impl<B: PlatformBackend> MouseRuntime<B> {
             .ok_or(CoreError::WindowNotFound { window_id })
     }
 
+    /// Resolves a `WindowId` bounded by an absolute `deadline` (protects Wayland D-Bus discovery).
+    pub fn resolve_window_with_deadline(
+        &self,
+        window_id: WindowId,
+        deadline: Instant,
+    ) -> Result<WindowInfo, CoreError> {
+        let owner = self
+            .state
+            .lock()
+            .unwrap()
+            .owner_of(window_id)
+            .map(str::to_string);
+        self.backend
+            .resolve_window_with_deadline(window_id, &|_| owner.clone(), deadline)
+            .filter(|live| live.window_id == window_id)
+            .ok_or(CoreError::WindowNotFound { window_id })
+    }
+
     /// Queries capabilities across all registered backends for a window (FR-005).
     pub fn get_capabilities(
         &self,
@@ -949,6 +1044,24 @@ impl<B: PlatformBackend> MouseRuntime<B> {
         wait_policy: LockWaitPolicy,
         generation: (u64, u64),
     ) -> Result<LockGrant, CoreError> {
+        self.acquire_resource_if_current_with_gen(
+            agent_id,
+            resource,
+            lock_mode,
+            wait_policy,
+            generation,
+        )
+        .map(|(grant, _)| grant)
+    }
+
+    pub fn acquire_resource_if_current_with_gen(
+        &self,
+        agent_id: &str,
+        resource: ResourceKind,
+        lock_mode: LockMode,
+        wait_policy: LockWaitPolicy,
+        generation: (u64, u64),
+    ) -> Result<(LockGrant, Option<u64>), CoreError> {
         let validate = || self.check_generation(agent_id, generation);
         validate()?;
         self.ensure_agent_registered_in_kernel(agent_id, None)?;
@@ -995,9 +1108,17 @@ impl<B: PlatformBackend> MouseRuntime<B> {
                     {
                         Err(CoreError::TargetMismatch)
                     }
-                    KernelDecision::Accept => {
-                        st.acquire_resource(agent_id, resource.clone(), lock_mode)
-                    }
+                    KernelDecision::Accept => st
+                        .acquire_resource(agent_id, resource.clone(), lock_mode)
+                        .map(|grant| {
+                            let gen = match (&resource, lock_mode) {
+                                (ResourceKind::Window { window_id }, LockMode::ExclusiveWrite) => {
+                                    Some(st.ownership_generation(*window_id))
+                                }
+                                _ => None,
+                            };
+                            (grant, gen)
+                        }),
                     KernelDecision::Reject { reason } => {
                         match st.check_resource(agent_id, &resource, lock_mode) {
                             Err(e) => Err(e),
@@ -1015,7 +1136,7 @@ impl<B: PlatformBackend> MouseRuntime<B> {
             }
             drop(operation);
             match res {
-                Ok(grant) => return Ok(grant),
+                Ok(grant_and_gen) => return Ok(grant_and_gen),
                 Err(err @ CoreError::ResourceLocked { .. }) => {
                     let Some(end) = deadline else {
                         return Err(err);
@@ -1124,6 +1245,24 @@ impl<B: PlatformBackend> MouseRuntime<B> {
         lock_process: bool,
         generation: (u64, u64),
     ) -> Result<WindowInfo, CoreError> {
+        self.acquire_window_if_current_with_gen(
+            agent_id,
+            window_id,
+            cursor_id,
+            lock_process,
+            generation,
+        )
+        .map(|(info, _)| info)
+    }
+
+    pub fn acquire_window_if_current_with_gen(
+        &self,
+        agent_id: &str,
+        window_id: WindowId,
+        cursor_id: Option<&str>,
+        lock_process: bool,
+        generation: (u64, u64),
+    ) -> Result<(WindowInfo, u64), CoreError> {
         let _operation = self.operation_order.enter_checked(
             window_id,
             cursor_id,
@@ -1180,18 +1319,22 @@ impl<B: PlatformBackend> MouseRuntime<B> {
                 Err(CoreError::TargetMismatch)
             } else {
                 st.acquire_window_opts(agent_id, &live, cursor_id, lock_process)
+                    .map(|()| st.ownership_generation(window_id))
             }
         };
-        if let Err(err) = local {
-            if lock_process {
-                self.restore_kernel_grant(agent_id, KernelResource::Process { pid: live.pid });
+        let owner_gen = match local {
+            Ok(gen) => gen,
+            Err(err) => {
+                if lock_process {
+                    self.restore_kernel_grant(agent_id, KernelResource::Process { pid: live.pid });
+                }
+                self.restore_kernel_grant(agent_id, win_kres);
+                return Err(err);
             }
-            self.restore_kernel_grant(agent_id, win_kres);
-            return Err(err);
-        }
+        };
 
         self.sync_overlay();
-        self.resolve_window(window_id)
+        Ok((self.resolve_window(window_id)?, owner_gen))
     }
 
     pub fn release_window(&self, agent_id: &str, window_id: WindowId) -> Result<(), CoreError> {
@@ -1226,6 +1369,29 @@ impl<B: PlatformBackend> MouseRuntime<B> {
         color: Option<CursorColor>,
         auto_create_cursor: bool,
     ) -> Result<(VirtualCursor, WindowInfo), CoreError> {
+        self.assign_window_with_gen(
+            agent_id,
+            window_id,
+            task_id,
+            permissions,
+            character,
+            color,
+            auto_create_cursor,
+        )
+        .map(|(cursor, win, _)| (cursor, win))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn assign_window_with_gen(
+        &self,
+        agent_id: &str,
+        window_id: WindowId,
+        task_id: Option<String>,
+        permissions: Option<AgentPermissions>,
+        character: Option<CharacterProfile>,
+        color: Option<CursorColor>,
+        auto_create_cursor: bool,
+    ) -> Result<(VirtualCursor, WindowInfo, u64), CoreError> {
         let _operation = self.operation_order.enter(window_id, None);
         self.check_emergency_atomic()?;
         let live = self.resolve_window(window_id)?;
@@ -1255,24 +1421,28 @@ impl<B: PlatformBackend> MouseRuntime<B> {
         )?;
 
         let permissions_changed = permissions.is_some();
-        let cursor = match self.state.lock().unwrap().assign_window(
-            agent_id,
-            &live,
-            task_id,
-            permissions,
-            character,
-            color,
-            auto_create_cursor,
-        ) {
-            Ok(c) => c,
-            Err(err) => {
-                if !already_owned {
-                    let _ = self.kernel_gate.check_step(&KernelRequest::UnassignWindow {
-                        agent_id: agent_id.to_string(),
-                        window_id: window_id.canonical(),
-                    });
+        let (cursor, owner_gen) = {
+            let mut st = self.state.lock().unwrap();
+            match st.assign_window(
+                agent_id,
+                &live,
+                task_id,
+                permissions,
+                character,
+                color,
+                auto_create_cursor,
+            ) {
+                Ok(c) => (c, st.ownership_generation(window_id)),
+                Err(err) => {
+                    drop(st);
+                    if !already_owned {
+                        let _ = self.kernel_gate.check_step(&KernelRequest::UnassignWindow {
+                            agent_id: agent_id.to_string(),
+                            window_id: window_id.canonical(),
+                        });
+                    }
+                    return Err(err);
                 }
-                return Err(err);
             }
         };
 
@@ -1281,7 +1451,7 @@ impl<B: PlatformBackend> MouseRuntime<B> {
         }
         self.sync_overlay();
         let updated_win = self.resolve_window(window_id)?;
-        Ok((cursor, updated_win))
+        Ok((cursor, updated_win, owner_gen))
     }
 
     /// Revokes a GM window assignment and releases locks & held inputs (Phase 3).
@@ -1315,6 +1485,29 @@ impl<B: PlatformBackend> MouseRuntime<B> {
         to_color: Option<CursorColor>,
         note: Option<String>,
     ) -> Result<HandoffOutcome, CoreError> {
+        self.handoff_window_with_gen(
+            from_agent_id,
+            to_agent_id,
+            window_id,
+            to_task_id,
+            to_character,
+            to_color,
+            note,
+        )
+        .map(|(outcome, _)| outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn handoff_window_with_gen(
+        &self,
+        from_agent_id: &str,
+        to_agent_id: &str,
+        window_id: WindowId,
+        to_task_id: Option<String>,
+        to_character: Option<CharacterProfile>,
+        to_color: Option<CursorColor>,
+        note: Option<String>,
+    ) -> Result<(HandoffOutcome, u64), CoreError> {
         let _operation = self.operation_order.enter(window_id, None);
         self.check_emergency_atomic()?;
         let live = self.resolve_window(window_id)?;
@@ -1333,7 +1526,7 @@ impl<B: PlatformBackend> MouseRuntime<B> {
             },
         )?;
 
-        let (outcome, releases, entry) = {
+        let (outcome, releases, entry, owner_gen) = {
             let mut st = self.state.lock().unwrap();
             let (out, rels) = st.handoff_window(
                 from_agent_id,
@@ -1344,6 +1537,7 @@ impl<B: PlatformBackend> MouseRuntime<B> {
                 to_color,
                 note.clone(),
             )?;
+            let gen = st.ownership_generation(window_id);
             let audit_action = InputAction::Move { x: 0, y: 0 };
             let entry = st.record_audit(
                 to_agent_id,
@@ -1361,14 +1555,14 @@ impl<B: PlatformBackend> MouseRuntime<B> {
                 false,
                 None,
             );
-            (out, rels, entry)
+            (out, rels, entry, gen)
         };
 
         self.held.release(&releases);
         self.forget_target(window_id);
         self.write_audit_jsonl(&entry);
         self.sync_overlay();
-        Ok(outcome)
+        Ok((outcome, owner_gen))
     }
 
     /// Updates GUI task progress (`0..=100`), `task_id`, and `activity_label` on a cursor (Phase 3).
@@ -2138,6 +2332,25 @@ impl<B: PlatformBackend> MouseRuntime<B> {
         duration_ms: u64,
         generation: (u64, u64),
     ) -> Result<(), CoreError> {
+        self.smooth_slide_cursor_with_context(
+            agent_id,
+            cursor_id,
+            window_id,
+            target_client,
+            duration_ms,
+            QueuedContext::unchecked(generation),
+        )
+    }
+
+    pub fn smooth_slide_cursor_with_context(
+        &self,
+        agent_id: &str,
+        cursor_id: &str,
+        window_id: WindowId,
+        target_client: PointI32,
+        duration_ms: u64,
+        ctx: QueuedContext,
+    ) -> Result<(), CoreError> {
         let dur_ms = duration_ms.min(3_000);
         if dur_ms == 0 {
             return Ok(());
@@ -2146,18 +2359,19 @@ impl<B: PlatformBackend> MouseRuntime<B> {
         let _operation = self.operation_order.enter_checked(
             window_id,
             Some(cursor_id),
-            Some(&|| self.check_generation(agent_id, generation)),
+            Some(&|| self.check_generation_and_owner(agent_id, window_id, ctx)),
         )?;
         let live = self.resolve_window(window_id)?;
 
         if self.backend.observation_only(window_id) {
             return Err(CoreError::TargetMismatch);
         }
-        let start_desktop = {
+        let (start_desktop, start_owner_gen) = {
             let mut st = self.state.lock().unwrap();
-            if st.interruption_generation(agent_id) != generation {
+            if st.interruption_generation(agent_id) != ctx.generation {
                 return Err(CoreError::TargetMismatch);
             }
+            Self::check_owner_gen_locked(&st, agent_id, window_id, ctx.owner_gen)?;
             st.authorize_action(
                 agent_id,
                 cursor_id,
@@ -2168,14 +2382,17 @@ impl<B: PlatformBackend> MouseRuntime<B> {
                 },
                 None,
             )?;
-            st.get_cursor(cursor_id)
+            let gen = st.ownership_generation(window_id);
+            let pos = st
+                .get_cursor(cursor_id)
                 .map(|c| c.position)
                 .unwrap_or_else(|| {
                     PointI32::new(
                         live.client_rect.left + live.client_rect.width() / 2,
                         live.client_rect.top + live.client_rect.height() / 2,
                     )
-                })
+                });
+            (pos, gen)
         };
 
         self.gate_step(
@@ -2192,14 +2409,19 @@ impl<B: PlatformBackend> MouseRuntime<B> {
         );
         let steps = ((dur_ms as f64) / 16.0).ceil().clamp(1.0, 188.0) as u32;
         let step_sleep = Duration::from_millis((dur_ms / u64::from(steps)).max(1));
+        let step_ctx = QueuedContext {
+            generation: ctx.generation,
+            owner_gen: OwnerGenCheck::Fixed(start_owner_gen),
+        };
 
         for s in 1..=steps {
             self.check_emergency_atomic()?;
             {
                 let mut st = self.state.lock().unwrap();
                 st.check_agent_not_paused_or_stopped(agent_id)?;
-                if st.interruption_generation(agent_id) != generation
+                if st.interruption_generation(agent_id) != ctx.generation
                     || st.owner_of(window_id) != Some(agent_id)
+                    || st.ownership_generation(window_id) != start_owner_gen
                 {
                     return Err(CoreError::TargetMismatch);
                 }
@@ -2216,7 +2438,7 @@ impl<B: PlatformBackend> MouseRuntime<B> {
             }
             self.sync_overlay();
             if s < steps {
-                self.wait_for_agent_if_current(agent_id, step_sleep, generation)?;
+                self.wait_for_agent_with_context(agent_id, Some(window_id), step_sleep, step_ctx)?;
             }
         }
         Ok(())
@@ -2237,15 +2459,50 @@ impl<B: PlatformBackend> MouseRuntime<B> {
         duration: Duration,
         generation: (u64, u64),
     ) -> Result<(), CoreError> {
+        self.wait_for_agent_with_context(
+            agent_id,
+            None,
+            duration,
+            QueuedContext::unchecked(generation),
+        )
+    }
+
+    pub fn wait_for_agent_with_context(
+        &self,
+        agent_id: &str,
+        window_id: Option<WindowId>,
+        duration: Duration,
+        ctx: QueuedContext,
+    ) -> Result<(), CoreError> {
         let start = Instant::now();
+        let initial_owner_gen = if let Some(wid) = window_id {
+            match ctx.owner_gen {
+                OwnerGenCheck::Fixed(g) => Some(OwnerGenCheck::Fixed(g)),
+                OwnerGenCheck::Unowned => Some(OwnerGenCheck::Unowned),
+                OwnerGenCheck::Unchecked => {
+                    let st = self.state.lock().unwrap();
+                    let (owner, gen) = st.owner_and_generation(wid);
+                    if owner == Some(agent_id) {
+                        Some(OwnerGenCheck::Fixed(gen))
+                    } else {
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        };
         loop {
             let sequence = self.signal.sequence();
             self.check_emergency_atomic()?;
             {
                 let st = self.state.lock().unwrap();
                 st.check_agent_not_paused_or_stopped(agent_id)?;
-                if st.interruption_generation(agent_id) != generation {
+                if st.interruption_generation(agent_id) != ctx.generation {
                     return Err(CoreError::TargetMismatch);
+                }
+                if let (Some(wid), Some(check)) = (window_id, initial_owner_gen) {
+                    Self::check_owner_gen_locked(&st, agent_id, wid, check)?;
                 }
             }
             let remaining = duration.saturating_sub(start.elapsed());
@@ -2255,6 +2512,598 @@ impl<B: PlatformBackend> MouseRuntime<B> {
             self.signal
                 .wait(sequence, remaining.min(Duration::from_secs(1)));
         }
+    }
+
+    /// Waits read-only for UI text to appear or disappear on an owned window (S1 `wait_until`).
+    ///
+    /// Never holds `request_order`, `operation_order`, or `state` Mutex across OS/CDP I/O or sleep.
+    pub fn wait_until(
+        &self,
+        agent_id: &str,
+        cursor_id: Option<&str>,
+        window_id: WindowId,
+        condition: &WaitCondition,
+        options: WaitOptions,
+    ) -> Result<WaitOutcome, CoreError> {
+        self.wait_until_with_context(
+            agent_id,
+            cursor_id,
+            window_id,
+            condition,
+            options,
+            QueuedContext::unchecked(self.interruption_generation(agent_id)),
+        )
+    }
+
+    pub fn wait_until_if_current(
+        &self,
+        agent_id: &str,
+        cursor_id: Option<&str>,
+        window_id: WindowId,
+        condition: &WaitCondition,
+        options: WaitOptions,
+        generation: (u64, u64),
+    ) -> Result<WaitOutcome, CoreError> {
+        self.wait_until_with_context(
+            agent_id,
+            cursor_id,
+            window_id,
+            condition,
+            options,
+            QueuedContext::unchecked(generation),
+        )
+    }
+
+    pub fn wait_until_with_context(
+        &self,
+        agent_id: &str,
+        cursor_id: Option<&str>,
+        window_id: WindowId,
+        condition: &WaitCondition,
+        options: WaitOptions,
+        ctx: QueuedContext,
+    ) -> Result<WaitOutcome, CoreError> {
+        validate_agent_cursor(agent_id, cursor_id)?;
+        condition.validate()?;
+        options.validate()?;
+        let _wait_guard = self.active_waits.try_reserve(agent_id, window_id)?;
+
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(options.timeout_ms);
+        let win_str = window_id.canonical();
+        let cond_kind = condition.kind_name().to_string();
+        let mut polls = 0u64;
+        let mut incomplete_polls = 0u64;
+        let mut had_complete_tree = false;
+        let mut last_error: Option<String> = None;
+
+        let build_outcome = |status: WaitStatus,
+                             stop_required: bool,
+                             error_code: Option<&str>,
+                             timeout_reason: Option<WaitTimeoutReason>,
+                             pause_reason: Option<WaitPauseReason>,
+                             polls: u64,
+                             incomplete_polls: u64,
+                             last_error: Option<String>| WaitOutcome {
+            untrusted_external_data: true,
+            status,
+            stop_required,
+            error_code: error_code.map(str::to_string),
+            timeout_reason,
+            pause_reason,
+            window_id: win_str.clone(),
+            condition_kind: cond_kind.clone(),
+            elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            polls,
+            incomplete_polls,
+            last_error,
+        };
+
+        // Initial state & ownership check (before any OS/CDP call).
+        if self.check_emergency_atomic().is_err() {
+            return Ok(build_outcome(
+                WaitStatus::EmergencyStopped,
+                true,
+                Some("emergency_stopped"),
+                None,
+                None,
+                0,
+                0,
+                None,
+            ));
+        }
+        let start_owner_gen = {
+            let st = self.state.lock().unwrap();
+            match st.check_agent_not_paused_or_stopped(agent_id) {
+                Ok(()) => {}
+                Err(CoreError::EmergencyStopActive { .. }) => {
+                    return Ok(build_outcome(
+                        WaitStatus::EmergencyStopped,
+                        true,
+                        Some("emergency_stopped"),
+                        None,
+                        None,
+                        0,
+                        0,
+                        None,
+                    ));
+                }
+                Err(CoreError::PausedByHuman { .. }) => {
+                    return Ok(build_outcome(
+                        WaitStatus::Paused,
+                        true,
+                        Some("paused"),
+                        None,
+                        Some(WaitPauseReason::PausedByHuman),
+                        0,
+                        0,
+                        None,
+                    ));
+                }
+                Err(CoreError::AgentNotActive { state, .. }) => {
+                    let reason = if state == "stopped" {
+                        WaitPauseReason::Stopped
+                    } else {
+                        WaitPauseReason::Paused
+                    };
+                    return Ok(build_outcome(
+                        WaitStatus::Paused,
+                        true,
+                        Some("paused"),
+                        None,
+                        Some(reason),
+                        0,
+                        0,
+                        None,
+                    ));
+                }
+                Err(_) => {
+                    return Ok(build_outcome(
+                        WaitStatus::Paused,
+                        true,
+                        Some("paused"),
+                        None,
+                        Some(WaitPauseReason::Paused),
+                        0,
+                        0,
+                        None,
+                    ));
+                }
+            }
+            if st.interruption_generation(agent_id) != ctx.generation {
+                return Ok(build_outcome(
+                    WaitStatus::OwnershipLost,
+                    true,
+                    Some("window_not_owned"),
+                    None,
+                    None,
+                    0,
+                    0,
+                    None,
+                ));
+            }
+            let (owner, gen) = st.owner_and_generation(window_id);
+            let owner_ok = match ctx.owner_gen {
+                OwnerGenCheck::Unowned => false,
+                OwnerGenCheck::Fixed(expected) => owner == Some(agent_id) && gen == expected,
+                OwnerGenCheck::Unchecked => owner == Some(agent_id),
+            };
+            if !owner_ok {
+                return Ok(build_outcome(
+                    WaitStatus::OwnershipLost,
+                    true,
+                    Some("window_not_owned"),
+                    None,
+                    None,
+                    0,
+                    0,
+                    None,
+                ));
+            }
+            gen
+        };
+
+        // Helper for short-lock state/ownership/authorization validation.
+        enum StateCheck {
+            Ok,
+            Stop(WaitOutcome),
+            PreAuthDenied(CoreError),
+        }
+        let check_state = |live: Option<&WindowInfo>,
+                           is_pre_first_poll: bool,
+                           polls: u64,
+                           incomplete_polls: u64,
+                           last_error: &Option<String>|
+         -> StateCheck {
+            if self.check_emergency_atomic().is_err() {
+                return StateCheck::Stop(build_outcome(
+                    WaitStatus::EmergencyStopped,
+                    true,
+                    Some("emergency_stopped"),
+                    None,
+                    None,
+                    polls,
+                    incomplete_polls,
+                    last_error.clone(),
+                ));
+            }
+            let st = self.state.lock().unwrap();
+            match st.check_agent_not_paused_or_stopped(agent_id) {
+                Ok(()) => {}
+                Err(CoreError::EmergencyStopActive { .. }) => {
+                    return StateCheck::Stop(build_outcome(
+                        WaitStatus::EmergencyStopped,
+                        true,
+                        Some("emergency_stopped"),
+                        None,
+                        None,
+                        polls,
+                        incomplete_polls,
+                        last_error.clone(),
+                    ));
+                }
+                Err(CoreError::PausedByHuman { .. }) => {
+                    return StateCheck::Stop(build_outcome(
+                        WaitStatus::Paused,
+                        true,
+                        Some("paused"),
+                        None,
+                        Some(WaitPauseReason::PausedByHuman),
+                        polls,
+                        incomplete_polls,
+                        last_error.clone(),
+                    ));
+                }
+                Err(CoreError::AgentNotActive { state, .. }) => {
+                    let reason = if state == "stopped" {
+                        WaitPauseReason::Stopped
+                    } else {
+                        WaitPauseReason::Paused
+                    };
+                    return StateCheck::Stop(build_outcome(
+                        WaitStatus::Paused,
+                        true,
+                        Some("paused"),
+                        None,
+                        Some(reason),
+                        polls,
+                        incomplete_polls,
+                        last_error.clone(),
+                    ));
+                }
+                Err(_) => {
+                    return StateCheck::Stop(build_outcome(
+                        WaitStatus::Paused,
+                        true,
+                        Some("paused"),
+                        None,
+                        Some(WaitPauseReason::Paused),
+                        polls,
+                        incomplete_polls,
+                        last_error.clone(),
+                    ));
+                }
+            }
+            let (owner, gen) = st.owner_and_generation(window_id);
+            if st.interruption_generation(agent_id) != ctx.generation
+                || owner != Some(agent_id)
+                || gen != start_owner_gen
+            {
+                return StateCheck::Stop(build_outcome(
+                    WaitStatus::OwnershipLost,
+                    true,
+                    Some("window_not_owned"),
+                    None,
+                    None,
+                    polls,
+                    incomplete_polls,
+                    last_error.clone(),
+                ));
+            }
+            if let Some(w) = live {
+                if let Err(err) = st.authorize_observation(
+                    agent_id,
+                    cursor_id,
+                    Some(w),
+                    AllowedOp::ReadUiTree,
+                    false,
+                ) {
+                    if matches!(err, CoreError::EmergencyStopActive { .. }) {
+                        return StateCheck::Stop(build_outcome(
+                            WaitStatus::EmergencyStopped,
+                            true,
+                            Some("emergency_stopped"),
+                            None,
+                            None,
+                            polls,
+                            incomplete_polls,
+                            last_error.clone(),
+                        ));
+                    }
+                    if is_pre_first_poll {
+                        return StateCheck::PreAuthDenied(err);
+                    }
+                    return StateCheck::Stop(build_outcome(
+                        WaitStatus::OwnershipLost,
+                        true,
+                        Some("window_not_owned"),
+                        None,
+                        None,
+                        polls,
+                        incomplete_polls,
+                        last_error.clone(),
+                    ));
+                }
+            }
+            StateCheck::Ok
+        };
+
+        loop {
+            // 1. Short state lock check BEFORE resolve_window.
+            match check_state(None, polls == 0, polls, incomplete_polls, &last_error) {
+                StateCheck::Ok => {}
+                StateCheck::Stop(outcome) => return Ok(outcome),
+                StateCheck::PreAuthDenied(err) => return Err(err),
+            }
+
+            // Compute single-poll deadline BEFORE window resolution so Wayland D-Bus
+            // window discovery and UI tree reads share the same bounded poll deadline.
+            let Some(poll_deadline) =
+                compute_poll_deadline(Instant::now(), deadline, options.timeout_ms)
+            else {
+                break;
+            };
+
+            // 2. Resolve window OUTSIDE state lock (deadline-bounded).
+            let live = match self.resolve_window_with_deadline(window_id, poll_deadline) {
+                Ok(w) => w,
+                Err(CoreError::WindowNotFound { .. }) => {
+                    if self
+                        .backend
+                        .window_liveness_with_deadline(window_id, poll_deadline)
+                        == WindowLiveness::Closed
+                    {
+                        return Ok(build_outcome(
+                            WaitStatus::WindowClosed,
+                            true,
+                            Some("window_not_found"),
+                            None,
+                            None,
+                            polls,
+                            incomplete_polls,
+                            last_error,
+                        ));
+                    }
+                    polls += 1;
+                    last_error = Some("window_resolve_transient".into());
+                    if options.timeout_ms == 0 {
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let sleep_dur = Duration::from_millis(options.poll_interval_ms).min(remaining);
+                    let seq = self.signal.sequence();
+                    match check_state(None, false, polls, incomplete_polls, &last_error) {
+                        StateCheck::Ok => {}
+                        StateCheck::Stop(outcome) => return Ok(outcome),
+                        StateCheck::PreAuthDenied(err) => return Err(err),
+                    }
+                    self.signal.wait(seq, sleep_dur);
+                    continue;
+                }
+                Err(_) => {
+                    polls += 1;
+                    last_error = Some("window_resolve_transient".into());
+                    if options.timeout_ms == 0 || Instant::now() >= deadline {
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let sleep_dur = Duration::from_millis(options.poll_interval_ms).min(remaining);
+                    let seq = self.signal.sequence();
+                    self.signal.wait(seq, sleep_dur);
+                    continue;
+                }
+            };
+
+            // 3. Re-lock state briefly for authorize_observation(..., Some(&live), ReadUiTree, false).
+            match check_state(Some(&live), polls == 0, polls, incomplete_polls, &last_error) {
+                StateCheck::Ok => {}
+                StateCheck::Stop(outcome) => return Ok(outcome),
+                StateCheck::PreAuthDenied(err) => return Err(err),
+            }
+
+            // 4. Re-check deadline after window resolution (never start UI read past deadline).
+            if options.timeout_ms > 0 && Instant::now() >= deadline {
+                break;
+            }
+
+            // 5. Read UI tree OUTSIDE state lock.
+            polls += 1;
+            let use_cdp = !self.backend.observation_only(window_id)
+                && match self.cdp_backend.resolve_endpoint(&live) {
+                    Ok(Some(_)) => true,
+                    Ok(None) => false,
+                    Err(_) => {
+                        last_error = Some("ui_tree_read_failed".into());
+                        if options.timeout_ms == 0 || Instant::now() >= deadline {
+                            break;
+                        }
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        let sleep_dur =
+                            Duration::from_millis(options.poll_interval_ms).min(remaining);
+                        let seq = self.signal.sequence();
+                        self.signal.wait(seq, sleep_dur);
+                        continue;
+                    }
+                };
+            let tree_res = if use_cdp {
+                self.cdp_backend.read_ui_tree_readonly(
+                    &live,
+                    options.max_depth,
+                    options.max_nodes,
+                    poll_deadline,
+                )
+            } else {
+                self.backend.get_ui_tree_with_deadline(
+                    &live,
+                    options.max_depth,
+                    options.max_nodes,
+                    poll_deadline,
+                )
+            };
+
+            // 6. Post-read validation (Check 2 of 3).
+            match check_state(Some(&live), false, polls, incomplete_polls, &last_error) {
+                StateCheck::Ok => {}
+                StateCheck::Stop(outcome) => return Ok(outcome),
+                StateCheck::PreAuthDenied(err) => return Err(err),
+            }
+
+            match tree_res {
+                Ok(tree) => {
+                    if tree.window_id != window_id {
+                        last_error = Some("ui_tree_read_failed".into());
+                    } else if options.timeout_ms > 0 && Instant::now() > deadline {
+                        // Do not return `met` for a tree delivered after the absolute deadline.
+                        if !tree.complete {
+                            incomplete_polls += 1;
+                            if matches!(condition, WaitCondition::TextDisappears { .. }) {
+                                last_error = Some("ui_tree_incomplete".into());
+                            }
+                        } else {
+                            had_complete_tree = true;
+                        }
+                        break;
+                    } else {
+                        if tree.complete {
+                            had_complete_tree = true;
+                        } else {
+                            incomplete_polls += 1;
+                            if matches!(condition, WaitCondition::TextDisappears { .. }) {
+                                last_error = Some("ui_tree_incomplete".into());
+                            }
+                        }
+                        if condition.evaluate(&tree) {
+                            // Final pre-commit validation (Check 3 of 3).
+                            match check_state(
+                                Some(&live),
+                                false,
+                                polls,
+                                incomplete_polls,
+                                &last_error,
+                            ) {
+                                StateCheck::Ok => {}
+                                StateCheck::Stop(outcome) => return Ok(outcome),
+                                StateCheck::PreAuthDenied(err) => return Err(err),
+                            }
+                            if options.timeout_ms > 0 && Instant::now() > deadline {
+                                break;
+                            }
+                            return Ok(build_outcome(
+                                WaitStatus::Met,
+                                false,
+                                None,
+                                None,
+                                None,
+                                polls,
+                                incomplete_polls,
+                                None,
+                            ));
+                        }
+                    }
+                }
+                Err(CoreError::NoCompatibleBackend { .. }) => {
+                    return Ok(build_outcome(
+                        WaitStatus::Error,
+                        false,
+                        Some("backend_unavailable"),
+                        None,
+                        None,
+                        polls,
+                        incomplete_polls,
+                        Some("ui_tree_read_failed".into()),
+                    ));
+                }
+                Err(CoreError::PermissionDenied { .. }) => {
+                    return Ok(build_outcome(
+                        WaitStatus::Error,
+                        false,
+                        Some("permission_denied"),
+                        None,
+                        None,
+                        polls,
+                        incomplete_polls,
+                        Some("ui_tree_read_failed".into()),
+                    ));
+                }
+                Err(CoreError::BackendExecutionFailed { message, .. }) => {
+                    let lower = message.to_ascii_lowercase();
+                    last_error = Some(
+                        if lower.contains("timed out") || lower.contains("timeout") {
+                            "ui_tree_timeout"
+                        } else {
+                            "ui_tree_read_failed"
+                        }
+                        .into(),
+                    );
+                }
+                Err(_) => {
+                    last_error = Some("ui_tree_read_failed".into());
+                }
+            }
+
+            if options.timeout_ms == 0 {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let sleep_dur = Duration::from_millis(options.poll_interval_ms).min(remaining);
+            let seq = self.signal.sequence();
+            match check_state(None, false, polls, incomplete_polls, &last_error) {
+                StateCheck::Ok => {}
+                StateCheck::Stop(outcome) => return Ok(outcome),
+                StateCheck::PreAuthDenied(err) => return Err(err),
+            }
+            self.signal.wait(seq, sleep_dur);
+        }
+
+        // Final check on stop/pause/ownership before reporting Timeout.
+        match check_state(None, false, polls, incomplete_polls, &last_error) {
+            StateCheck::Ok => {}
+            StateCheck::Stop(outcome) => return Ok(outcome),
+            StateCheck::PreAuthDenied(err) => return Err(err),
+        }
+
+        let timeout_reason = if matches!(condition, WaitCondition::TextDisappears { .. })
+            && !had_complete_tree
+        {
+            if incomplete_polls > 0 {
+                WaitTimeoutReason::IncompleteTree
+            } else {
+                WaitTimeoutReason::ReadError
+            }
+        } else if polls > 0 && !had_complete_tree && incomplete_polls == 0 && last_error.is_some() {
+            WaitTimeoutReason::ReadError
+        } else if polls > 0 && incomplete_polls == polls {
+            WaitTimeoutReason::IncompleteTree
+        } else {
+            WaitTimeoutReason::ConditionNotMet
+        };
+
+        Ok(build_outcome(
+            WaitStatus::Timeout,
+            false,
+            None,
+            Some(timeout_reason),
+            None,
+            polls,
+            incomplete_polls,
+            last_error,
+        ))
     }
 
     /// Authorizes via Lean 4 kernel + EngineState, executes, optionally verifies before/after UI+pixel state,
@@ -2343,11 +3192,39 @@ impl<B: PlatformBackend> MouseRuntime<B> {
         options: &ActionOptions,
         requested: (u64, u64),
     ) -> Result<ExecutionOutcome, CoreError> {
+        self.execute_action_with_context(
+            agent_id,
+            cursor_id,
+            window_id,
+            action,
+            snapshot_id,
+            verify_outcome,
+            activity_label,
+            options,
+            QueuedContext::unchecked(requested),
+        )
+    }
+
+    /// A request that was interrupted or whose window ownership changed during preparation
+    /// must not execute after a release/re-acquire or resume.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_action_with_context(
+        &self,
+        agent_id: &str,
+        cursor_id: &str,
+        window_id: WindowId,
+        action: InputAction,
+        snapshot_id: Option<&str>,
+        verify_outcome: bool,
+        activity_label: Option<&str>,
+        options: &ActionOptions,
+        ctx: QueuedContext,
+    ) -> Result<ExecutionOutcome, CoreError> {
         self.check_emergency_atomic()?;
         let _operation = self.operation_order.enter_checked(
             window_id,
             Some(cursor_id),
-            Some(&|| self.check_generation(agent_id, requested)),
+            Some(&|| self.check_generation_and_owner(agent_id, window_id, ctx)),
         )?;
         let live = match self.resolve_window(window_id) {
             Ok(w) => w,
@@ -2368,10 +3245,29 @@ impl<B: PlatformBackend> MouseRuntime<B> {
                         .into(),
             });
         }
-        let (mode, task_id, generation, binding) = {
+        let (mode, task_id, generation, binding, start_owner_gen) = {
             let mut st = self.state.lock().unwrap();
-            if st.interruption_generation(agent_id) != requested {
+            if st.interruption_generation(agent_id) != ctx.generation {
                 return Err(CoreError::TargetMismatch);
+            }
+            if let Err(err) = Self::check_owner_gen_locked(&st, agent_id, window_id, ctx.owner_gen)
+            {
+                let entry = st.record_audit(
+                    agent_id,
+                    None,
+                    Some(window_id),
+                    &action,
+                    None,
+                    VerificationStatus::Denied {
+                        reason: err.to_string(),
+                    },
+                    0.0,
+                    false,
+                    Some(err.to_string()),
+                );
+                drop(st);
+                self.write_audit_jsonl(&entry);
+                return Err(err);
             }
             if let Err(err) = st.authorize_action(agent_id, cursor_id, &live, &action, snapshot_id)
             {
@@ -2394,11 +3290,13 @@ impl<B: PlatformBackend> MouseRuntime<B> {
             }
             let tid = st.get_cursor(cursor_id).and_then(|c| c.task_id.clone());
             let binding = st.get_cursor(cursor_id).and_then(|c| c.target_window);
+            let owner_gen = st.ownership_generation(window_id);
             (
                 st.mode(),
                 tid,
                 st.interruption_generation(agent_id),
                 binding,
+                owner_gen,
             )
         };
 
@@ -2571,6 +3469,7 @@ impl<B: PlatformBackend> MouseRuntime<B> {
             st.check_agent_not_paused_or_stopped(agent_id)?;
             if st.interruption_generation(agent_id) != generation
                 || st.owner_of(window_id) != Some(agent_id)
+                || st.ownership_generation(window_id) != start_owner_gen
                 || !st.get_cursor(cursor_id).is_some_and(|c| {
                     c.agent_id == agent_id
                         && (c.target_window == binding || c.target_window == Some(window_id))

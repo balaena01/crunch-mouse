@@ -1,9 +1,12 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crunch_mouse_core::{
     AllowedOp, BackendCapabilities, BackendKind, CoreError, ElementAction, EngineState,
-    ExecutionOutcome, InputAction, InputBackend, RectI32, SideEffectReport, UiElementNode,
-    UiTreeSnapshot, VerificationStatus, WindowInfo,
+    ExecutionOutcome, FieldProtection, InputAction, InputBackend, RectI32, SideEffectReport,
+    UiElementNode, UiTreeSnapshot, VerificationStatus, WindowInfo,
 };
 use crunch_mouse_runtime::SecureFieldScan;
 use zbus::blocking::connection::Builder as ConnectionBuilder;
@@ -14,6 +17,85 @@ use zbus::zvariant::OwnedObjectPath;
 const ATSPI_ROLE_PASSWORD_TEXT: u32 = 40;
 /// AT-SPI2 `COORD_TYPE_SCREEN` constant for `Component::GetExtents`.
 const ATSPI_COORD_TYPE_SCREEN: u32 = 0;
+/// Maximum number of concurrent AT-SPI2 UI-tree deadline poll worker threads.
+///
+/// Pool isolation: kept strictly separate from `wayland::ACTIVE_WAYLAND_DEADLINE_THREADS`
+/// so a stalled Wayland window-discovery D-Bus handshake cannot starve AT-SPI2 tree polls.
+///
+/// Recovery & residual limitation:
+/// - For stalled post-connect D-Bus RPCs, `zbus::blocking::connection::Builder::method_timeout`
+///   bounds each call to the poll's remaining budget (`<= 1.5s`), so the worker exits cleanly
+///   and releases its slot via `Drop` without permanent exhaustion.
+/// - `zbus::blocking::connection::Builder` does not expose a socket-connect/SASL handshake
+///   timeout, and `crunch-mouse-linux` does not directly depend on `async-io`/`futures-lite`
+///   to race/drop async connection futures. If the D-Bus daemon socket wedges indefinitely
+///   during `Builder::build()`, up to 4 worker threads remain blocked and subsequent polls
+///   fail fast until the socket closes/unblocks or the process restarts. True connect-time
+///   cancellation requires either an async `zbus` rewrite with `async-io` timer racing or a
+///   killable helper subprocess boundary (deferred beyond S1).
+const MAX_ACTIVE_ATSPI_DEADLINE_THREADS: usize = 4;
+
+static ACTIVE_ATSPI_DEADLINE_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+struct AtSpiDeadlineThreadSlot;
+
+impl AtSpiDeadlineThreadSlot {
+    fn try_acquire() -> Option<Self> {
+        let mut cur = ACTIVE_ATSPI_DEADLINE_THREADS.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_ACTIVE_ATSPI_DEADLINE_THREADS {
+                return None;
+            }
+            match ACTIVE_ATSPI_DEADLINE_THREADS.compare_exchange(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for AtSpiDeadlineThreadSlot {
+    fn drop(&mut self) {
+        ACTIVE_ATSPI_DEADLINE_THREADS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn remaining_before_deadline(deadline: Instant) -> Result<Duration, CoreError> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        Err(atspi_err("AT-SPI2 poll timed out"))
+    } else {
+        Ok(rem)
+    }
+}
+
+fn check_opt_deadline(deadline: Option<Instant>) -> Result<(), CoreError> {
+    if let Some(dl) = deadline {
+        let _ = remaining_before_deadline(dl)?;
+    }
+    Ok(())
+}
+
+/// Checks whether a `GetText(0, 256)` result is complete against `CharacterCount`.
+/// Exact 256-character text (`CharacterCount == 256` and 256 fetched chars) is complete;
+/// values `> 256`, `< 0`, missing `CharacterCount`, or length mismatch are incomplete.
+fn is_atspi_text_complete(char_count: Option<i32>, fetched_text: Option<&str>) -> bool {
+    let Some(cc) = char_count else {
+        return false;
+    };
+    if !(0..=256).contains(&cc) {
+        return false;
+    }
+    let Some(text) = fetched_text else {
+        return false;
+    };
+    text.chars().count() == cc as usize
+}
 
 type AtSpiRef = (String, OwnedObjectPath);
 
@@ -117,6 +199,51 @@ impl AtSpi2Backend {
             .map_err(|e| atspi_err(format!("connect accessibility bus failed: {e}")))
     }
 
+    /// Connects to the AT-SPI2 accessibility bus bounded by an absolute `deadline`,
+    /// applying recalculated `ConnectionBuilder::method_timeout(remaining)` on both
+    /// the session D-Bus lookup and the accessibility bus connection.
+    pub(crate) fn connect_a11y_bus_with_deadline(deadline: Instant) -> Result<Connection, CoreError> {
+        if std::env::var("NO_AT_BRIDGE").ok().as_deref() == Some("1") {
+            return Err(CoreError::NoCompatibleBackend {
+                reason: "AT-SPI2 is disabled (NO_AT_BRIDGE=1)".into(),
+            });
+        }
+
+        let rem = remaining_before_deadline(deadline)?;
+        if let Ok(addr) = std::env::var("AT_SPI_BUS_ADDRESS") {
+            let trimmed = addr.trim();
+            if !trimmed.is_empty() {
+                return ConnectionBuilder::address(trimmed)
+                    .map_err(|e| atspi_err(format!("invalid AT_SPI_BUS_ADDRESS: {e}")))?
+                    .method_timeout(rem)
+                    .build()
+                    .map_err(|e| atspi_err(format!("connect AT_SPI_BUS_ADDRESS failed: {e}")));
+            }
+        }
+
+        let session = ConnectionBuilder::session()
+            .map_err(|e| atspi_err(format!("session D-Bus builder unavailable: {e}")))?
+            .method_timeout(rem)
+            .build()
+            .map_err(|e| atspi_err(format!("session D-Bus unavailable: {e}")))?;
+        let _ = remaining_before_deadline(deadline)?;
+        let bus_proxy = Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus")
+            .map_err(|e| atspi_err(format!("create org.a11y.Bus proxy failed: {e}")))?;
+        let address: String = bus_proxy
+            .call("GetAddress", &())
+            .map_err(|e| atspi_err(format!("org.a11y.Bus::GetAddress failed: {e}")))?;
+        if address.trim().is_empty() {
+            return Err(atspi_err("org.a11y.Bus returned empty accessibility address"));
+        }
+
+        let rem = remaining_before_deadline(deadline)?;
+        ConnectionBuilder::address(address.as_str())
+            .map_err(|e| atspi_err(format!("parse accessibility bus address failed: {e}")))?
+            .method_timeout(rem)
+            .build()
+            .map_err(|e| atspi_err(format!("connect accessibility bus failed: {e}")))
+    }
+
     /// Checks whether an AT-SPI2 accessibility bus is currently reachable.
     pub fn is_available() -> bool {
         Self::connect_a11y_bus().is_ok()
@@ -149,6 +276,15 @@ impl AtSpi2Backend {
     }
 
     fn find_window_root(conn: &Connection, window: &WindowInfo) -> Result<AtSpiRef, CoreError> {
+        Self::find_window_root_with_deadline(conn, window, None)
+    }
+
+    fn find_window_root_with_deadline(
+        conn: &Connection,
+        window: &WindowInfo,
+        deadline: Option<Instant>,
+    ) -> Result<AtSpiRef, CoreError> {
+        check_opt_deadline(deadline)?;
         let root_proxy = Proxy::new(
             conn,
             "org.a11y.atspi.Registry",
@@ -157,6 +293,7 @@ impl AtSpi2Backend {
         )
         .map_err(|e| atspi_err(format!("create registry root proxy failed: {e}")))?;
 
+        check_opt_deadline(deadline)?;
         let apps: Vec<AtSpiRef> = root_proxy
             .call("GetChildren", &())
             .map_err(|e| atspi_err(format!("AT-SPI2 root GetChildren failed: {e}")))?;
@@ -166,7 +303,13 @@ impl AtSpi2Backend {
         }
         let mut found = None;
         for (bus, path) in apps {
-            if !bus.starts_with(':') || Self::get_connection_pid(conn, &bus) != Some(window.pid) {
+            check_opt_deadline(deadline)?;
+            if !bus.starts_with(':') {
+                continue;
+            }
+            let pid = Self::get_connection_pid(conn, &bus);
+            check_opt_deadline(deadline)?;
+            if pid != Some(window.pid) {
                 continue;
             }
             let app = Proxy::new(
@@ -176,10 +319,16 @@ impl AtSpi2Backend {
                 "org.a11y.atspi.Accessible",
             )
             .map_err(|_| CoreError::TargetMismatch)?;
-            let children: Vec<AtSpiRef> = app
-                .call("GetChildren", &())
-                .map_err(|_| CoreError::TargetMismatch)?;
+            check_opt_deadline(deadline)?;
+            let children: Vec<AtSpiRef> = app.call("GetChildren", &()).map_err(|_| {
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    atspi_err("AT-SPI2 poll timed out")
+                } else {
+                    CoreError::TargetMismatch
+                }
+            })?;
             for (child_bus, child_path) in children {
+                check_opt_deadline(deadline)?;
                 if child_bus != bus {
                     continue;
                 }
@@ -193,6 +342,7 @@ impl AtSpi2Backend {
                 {
                     continue;
                 }
+                check_opt_deadline(deadline)?;
                 let title: String = Proxy::new(
                     conn,
                     child_bus.as_str(),
@@ -200,12 +350,19 @@ impl AtSpi2Backend {
                     "org.a11y.atspi.Accessible",
                 )
                 .and_then(|p| p.get_property("Name"))
-                .map_err(|_| CoreError::TargetMismatch)?;
+                .map_err(|_| {
+                    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                        atspi_err("AT-SPI2 poll timed out")
+                    } else {
+                        CoreError::TargetMismatch
+                    }
+                })?;
                 if title == window.title && found.replace((child_bus, child_path)).is_some() {
                     return Err(CoreError::TargetMismatch);
                 }
             }
         }
+        check_opt_deadline(deadline)?;
         found.ok_or(CoreError::TargetMismatch)
     }
 
@@ -245,6 +402,7 @@ impl AtSpi2Backend {
         let conn = Self::connect_a11y_bus()?;
         let (bus, path) = Self::find_window_root(&conn, window)?;
         let mut count = 0usize;
+        let mut complete = true;
         let root = Self::build_node(
             &conn,
             &bus,
@@ -254,13 +412,100 @@ impl AtSpi2Backend {
             max_depth.clamp(1, 24),
             max_nodes.clamp(1, 1500),
             &mut count,
-        );
+            &mut complete,
+            None,
+        )?;
         Ok(UiTreeSnapshot {
             window_id: window.window_id,
             captured_at_ms: EngineState::now_ms(),
             untrusted_external_data: true,
             element_count: count,
             root,
+            complete,
+        })
+    }
+
+    /// Captures a structured AT-SPI2 accessibility tree strictly bounded by an absolute `deadline`.
+    ///
+    /// Combines `zbus::blocking::connection::Builder::method_timeout(remaining)` on both D-Bus
+    /// connections, per-RPC deadline checks inside traversal, and a bounded worker thread
+    /// (`MAX_ACTIVE_ATSPI_DEADLINE_THREADS`) with `mpsc::Receiver::recv_timeout(remaining)` so
+    /// the caller always returns by `deadline` even if an individual RPC or socket handshake stalls.
+    pub fn get_ui_tree_with_deadline(
+        window: &WindowInfo,
+        max_depth: usize,
+        max_nodes: usize,
+        deadline: Instant,
+    ) -> Result<UiTreeSnapshot, CoreError> {
+        let _ = remaining_before_deadline(deadline)?;
+        if std::env::var("NO_AT_BRIDGE").ok().as_deref() == Some("1") {
+            return Err(CoreError::NoCompatibleBackend {
+                reason: "AT-SPI2 is disabled (NO_AT_BRIDGE=1)".into(),
+            });
+        }
+        let Some(slot) = AtSpiDeadlineThreadSlot::try_acquire() else {
+            return Err(atspi_err(
+                "AT-SPI2 poll worker limit reached due to prior stalled D-Bus call",
+            ));
+        };
+        let window_owned = window.clone();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let spawn_res = thread::Builder::new()
+            .name("atspi-deadline-poll".into())
+            .spawn(move || {
+                let _slot = slot;
+                let res = Self::get_ui_tree_with_deadline_inner(
+                    &window_owned,
+                    max_depth,
+                    max_nodes,
+                    deadline,
+                );
+                let _ = tx.send(res);
+            });
+        if let Err(e) = spawn_res {
+            return Err(atspi_err(format!(
+                "failed to spawn AT-SPI2 deadline poll thread: {e}"
+            )));
+        }
+        let rem = remaining_before_deadline(deadline)?;
+        match rx.recv_timeout(rem) {
+            Ok(res) => res,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(atspi_err("AT-SPI2 poll timed out")),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(atspi_err("AT-SPI2 poll worker terminated unexpectedly"))
+            }
+        }
+    }
+
+    fn get_ui_tree_with_deadline_inner(
+        window: &WindowInfo,
+        max_depth: usize,
+        max_nodes: usize,
+        deadline: Instant,
+    ) -> Result<UiTreeSnapshot, CoreError> {
+        let conn = Self::connect_a11y_bus_with_deadline(deadline)?;
+        let (bus, path) = Self::find_window_root_with_deadline(&conn, window, Some(deadline))?;
+        let mut count = 0usize;
+        let mut complete = true;
+        let root = Self::build_node(
+            &conn,
+            &bus,
+            path.as_str(),
+            None,
+            0,
+            max_depth.clamp(1, 24),
+            max_nodes.clamp(1, 1500),
+            &mut count,
+            &mut complete,
+            Some(deadline),
+        )?;
+        Ok(UiTreeSnapshot {
+            window_id: window.window_id,
+            captured_at_ms: EngineState::now_ms(),
+            untrusted_external_data: true,
+            element_count: count,
+            root,
+            complete,
         })
     }
 
@@ -274,29 +519,58 @@ impl AtSpi2Backend {
         max_depth: usize,
         max_nodes: usize,
         count: &mut usize,
-    ) -> UiElementNode {
+        complete: &mut bool,
+        deadline: Option<Instant>,
+    ) -> Result<UiElementNode, CoreError> {
+        check_opt_deadline(deadline)?;
         *count += 1;
         let element_id = Self::encode_element_id(bus_name, path);
         let acc = Proxy::new(conn, bus_name, path, "org.a11y.atspi.Accessible").ok();
+        if acc.is_none() {
+            *complete = false;
+        }
 
-        let name = acc
+        check_opt_deadline(deadline)?;
+        let name = match acc
             .as_ref()
             .and_then(|p| p.get_property::<String>("Name").ok())
-            .unwrap_or_default();
-        let role_id = acc
+        {
+            Some(n) => n,
+            None => {
+                check_opt_deadline(deadline)?;
+                *complete = false;
+                String::new()
+            }
+        };
+        check_opt_deadline(deadline)?;
+        let role_id_opt = acc
             .as_ref()
-            .and_then(|p| p.call::<_, _, u32>("GetRole", &()).ok())
-            .unwrap_or(0);
-        let role_name = acc
+            .and_then(|p| p.call::<_, _, u32>("GetRole", &()).ok());
+        if role_id_opt.is_none() {
+            check_opt_deadline(deadline)?;
+        }
+        check_opt_deadline(deadline)?;
+        let role_name_opt = acc
             .as_ref()
-            .and_then(|p| p.call::<_, _, String>("GetRoleName", &()).ok())
-            .unwrap_or_else(|| "unknown".into());
-        let is_password = role_id == 0 || is_password_role(role_id, &role_name);
+            .and_then(|p| p.call::<_, _, String>("GetRoleName", &()).ok());
+        if role_name_opt.is_none() {
+            check_opt_deadline(deadline)?;
+        }
+        let protection = classify_atspi_protection(role_id_opt, role_name_opt.as_deref());
+        if protection == FieldProtection::Unknown {
+            *complete = false;
+        }
+        let role_name = role_name_opt.unwrap_or_else(|| "unknown".into());
+        check_opt_deadline(deadline)?;
         let state = acc
             .as_ref()
             .and_then(|p| p.call::<_, _, Vec<u32>>("GetState", &()).ok())
             .and_then(|words| accessible_state(&words, &role_name));
+        if state.is_none() {
+            check_opt_deadline(deadline)?;
+        }
 
+        check_opt_deadline(deadline)?;
         let bounding_rect = Proxy::new(conn, bus_name, path, "org.a11y.atspi.Component")
             .ok()
             .and_then(|p| {
@@ -308,47 +582,99 @@ impl AtSpi2Backend {
             })
             .unwrap_or_default();
 
-        let interfaces: Vec<String> = acc
+        check_opt_deadline(deadline)?;
+        let interfaces_res: Option<Vec<String>> = acc
             .as_ref()
-            .and_then(|p| p.call::<_, _, Vec<String>>("GetInterfaces", &()).ok())
-            .unwrap_or_default();
+            .and_then(|p| p.call::<_, _, Vec<String>>("GetInterfaces", &()).ok());
+        if interfaces_res.is_none() {
+            check_opt_deadline(deadline)?;
+            *complete = false;
+        }
         let mut supported_patterns = Vec::new();
         if state.is_none() {
             supported_patterns.push("StateUnavailable".into());
         }
-        for iface in &interfaces {
-            if iface.ends_with(".Action") {
-                supported_patterns.push("Invoke".into());
-            } else if iface.ends_with(".EditableText") {
-                supported_patterns.push("Value".into());
-            } else if iface.ends_with(".Value") {
-                supported_patterns.push("RangeValue".into());
-            } else if iface.ends_with(".Selection") {
-                supported_patterns.push("Selection".into());
+        if let Some(ref interfaces) = interfaces_res {
+            for iface in interfaces {
+                if iface.ends_with(".Action") {
+                    supported_patterns.push("Invoke".into());
+                } else if iface.ends_with(".EditableText") {
+                    supported_patterns.push("Value".into());
+                } else if iface.ends_with(".Value") {
+                    supported_patterns.push("RangeValue".into());
+                } else if iface.ends_with(".Selection") {
+                    supported_patterns.push("Selection".into());
+                }
             }
         }
 
         // Never leak plaintext from password fields (FR-029).
-        let value = if is_password {
+        let value = if protection == FieldProtection::Protected {
             Some("[REDACTED]".into())
-        } else if interfaces.iter().any(|i| i.ends_with(".Text")) {
-            Proxy::new(conn, bus_name, path, "org.a11y.atspi.Text")
-                .ok()
-                .and_then(|p| p.call::<_, _, String>("GetText", &(0i32, 256i32)).ok())
-                .filter(|s| !s.is_empty())
+        } else if protection != FieldProtection::Public {
+            None
+        } else if interfaces_res
+            .as_ref()
+            .is_some_and(|ifaces| ifaces.iter().any(|i| i.ends_with(".Text")))
+        {
+            check_opt_deadline(deadline)?;
+            match Proxy::new(conn, bus_name, path, "org.a11y.atspi.Text") {
+                Ok(text_proxy) => {
+                    check_opt_deadline(deadline)?;
+                    let char_count = text_proxy.get_property::<i32>("CharacterCount").ok();
+                    if char_count.is_none() {
+                        check_opt_deadline(deadline)?;
+                    }
+                    check_opt_deadline(deadline)?;
+                    match text_proxy.call::<_, _, String>("GetText", &(0i32, 256i32)) {
+                        Ok(s) => {
+                            if !is_atspi_text_complete(char_count, Some(s.as_str())) {
+                                *complete = false;
+                            }
+                            if s.is_empty() {
+                                None
+                            } else {
+                                Some(s)
+                            }
+                        }
+                        Err(_) => {
+                            check_opt_deadline(deadline)?;
+                            *complete = false;
+                            None
+                        }
+                    }
+                }
+                Err(_) => {
+                    *complete = false;
+                    None
+                }
+            }
         } else {
             None
         };
 
         let mut children = Vec::new();
-        if depth < max_depth && *count < max_nodes {
-            if let Some(ref p) = acc {
-                if let Ok(raw_children) = p.call::<_, _, Vec<AtSpiRef>>("GetChildren", &()) {
+        check_opt_deadline(deadline)?;
+        match acc
+            .as_ref()
+            .and_then(|p| p.call::<_, _, Vec<AtSpiRef>>("GetChildren", &()).ok())
+        {
+            None => {
+                check_opt_deadline(deadline)?;
+                *complete = false;
+            }
+            Some(raw_children) => {
+                if !raw_children.is_empty() && (depth >= max_depth || *count >= max_nodes) {
+                    *complete = false;
+                } else {
                     for (cbus, cpath) in raw_children {
+                        check_opt_deadline(deadline)?;
                         if cbus != bus_name {
+                            *complete = false;
                             continue;
                         }
                         if *count >= max_nodes {
+                            *complete = false;
                             break;
                         }
                         children.push(Self::build_node(
@@ -360,13 +686,15 @@ impl AtSpi2Backend {
                             max_depth,
                             max_nodes,
                             count,
-                        ));
+                            complete,
+                            deadline,
+                        )?);
                     }
                 }
             }
         }
 
-        UiElementNode {
+        Ok(UiElementNode {
             element_id,
             name,
             control_type: role_name,
@@ -380,7 +708,8 @@ impl AtSpi2Backend {
             supported_patterns,
             parent_id,
             children,
-        }
+            protection,
+        })
     }
 
     pub fn element_bounds(window: &WindowInfo, id: &str) -> Result<RectI32, CoreError> {
@@ -723,6 +1052,23 @@ pub fn is_password_role(role_id: u32, role_name: &str) -> bool {
     lower == "password text" || lower == "password_text" || lower == "password"
 }
 
+/// Classifies protection from AT-SPI2 numeric role ID and role name.
+/// When numeric and string roles disagree, `Protected` takes precedence.
+pub(crate) fn classify_atspi_protection(
+    role_id: Option<u32>,
+    role_name: Option<&str>,
+) -> FieldProtection {
+    let id_is_pw = role_id == Some(ATSPI_ROLE_PASSWORD_TEXT);
+    let name_is_pw = role_name.is_some_and(|name| is_password_role(0, name));
+    if id_is_pw || name_is_pw {
+        return FieldProtection::Protected;
+    }
+    match (role_id, role_name) {
+        (Some(id), Some(name)) if id != 0 && !name.trim().is_empty() => FieldProtection::Public,
+        _ => FieldProtection::Unknown,
+    }
+}
+
 fn node_contains_password(node: &UiElementNode) -> bool {
     if is_password_role(0, &node.control_type) {
         return true;
@@ -799,6 +1145,30 @@ mod tests {
     }
 
     #[test]
+    fn atspi_protection_prefers_protected_on_contradictory_roles() {
+        assert_eq!(
+            classify_atspi_protection(Some(ATSPI_ROLE_PASSWORD_TEXT), Some("text")),
+            FieldProtection::Protected
+        );
+        assert_eq!(
+            classify_atspi_protection(Some(12), Some("password text")),
+            FieldProtection::Protected
+        );
+        assert_eq!(
+            classify_atspi_protection(Some(0), Some("push button")),
+            FieldProtection::Unknown
+        );
+        assert_eq!(
+            classify_atspi_protection(None, Some("push button")),
+            FieldProtection::Unknown
+        );
+        assert_eq!(
+            classify_atspi_protection(Some(12), Some("push button")),
+            FieldProtection::Public
+        );
+    }
+
+    #[test]
     fn encodes_and_decodes_atspi_element_ids() {
         let id = AtSpi2Backend::encode_element_id(":1.42", "/org/a11y/atspi/accessible/12");
         assert_eq!(id, "atspi::1.42|/org/a11y/atspi/accessible/12");
@@ -816,5 +1186,22 @@ mod tests {
         assert!(is_password_role(0, "password text"));
         assert!(is_password_role(0, "Password Text"));
         assert!(!is_password_role(0, "text"));
+    }
+
+    #[test]
+    fn atspi_text_completeness_handles_exact_256_char_boundary() {
+        let s0 = "";
+        let s255 = "a".repeat(255);
+        let s256 = "あ".repeat(256);
+        assert!(is_atspi_text_complete(Some(0), Some(s0)));
+        assert!(is_atspi_text_complete(Some(255), Some(&s255)));
+        // Exact 256 characters must be treated as complete (not truncated).
+        assert!(is_atspi_text_complete(Some(256), Some(&s256)));
+        // >256 characters, missing CharacterCount, negative count, or length mismatch -> incomplete.
+        assert!(!is_atspi_text_complete(Some(257), Some(&s256)));
+        assert!(!is_atspi_text_complete(Some(256), Some(&s255)));
+        assert!(!is_atspi_text_complete(None, Some(&s255)));
+        assert!(!is_atspi_text_complete(Some(-1), Some(s0)));
+        assert!(!is_atspi_text_complete(Some(10), None));
     }
 }

@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use crunch_mouse_core::{
     AllowedOp, BackendCapabilities, BackendKind, CoreError, ElementAction, EngineState,
-    ExecutionOutcome, InputAction, InputBackend, RectI32, SideEffectReport, UiElementNode,
-    UiTreeSnapshot, VerificationStatus, WindowInfo,
+    ExecutionOutcome, FieldProtection, InputAction, InputBackend, RectI32, SideEffectReport,
+    UiElementNode, UiTreeSnapshot, VerificationStatus, WindowInfo,
 };
 
 use crunch_mouse_runtime::SecureFieldScan;
@@ -19,9 +19,9 @@ use crate::ffi::{
     AXUIElementRef, AXUIElementSetAttributeValue, AXUIElementSetMessagingTimeout, AXValueGetTypeID,
     AXValueGetValue, CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFArrayRef,
     CFBooleanGetTypeID, CFBooleanGetValue, CFGetTypeID, CFNumberGetTypeID, CFNumberGetValue,
-    CFTypeID, CFTypeRef, CGPoint, CGSize, CfOwned, K_AX_ERROR_ATTRIBUTE_UNSUPPORTED,
-    K_AX_ERROR_INVALID_UI_ELEMENT, K_AX_ERROR_NO_VALUE, K_AX_ERROR_SUCCESS,
-    K_AX_VALUE_TYPE_AXERROR, K_AX_VALUE_TYPE_CGPOINT, K_AX_VALUE_TYPE_CGSIZE,
+    CFStringGetTypeID, CFTypeID, CFTypeRef, CGPoint, CGSize, CfOwned,
+    K_AX_ERROR_ATTRIBUTE_UNSUPPORTED, K_AX_ERROR_INVALID_UI_ELEMENT, K_AX_ERROR_NO_VALUE,
+    K_AX_ERROR_SUCCESS, K_AX_VALUE_TYPE_AXERROR, K_AX_VALUE_TYPE_CGPOINT, K_AX_VALUE_TYPE_CGSIZE,
     K_CF_NUMBER_SINT64_TYPE,
 };
 use crate::model::{decode_ax_element_id, encode_ax_element_id, is_macos_password_role};
@@ -46,12 +46,25 @@ fn require_accessibility_trusted() -> Result<(), CoreError> {
 }
 
 /// Bounds the next Accessibility calls on `el` by what is left until `deadline`.
+/// Never inflates sub-10ms remaining time; fails if `AXUIElementSetMessagingTimeout` fails.
 fn arm_timeout(el: AXUIElementRef, deadline: Instant) -> Result<(), String> {
     let left = deadline.saturating_duration_since(Instant::now());
     if left.is_zero() {
         return Err("Accessibility scan timed out".into());
     }
-    unsafe { AXUIElementSetMessagingTimeout(el, left.as_secs_f32().max(0.01)) };
+    let raw = left.as_secs_f32();
+    let secs = if raw > 0.0 { raw } else { f32::MIN_POSITIVE };
+    let err = unsafe { AXUIElementSetMessagingTimeout(el, secs) };
+    if err != K_AX_ERROR_SUCCESS {
+        return Err(format!("AXUIElementSetMessagingTimeout failed: {err}"));
+    }
+    Ok(())
+}
+
+fn arm_opt_timeout(el: AXUIElementRef, deadline: Option<Instant>) -> Result<(), CoreError> {
+    if let Some(dl) = deadline {
+        arm_timeout(el, dl).map_err(macax_err)?;
+    }
     Ok(())
 }
 
@@ -86,6 +99,47 @@ fn is_benign_missing_attr(err: AXError) -> bool {
     )
 }
 
+fn is_benign_absent_attr(err: AXError) -> bool {
+    matches!(err, K_AX_ERROR_ATTRIBUTE_UNSUPPORTED | K_AX_ERROR_NO_VALUE)
+}
+
+fn copy_ax_attr_checked(el: AXUIElementRef, attr: &str) -> Result<Option<CfOwned>, AXError> {
+    let Some(key) = cf_string(attr) else {
+        return Err(-1);
+    };
+    let mut out: CFTypeRef = ptr::null();
+    let err = unsafe { AXUIElementCopyAttributeValue(el, key.as_ptr(), &mut out) };
+    if err == K_AX_ERROR_SUCCESS {
+        Ok(CfOwned::from_owned(out))
+    } else if is_benign_absent_attr(err) {
+        Ok(None)
+    } else {
+        Err(err)
+    }
+}
+
+fn copy_ax_string_checked(el: AXUIElementRef, attr: &str) -> Result<Option<String>, String> {
+    let val = copy_ax_attr_checked(el, attr).map_err(|e| format!("AXError {e}"))?;
+    match val {
+        None => Ok(None),
+        Some(owned) => {
+            if unsafe { CFGetTypeID(owned.as_ptr()) != CFStringGetTypeID() } {
+                return Err(format!("attribute '{attr}' is not a CFString"));
+            }
+            cf_string_to_rust(owned.as_ptr())
+                .map(Some)
+                .ok_or_else(|| format!("attribute '{attr}' failed UTF-8 conversion"))
+        }
+    }
+}
+
+fn is_ax_text_bearing_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXStaticText" | "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
+    )
+}
+
 fn copy_ax_attr(el: AXUIElementRef, attr: &str) -> Option<CfOwned> {
     let key = cf_string(attr)?;
     let mut out: CFTypeRef = ptr::null();
@@ -113,9 +167,18 @@ fn copy_ax_bool(el: AXUIElementRef, attr: &str) -> Option<bool> {
     }
 }
 
-fn toggle_state(el: AXUIElementRef, role: &str) -> Option<String> {
-    crate::model::ax_toggle_state(role, 0)?;
-    let value = copy_ax_attr(el, "AXValue")?;
+fn toggle_state_opt(
+    el: AXUIElementRef,
+    role: &str,
+    deadline: Option<Instant>,
+) -> Result<Option<String>, CoreError> {
+    if crate::model::ax_toggle_state(role, 0).is_none() {
+        return Ok(None);
+    }
+    arm_opt_timeout(el, deadline)?;
+    let Some(value) = copy_ax_attr(el, "AXValue") else {
+        return Ok(None);
+    };
     let mut number = 0_i64;
     unsafe {
         let tid = CFGetTypeID(value.as_ptr());
@@ -128,14 +191,19 @@ fn toggle_state(el: AXUIElementRef, role: &str) -> Option<String> {
                 (&mut number as *mut i64).cast(),
             ) == 0
         {
-            return None;
+            return Ok(None);
         }
     }
-    crate::model::ax_toggle_state(role, number).map(str::to_string)
+    Ok(crate::model::ax_toggle_state(role, number).map(str::to_string))
 }
 
 fn copy_ax_bounds(el: AXUIElementRef) -> RectI32 {
+    copy_ax_bounds_opt(el, None).unwrap_or_default()
+}
+
+fn copy_ax_bounds_opt(el: AXUIElementRef, deadline: Option<Instant>) -> Result<RectI32, CoreError> {
     let ax_val_tid = unsafe { AXValueGetTypeID() };
+    arm_opt_timeout(el, deadline)?;
     let pos = copy_ax_attr(el, "AXPosition").and_then(|v| unsafe {
         if CFGetTypeID(v.as_ptr()) != ax_val_tid {
             return None;
@@ -152,6 +220,7 @@ fn copy_ax_bounds(el: AXUIElementRef) -> RectI32 {
             None
         }
     });
+    arm_opt_timeout(el, deadline)?;
     let size = copy_ax_attr(el, "AXSize").and_then(|v| unsafe {
         if CFGetTypeID(v.as_ptr()) != ax_val_tid {
             return None;
@@ -168,7 +237,7 @@ fn copy_ax_bounds(el: AXUIElementRef) -> RectI32 {
             None
         }
     });
-    match (pos, size) {
+    Ok(match (pos, size) {
         (Some(p), Some(s)) => {
             let l = p.x.round() as i32;
             let t = p.y.round() as i32;
@@ -177,7 +246,7 @@ fn copy_ax_bounds(el: AXUIElementRef) -> RectI32 {
             RectI32::new(l, t, l.saturating_add(w), t.saturating_add(h))
         }
         _ => RectI32::default(),
-    }
+    })
 }
 
 fn copy_ax_actions(el: AXUIElementRef) -> Vec<String> {
@@ -371,13 +440,30 @@ impl MacAxBackend {
             if item.is_null() || unsafe { CFGetTypeID(item) != ax_tid } {
                 continue;
             }
-            arm_timeout(item, deadline)?;
-            if Self::matches_window(item, window) && chosen.replace(item).is_some() {
+            if Self::matches_window_before(item, window, deadline)?
+                && chosen.replace(item).is_some()
+            {
                 return Err("window is ambiguous in Accessibility".into());
             }
         }
         let root = chosen.ok_or("window not found in Accessibility")?;
         Ok((app, windows, root))
+    }
+
+    fn matches_window_before(
+        item: AXUIElementRef,
+        window: &WindowInfo,
+        deadline: Instant,
+    ) -> Result<bool, String> {
+        let bounds = copy_ax_bounds_opt(item, Some(deadline)).map_err(|e| e.to_string())?;
+        if bounds == RectI32::default() || bounds != window.window_rect {
+            return Ok(false);
+        }
+        if window.title.is_empty() {
+            return Ok(true);
+        }
+        arm_timeout(item, deadline)?;
+        Ok(copy_ax_string(item, "AXTitle").as_ref() == Some(&window.title))
     }
 
     /// True only when Accessibility confirms `window` is its application's focused window,
@@ -424,6 +510,7 @@ impl MacAxBackend {
         let max_depth = max_depth.clamp(1, 24);
         let max_nodes = max_nodes.clamp(1, 1500);
         let mut count = 0usize;
+        let mut complete = true;
 
         let win_ref = unsafe { CFArrayGetValueAtIndex(windows_arr.as_ptr(), win_idx as isize) };
         let root = Self::build_node(
@@ -435,13 +522,54 @@ impl MacAxBackend {
             max_depth,
             max_nodes,
             &mut count,
-        );
+            &mut complete,
+            None,
+        )?;
         Ok(UiTreeSnapshot {
             window_id: window.window_id,
             captured_at_ms: EngineState::now_ms(),
             untrusted_external_data: true,
             element_count: count,
             root,
+            complete,
+        })
+    }
+
+    /// Captures a structured `AXUIElement` tree strictly bounded by an absolute `deadline`.
+    pub fn get_ui_tree_with_deadline(
+        window: &WindowInfo,
+        max_depth: usize,
+        max_nodes: usize,
+        deadline: Instant,
+    ) -> Result<UiTreeSnapshot, CoreError> {
+        require_accessibility_trusted()?;
+        let (_app, windows_arr, win_ref) =
+            Self::window_element_before(window, deadline).map_err(macax_err)?;
+        let max_depth = max_depth.clamp(1, 24);
+        let max_nodes = max_nodes.clamp(1, 1500);
+        let mut count = 0usize;
+        let mut complete = true;
+
+        let root = Self::build_node(
+            window.pid,
+            win_ref,
+            &mut vec![0],
+            None,
+            0,
+            max_depth,
+            max_nodes,
+            &mut count,
+            &mut complete,
+            Some(deadline),
+        )?;
+        drop(windows_arr);
+        Ok(UiTreeSnapshot {
+            window_id: window.window_id,
+            captured_at_ms: EngineState::now_ms(),
+            untrusted_external_data: true,
+            element_count: count,
+            root,
+            complete,
         })
     }
 
@@ -455,36 +583,107 @@ impl MacAxBackend {
         max_depth: usize,
         max_nodes: usize,
         count: &mut usize,
-    ) -> UiElementNode {
+        complete: &mut bool,
+        deadline: Option<Instant>,
+    ) -> Result<UiElementNode, CoreError> {
         *count += 1;
         let element_id = encode_ax_element_id(pid, path);
-        let role = copy_ax_string(el, "AXRole").unwrap_or_else(|| "AXUnknown".into());
-        let subrole = copy_ax_string(el, "AXSubrole");
-        let is_password = is_macos_password_role(&role, subrole.as_deref());
-        let name = copy_ax_string(el, "AXTitle")
-            .filter(|s| !s.is_empty())
-            .or_else(|| copy_ax_string(el, "AXDescription"))
-            .unwrap_or_default();
+        arm_opt_timeout(el, deadline)?;
+        let role_res = copy_ax_string_checked(el, "AXRole");
+        arm_opt_timeout(el, deadline)?;
+        let subrole_res = copy_ax_string_checked(el, "AXSubrole");
+        let (role, subrole, protection) = match (role_res, subrole_res) {
+            (Ok(Some(r)), Ok(sr)) if !r.is_empty() => {
+                let prot = if is_macos_password_role(&r, sr.as_deref()) {
+                    FieldProtection::Protected
+                } else {
+                    FieldProtection::Public
+                };
+                (r, sr, prot)
+            }
+            (Ok(Some(r)), Err(_)) => {
+                *complete = false;
+                (r, None, FieldProtection::Unknown)
+            }
+            (_, Ok(sr)) => {
+                *complete = false;
+                ("AXUnknown".into(), sr, FieldProtection::Unknown)
+            }
+            (_, Err(_)) => {
+                *complete = false;
+                ("AXUnknown".into(), None, FieldProtection::Unknown)
+            }
+        };
+
+        arm_opt_timeout(el, deadline)?;
+        let title = match copy_ax_string_checked(el, "AXTitle") {
+            Ok(v) => v.filter(|s| !s.is_empty()),
+            Err(_) => {
+                *complete = false;
+                None
+            }
+        };
+        let name = match title {
+            Some(t) => t,
+            None => {
+                arm_opt_timeout(el, deadline)?;
+                match copy_ax_string_checked(el, "AXDescription") {
+                    Ok(v) => v.unwrap_or_default(),
+                    Err(_) => {
+                        *complete = false;
+                        String::new()
+                    }
+                }
+            }
+        };
+        arm_opt_timeout(el, deadline)?;
         let automation_id = copy_ax_string(el, "AXIdentifier").unwrap_or_default();
+        arm_opt_timeout(el, deadline)?;
         let enabled = copy_ax_bool(el, "AXEnabled");
-        let bounding_rect = copy_ax_bounds(el);
+        let bounding_rect = copy_ax_bounds_opt(el, deadline)?;
+        arm_opt_timeout(el, deadline)?;
         let mut supported_patterns = copy_ax_actions(el);
         if enabled.is_none() {
             supported_patterns.push("StateUnavailable".into());
         }
 
         // Protect AXSecureTextField plaintext (FR-029).
-        let toggle_state = if is_password {
+        let is_password = protection == FieldProtection::Protected;
+        let toggle_state = if protection != FieldProtection::Public {
             None
         } else {
-            toggle_state(el, &role)
+            toggle_state_opt(el, &role, deadline)?
         };
         let value = if is_password {
             Some("[REDACTED]".into())
-        } else if toggle_state.is_some() {
+        } else if protection != FieldProtection::Public || toggle_state.is_some() {
             None
         } else {
-            copy_ax_string(el, "AXValue").filter(|s| !s.is_empty())
+            arm_opt_timeout(el, deadline)?;
+            match copy_ax_attr_checked(el, "AXValue") {
+                Ok(None) => None,
+                Ok(Some(owned)) => {
+                    if unsafe { CFGetTypeID(owned.as_ptr()) == CFStringGetTypeID() } {
+                        match cf_string_to_rust(owned.as_ptr()) {
+                            Some(s) if !s.is_empty() => Some(s),
+                            Some(_) => None,
+                            None => {
+                                *complete = false;
+                                None
+                            }
+                        }
+                    } else {
+                        if is_ax_text_bearing_role(&role) {
+                            *complete = false;
+                        }
+                        None
+                    }
+                }
+                Err(_) => {
+                    *complete = false;
+                    None
+                }
+            }
         };
 
         let children = Self::collect_children(
@@ -496,9 +695,11 @@ impl MacAxBackend {
             max_depth,
             max_nodes,
             count,
-        );
+            complete,
+            deadline,
+        )?;
 
-        UiElementNode {
+        Ok(UiElementNode {
             element_id,
             name,
             control_type: role,
@@ -512,7 +713,8 @@ impl MacAxBackend {
             supported_patterns,
             parent_id,
             children,
-        }
+            protection,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -525,29 +727,48 @@ impl MacAxBackend {
         max_depth: usize,
         max_nodes: usize,
         count: &mut usize,
-    ) -> Vec<UiElementNode> {
-        if depth >= max_depth || *count >= max_nodes {
-            return Vec::new();
-        }
-        let Some(child_arr) = copy_ax_attr(el, "AXChildren") else {
-            return Vec::new();
+        complete: &mut bool,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<UiElementNode>, CoreError> {
+        arm_opt_timeout(el, deadline)?;
+        let child_arr = match copy_ax_attr_checked(el, "AXChildren") {
+            Ok(Some(arr)) => arr,
+            Ok(None) => return Ok(Vec::new()),
+            Err(_) => {
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    return Err(macax_err("Accessibility scan timed out"));
+                }
+                *complete = false;
+                return Ok(Vec::new());
+            }
         };
         if unsafe { CFGetTypeID(child_arr.as_ptr()) != CFArrayGetTypeID() } {
-            return Vec::new();
+            *complete = false;
+            return Ok(Vec::new());
         }
         let n = unsafe { CFArrayGetCount(child_arr.as_ptr()) };
+        if n < 0 {
+            *complete = false;
+            return Ok(Vec::new());
+        }
+        if n > 0 && (depth >= max_depth || *count >= max_nodes) {
+            *complete = false;
+            return Ok(Vec::new());
+        }
         let ax_tid = unsafe { AXUIElementGetTypeID() };
         let mut children = Vec::new();
         for idx in 0..n {
             if *count >= max_nodes {
+                *complete = false;
                 break;
             }
             let ch = unsafe { CFArrayGetValueAtIndex(child_arr.as_ptr(), idx) };
             if ch.is_null() || unsafe { CFGetTypeID(ch) != ax_tid } {
+                *complete = false;
                 continue;
             }
             path.push(idx as usize);
-            children.push(Self::build_node(
+            let node = Self::build_node(
                 pid,
                 ch,
                 path,
@@ -556,10 +777,13 @@ impl MacAxBackend {
                 max_depth,
                 max_nodes,
                 count,
-            ));
+                complete,
+                deadline,
+            )?;
             path.pop();
+            children.push(node);
         }
-        children
+        Ok(children)
     }
 
     /// Walks an `AXUIElement` path starting from `AXUIElementCreateApplication(pid)`

@@ -220,6 +220,7 @@ pub struct EngineState {
     emergency_stop_reason: Option<String>,
     cursors: HashMap<String, VirtualCursor>,
     window_owners: HashMap<WindowId, String>,
+    ownership_generations: HashMap<WindowId, u64>,
     resources: ResourceManager,
     paused_agents: HashSet<String>,
     stop_generation: u64,
@@ -251,6 +252,7 @@ impl EngineState {
             emergency_stop_reason: None,
             cursors: HashMap::new(),
             window_owners: HashMap::new(),
+            ownership_generations: HashMap::new(),
             resources: ResourceManager::new(),
             paused_agents: HashSet::new(),
             stop_generation: 0,
@@ -502,8 +504,7 @@ impl EngineState {
             Ok(grant) => {
                 if let ResourceKind::Window { window_id } = &resource {
                     if lock_mode == LockMode::ExclusiveWrite {
-                        self.window_owners
-                            .insert(*window_id, agent_id.to_string());
+                        self.set_window_owner(*window_id, agent_id.to_string());
                     }
                 }
                 self.push_event(EngineEvent::ResourceAcquired {
@@ -545,7 +546,7 @@ impl EngineState {
         if released {
             if let ResourceKind::Window { window_id } = resource {
                 if self.window_owners.get(window_id).map(String::as_str) == Some(agent_id) {
-                    self.window_owners.remove(window_id);
+                    self.clear_window_owner(*window_id);
                     self.snapshots.retain(|_, s| s.window_id != *window_id);
                 }
             }
@@ -680,8 +681,7 @@ impl EngineState {
         }
 
         let newly_owned = !self.window_owners.contains_key(&window.window_id);
-        self.window_owners
-            .insert(window.window_id, agent_id.to_string());
+        self.set_window_owner(window.window_id, agent_id.to_string());
         if newly_owned {
             self.push_event(EngineEvent::WindowAcquired {
                 window_id: window.window_id,
@@ -746,7 +746,7 @@ impl EngineState {
     ) -> Result<(), CoreError> {
         match self.window_owners.get(&window_id) {
             Some(owner) if owner == agent_id => {
-                self.window_owners.remove(&window_id);
+                self.clear_window_owner(window_id);
                 self.snapshots.retain(|_, s| s.window_id != window_id);
                 let win_res = ResourceKind::Window { window_id };
                 let _ = self.resources.release(agent_id, &win_res);
@@ -1060,8 +1060,7 @@ impl EngineState {
             self.mode,
             Self::now_ms(),
         )?;
-        self.window_owners
-            .insert(window.window_id, to_agent_id.to_string());
+        self.set_window_owner(window.window_id, to_agent_id.to_string());
         self.snapshots
             .retain(|_, s| s.window_id != window.window_id);
         self.touch_agent(to_agent_id);
@@ -1147,8 +1146,39 @@ impl EngineState {
         Ok(updated)
     }
 
+    fn set_window_owner(&mut self, window_id: WindowId, agent_id: String) {
+        if self.window_owners.get(&window_id).map(String::as_str) != Some(agent_id.as_str()) {
+            let gen = self.ownership_generations.entry(window_id).or_default();
+            *gen = gen.wrapping_add(1);
+            self.window_owners.insert(window_id, agent_id);
+        }
+    }
+
+    fn clear_window_owner(&mut self, window_id: WindowId) -> Option<String> {
+        let removed = self.window_owners.remove(&window_id);
+        if removed.is_some() {
+            let gen = self.ownership_generations.entry(window_id).or_default();
+            *gen = gen.wrapping_add(1);
+        }
+        removed
+    }
+
     pub fn owner_of(&self, window_id: WindowId) -> Option<&str> {
         self.window_owners.get(&window_id).map(String::as_str)
+    }
+
+    pub fn ownership_generation(&self, window_id: WindowId) -> u64 {
+        self.ownership_generations
+            .get(&window_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn owner_and_generation(&self, window_id: WindowId) -> (Option<&str>, u64) {
+        (
+            self.owner_of(window_id),
+            self.ownership_generation(window_id),
+        )
     }
 
     pub fn acquired_windows(&self) -> Vec<(String, WindowId)> {
@@ -1378,7 +1408,7 @@ impl EngineState {
             .map(|(wid, _)| *wid)
             .collect();
         for wid in owned_wins {
-            self.window_owners.remove(&wid);
+            self.clear_window_owner(wid);
             self.snapshots.retain(|_, s| s.window_id != wid);
             self.push_event(EngineEvent::WindowReleased {
                 window_id: wid,
@@ -1437,7 +1467,7 @@ impl EngineState {
     pub fn cleanup_closed_window(&mut self, window_id: WindowId) -> Vec<HeldInputRelease> {
         self.snapshots.retain(|_, s| s.window_id != window_id);
         let mut releases = Vec::new();
-        if let Some(owner) = self.window_owners.remove(&window_id) {
+        if let Some(owner) = self.clear_window_owner(window_id) {
             self.push_event(EngineEvent::WindowReleased {
                 window_id,
                 agent_id: owner,

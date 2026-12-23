@@ -1,5 +1,6 @@
 use crunch_mouse_core::{
     BackendKind, CaptureTarget, DialogKind, MonitorInfo, PointI32, RectI32, WindowId, WindowInfo,
+    WindowLiveness,
 };
 pub use crunch_mouse_runtime::image_ops::decode_png_to_rgba;
 use serde::{Deserialize, Serialize};
@@ -86,6 +87,42 @@ pub fn window_info_from_record(
         owner_agent,
         available_backends,
         is_elevated: rec.is_elevated,
+    }
+}
+
+/// Classifies macOS window liveness from a snapshot of raw `CGWindowListCopyWindowInfo` records.
+///
+/// Fails closed to `WindowLiveness::Unknown` when `records` is empty or when the matching
+/// `(cg_window_id, pid)` entry could not resolve its process start time (`process_start_time_100ns == 0`,
+/// e.g. `query_proc_bsdinfo` failed with EPERM), so transient start-time lookup failures never
+/// falsely report a live window as `Closed`.
+pub fn classify_mac_window_liveness(
+    window_id: WindowId,
+    records: &[MacWindowRecord],
+) -> WindowLiveness {
+    let Ok(target_cg) = u32::try_from(window_id.native_id()) else {
+        return WindowLiveness::Closed;
+    };
+    if records.is_empty() {
+        return WindowLiveness::Unknown;
+    }
+    let mut saw_unverified_start_time = false;
+    for rec in records {
+        if rec.cg_window_id != target_cg {
+            continue;
+        }
+        let info = window_info_from_record(rec, None);
+        if info.window_id == window_id {
+            return WindowLiveness::Alive;
+        }
+        if rec.pid == window_id.pid && rec.process_start_time_100ns == 0 {
+            saw_unverified_start_time = true;
+        }
+    }
+    if saw_unverified_start_time {
+        WindowLiveness::Unknown
+    } else {
+        WindowLiveness::Closed
     }
 }
 
@@ -470,5 +507,59 @@ mod tests {
         assert_eq!(decoded.width, 4);
         assert_eq!(decoded.height, 2);
         assert_eq!(decoded.data, src.data);
+    }
+
+    #[test]
+    fn mac_window_liveness_returns_unknown_when_process_start_time_lookup_fails() {
+        let wid = WindowId::from_native(777, 300, 123_456_789);
+        let base = MacWindowRecord {
+            cg_window_id: 777,
+            pid: 300,
+            process_start_time_100ns: 123_456_789,
+            owner_name: "Safari".into(),
+            window_name: "Docs".into(),
+            layer: 0,
+            bounds: RectI32::new(0, 0, 800, 600),
+            on_screen: true,
+            is_elevated: Some(false),
+        };
+        assert_eq!(classify_mac_window_liveness(wid, &[]), WindowLiveness::Unknown);
+        assert_eq!(
+            classify_mac_window_liveness(wid, std::slice::from_ref(&base)),
+            WindowLiveness::Alive
+        );
+
+        // `query_proc_bsdinfo` failure sets `process_start_time_100ns = 0`: must be Unknown, not Closed.
+        let mut failed_start = base.clone();
+        failed_start.process_start_time_100ns = 0;
+        failed_start.is_elevated = None;
+        assert_eq!(
+            classify_mac_window_liveness(wid, &[failed_start]),
+            WindowLiveness::Unknown
+        );
+
+        // Verified different non-zero start time (PID reuse) or different PID -> Closed.
+        let mut reused_pid = base.clone();
+        reused_pid.process_start_time_100ns = 999_999_999;
+        assert_eq!(
+            classify_mac_window_liveness(wid, &[reused_pid]),
+            WindowLiveness::Closed
+        );
+
+        let mut other_pid = base.clone();
+        other_pid.pid = 301;
+        other_pid.process_start_time_100ns = 0;
+        assert_eq!(
+            classify_mac_window_liveness(wid, &[other_pid]),
+            WindowLiveness::Closed
+        );
+
+        // Absent CGWindowID in non-empty list -> Closed.
+        let mut other_win = base;
+        other_win.cg_window_id = 778;
+        assert_eq!(
+            classify_mac_window_liveness(wid, &[other_win]),
+            WindowLiveness::Closed
+        );
     }
 }

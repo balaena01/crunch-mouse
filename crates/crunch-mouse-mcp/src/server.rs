@@ -4,10 +4,10 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
 
-use crunch_mouse_runtime::{MouseRuntime, PlatformBackend};
+use crunch_mouse_runtime::{MouseRuntime, PlatformBackend, QueuedContext};
 use serde_json::{json, Value};
 
-use crate::tools::{call_queued_tool, tool_definitions};
+use crate::tools::{call_queued_tool_with_context, tool_definitions};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -25,17 +25,31 @@ pub(crate) fn handle_queued_message<B: PlatformBackend>(
     msg: &Value,
     generation: Option<(u64, u64)>,
 ) -> Option<Value> {
+    handle_queued_message_with_context(runtime, msg, generation.map(QueuedContext::unchecked)).0
+}
+
+pub(crate) fn handle_queued_message_with_context<B: PlatformBackend>(
+    runtime: &MouseRuntime<B>,
+    msg: &Value,
+    ctx: Option<QueuedContext>,
+) -> (Option<Value>, Option<u64>) {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(Value::as_str);
 
     let Some(method) = method else {
-        return id.map(|req_id| jsonrpc_error(req_id, -32600, "Invalid Request: missing method"));
+        return (
+            id.map(|req_id| jsonrpc_error(req_id, -32600, "Invalid Request: missing method")),
+            None,
+        );
     };
 
     // Notifications (no id) never return a JSON-RPC response.
-    let req_id = id?;
+    let Some(req_id) = id else {
+        return (None, None);
+    };
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
 
+    let mut acquired_owner_gen = None;
     let result = match method {
         "initialize" => Ok(json!({
             "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -53,29 +67,35 @@ pub(crate) fn handle_queued_message<B: PlatformBackend>(
         })),
         "tools/call" => {
             let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
-                return Some(jsonrpc_error(
-                    req_id,
-                    -32602,
-                    "Invalid params: missing tool name",
-                ));
+                return (
+                    Some(jsonrpc_error(
+                        req_id,
+                        -32602,
+                        "Invalid params: missing tool name",
+                    )),
+                    None,
+                );
             };
             let args = params
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            Ok(call_queued_tool(runtime, tool_name, &args, generation))
+            let (val, gen) = call_queued_tool_with_context(runtime, tool_name, &args, ctx);
+            acquired_owner_gen = gen;
+            Ok(val)
         }
         other => Err((-32601, format!("Method not found: {other}"))),
     };
 
-    Some(match result {
+    let response = Some(match result {
         Ok(res) => json!({
             "jsonrpc": "2.0",
             "id": req_id,
             "result": res
         }),
         Err((code, message)) => jsonrpc_error(req_id, code, &message),
-    })
+    });
+    (response, acquired_owner_gen)
 }
 
 pub(crate) fn jsonrpc_error(id: Value, code: i32, message: &str) -> Value {

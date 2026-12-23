@@ -5,7 +5,7 @@ use std::ptr;
 
 use crunch_mouse_core::{
     validate_dialog_inheritance, DialogInfo, DialogInheritancePolicy, EngineState,
-    HumanActivitySample, MonitorInfo, PointI32, RectI32, WindowId, WindowInfo,
+    HumanActivitySample, MonitorInfo, PointI32, RectI32, WindowId, WindowInfo, WindowLiveness,
 };
 
 use crate::ffi::{
@@ -19,8 +19,9 @@ use crate::ffi::{
     K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY,
 };
 use crate::model::{
-    bsd_start_time_to_100ns, classify_macos_dialog, is_operable_mac_window,
-    select_monitor_for_window, window_info_from_record, MacWindowRecord, MacosPermissionsStatus,
+    bsd_start_time_to_100ns, classify_mac_window_liveness, classify_macos_dialog,
+    is_operable_mac_window, select_monitor_for_window, window_info_from_record, MacWindowRecord,
+    MacosPermissionsStatus,
 };
 
 /// Queries live macOS TCC permission flags non-interactively (never triggers a modal prompt).
@@ -138,6 +139,14 @@ pub fn resolve_window_id(
 
 pub fn is_window_alive(window_id: WindowId) -> bool {
     resolve_window_id(window_id, &|_| None).is_some()
+}
+
+pub fn window_liveness(window_id: WindowId) -> WindowLiveness {
+    if !crate::ffi::has_gui_window_server_session() {
+        return WindowLiveness::Unknown;
+    }
+    let records = list_raw_window_records(true);
+    classify_mac_window_liveness(window_id, &records)
 }
 
 pub fn list_monitors() -> Vec<MonitorInfo> {

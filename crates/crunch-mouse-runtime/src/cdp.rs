@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use crunch_mouse_core::{
     AllowedOp, BackendCapabilities, BackendKind, CaptureResult, CaptureStatus, CoreError,
-    ElementAction, EngineState, ExecutionOutcome, ImageFormat, InputAction, InputBackend,
-    MouseButton, RectI32, SideEffectReport, SizeU32, SnapshotMeta, UiElementNode, UiTreeSnapshot,
-    VerificationStatus, WindowId, WindowInfo,
+    ElementAction, EngineState, ExecutionOutcome, FieldProtection, ImageFormat, InputAction,
+    InputBackend, MouseButton, RectI32, SideEffectReport, SizeU32, SnapshotMeta, UiElementNode,
+    UiTreeSnapshot, VerificationStatus, WindowId, WindowInfo,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -645,7 +645,7 @@ impl CdpBackend {
 
         // Layout is optional. Never infer visibility from an AX role or an enabled flag.
         let mut ignored = HashSet::new();
-        let (mut root, count, frame) = match self.send_cdp(
+        let (mut root, count, frame, complete) = match self.send_cdp(
             &mut ws,
             "Accessibility.getFullAXTree",
             json!({ "depth": max_depth }),
@@ -667,8 +667,8 @@ impl CdpBackend {
                         }
                     }
                 }
-                let (tree, count) = build_ax_tree(ax, max_depth, max_elements);
-                (tree, count, frame.map(str::to_owned))
+                let (tree, count, complete) = build_ax_tree(ax, max_depth, max_elements);
+                (tree, count, frame.map(str::to_owned), complete)
             }
             _ => {
                 let dom = self.send_cdp(
@@ -683,6 +683,7 @@ impl CdpBackend {
                     tree,
                     count,
                     root_node["frameId"].as_str().map(str::to_owned),
+                    false,
                 )
             }
         };
@@ -721,6 +722,98 @@ impl CdpBackend {
             untrusted_external_data: true,
             element_count: count,
             root,
+            complete,
+        })
+    }
+
+    /// Pure read-only UI tree read for `wait_until` bounded by an absolute `deadline`.
+    ///
+    /// Opens a dedicated ephemeral WebSocket connection with local message IDs (`1..`) and
+    /// never mutates shared `idle`, `bindings`, `nodes`, `viewports`, or `frames`.
+    pub fn read_ui_tree_readonly(
+        &self,
+        window: &WindowInfo,
+        max_depth: usize,
+        max_elements: usize,
+        deadline: Instant,
+    ) -> Result<UiTreeSnapshot, CoreError> {
+        if Instant::now() >= deadline {
+            return Err(cdp_err("timed out before CDP read"));
+        }
+        let ep = self
+            .resolve_endpoint(window)?
+            .ok_or_else(|| CoreError::NoCompatibleBackend {
+                reason: format!("no CDP endpoint registered for '{}'", window.app_name),
+            })?;
+        let targets = fetch_cdp_targets_with_deadline(&ep.host, ep.port, deadline)?;
+        let ws_url = select_target_ws_url(&targets, window, ep.title_filter.as_deref())
+            .ok_or(CoreError::TargetMismatch)?;
+        let authority = ws_url
+            .strip_prefix("ws://")
+            .and_then(|s| s.split_once('/'))
+            .map(|(host, _)| host)
+            .ok_or(CoreError::TargetMismatch)?;
+        let (host, port) = parse_host_port(authority, 9222)?;
+        if validate_loopback_host(&host).is_err()
+            || port != ep.port
+            || ws_url.contains(['\r', '\n'])
+        {
+            return Err(CoreError::TargetMismatch);
+        }
+        // Validate existing bindings read-only without inserting or modifying shared state.
+        {
+            let pins = self.bindings.lock().unwrap();
+            if pins.iter().any(|(id, (bound, url))| {
+                if *id == window.window_id {
+                    bound != &ep.endpoint_id || url != &ws_url
+                } else {
+                    url == &ws_url
+                }
+            }) {
+                return Err(CoreError::TargetMismatch);
+            }
+        }
+        let mut ws = WsClient::connect_until(&ws_url, deadline)?;
+        let max_depth = max_depth.clamp(1, 32);
+        let max_elements = max_elements.clamp(1, 2000);
+        let mut local_msg_id = 0u64;
+
+        let (root, count, complete) = match send_cdp_with_deadline(
+            &mut ws,
+            &mut local_msg_id,
+            "Accessibility.getFullAXTree",
+            json!({ "depth": max_depth }),
+            deadline,
+        ) {
+            Ok(val) if val.get("nodes").and_then(Value::as_array).is_some() => {
+                let ax = val["nodes"].as_array().unwrap();
+                build_ax_tree(ax, max_depth, max_elements)
+            }
+            _ => {
+                if Instant::now() >= deadline {
+                    return Err(cdp_err("timed out during CDP AX tree read"));
+                }
+                let dom = send_cdp_with_deadline(
+                    &mut ws,
+                    &mut local_msg_id,
+                    "DOM.getDocument",
+                    json!({ "depth": max_depth as i64 }),
+                    deadline,
+                )?;
+                let root_node = &dom["root"];
+                let mut count = 0usize;
+                let tree = build_dom_tree(root_node, 0, max_depth, max_elements, &mut count, None);
+                (tree, count, false)
+            }
+        };
+
+        Ok(UiTreeSnapshot {
+            window_id: window.window_id,
+            captured_at_ms: EngineState::now_ms(),
+            untrusted_external_data: true,
+            element_count: count,
+            root,
+            complete,
         })
     }
 
@@ -1253,6 +1346,17 @@ fn fetch_cdp_targets(host: &str, port: u16) -> Result<Vec<CdpTargetInfo>, CoreEr
         .map_err(|e| cdp_err(format!("failed to parse CDP /json/list: {e}")))
 }
 
+fn fetch_cdp_targets_with_deadline(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> Result<Vec<CdpTargetInfo>, CoreError> {
+    let host = validate_loopback_host(host)?;
+    let body = http_get_loopback_until(&host, port, "/json/list", deadline)?;
+    serde_json::from_str(&body)
+        .map_err(|e| cdp_err(format!("failed to parse CDP /json/list: {e}")))
+}
+
 fn select_target_ws_url(
     targets: &[CdpTargetInfo],
     window: &WindowInfo,
@@ -1311,6 +1415,127 @@ pub(crate) fn connect_loopback_with_timeout(
     Ok(stream)
 }
 
+fn remaining_until(deadline: Instant) -> Result<Duration, CoreError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        Err(cdp_err("CDP operation timed out"))
+    } else {
+        Ok(remaining)
+    }
+}
+
+pub(crate) fn write_all_until(
+    stream: &mut TcpStream,
+    buf: &[u8],
+    deadline: Instant,
+) -> Result<(), CoreError> {
+    let mut written = 0usize;
+    while written < buf.len() {
+        let remaining = remaining_until(deadline)?;
+        stream
+            .set_write_timeout(Some(remaining))
+            .map_err(|e| cdp_err(format!("set_write_timeout failed: {e}")))?;
+        match stream.write(&buf[written..]) {
+            Ok(0) => {
+                return Err(cdp_err(
+                    "WriteZero: socket accepted 0 bytes before write completed",
+                ));
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(cdp_err(format!("socket write failed: {e}"))),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn read_exact_until(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<(), CoreError> {
+    let mut read_len = 0usize;
+    while read_len < buf.len() {
+        let remaining = remaining_until(deadline)?;
+        stream
+            .set_read_timeout(Some(remaining))
+            .map_err(|e| cdp_err(format!("set_read_timeout failed: {e}")))?;
+        match stream.read(&mut buf[read_len..]) {
+            Ok(0) => {
+                return Err(cdp_err(
+                    "UnexpectedEof: socket closed before read completed",
+                ));
+            }
+            Ok(n) => read_len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(cdp_err(format!("socket read failed: {e}"))),
+        }
+    }
+    Ok(())
+}
+
+fn http_get_loopback_until(
+    host: &str,
+    port: u16,
+    path: &str,
+    deadline: Instant,
+) -> Result<String, CoreError> {
+    let rem = remaining_until(deadline)?;
+    let mut stream = connect_loopback_with_timeout(host, port, rem, rem)?;
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
+    );
+    write_all_until(&mut stream, req.as_bytes(), deadline)?;
+    let rem = remaining_until(deadline)?;
+    let (code, body) =
+        crate::loopback::read_response(stream, 4 * 1024 * 1024, rem).map_err(|_| {
+            cdp_err("Incomplete CDP discovery response / CDPの対象一覧を受信できませんでした")
+        })?;
+    if code != 200 {
+        return Err(cdp_err(
+            "CDP discovery failed / CDPの対象一覧を確認できませんでした",
+        ));
+    }
+    String::from_utf8(body).map_err(|_| cdp_err("Invalid CDP response / CDPの応答が不正です"))
+}
+
+fn send_cdp_with_deadline(
+    ws: &mut WsClient,
+    local_msg_id: &mut u64,
+    method: &str,
+    params: Value,
+    deadline: Instant,
+) -> Result<Value, CoreError> {
+    *local_msg_id += 1;
+    let id = *local_msg_id;
+    let payload = json!({
+        "id": id,
+        "method": method,
+        "params": params,
+    });
+    ws.send_text_until(&payload.to_string(), deadline)?;
+    while Instant::now() < deadline {
+        let txt = ws.read_text_until(deadline)?;
+        let mut val: Value = serde_json::from_str(&txt)
+            .map_err(|e| cdp_err(format!("invalid CDP JSON response: {e}")))?;
+        if val.get("id").and_then(Value::as_u64) == Some(id) {
+            if val.get("error").is_some() {
+                return Err(cdp_err(format!("CDP error on '{method}'")));
+            }
+            return val
+                .get_mut("result")
+                .filter(|r| r.is_object())
+                .map(Value::take)
+                .ok_or_else(|| {
+                    cdp_err("Missing CDP response. / CDP の応答を確認できません。")
+                });
+        }
+    }
+    Err(cdp_err(format!(
+        "timed out waiting for CDP response to '{method}'"
+    )))
+}
+
 fn http_get_loopback(host: &str, port: u16, path: &str) -> Result<String, CoreError> {
     let mut stream = connect_loopback(host, port)?;
     let req = format!(
@@ -1339,6 +1564,154 @@ pub(crate) struct WsClient {
 }
 
 impl WsClient {
+    /// Connects to a loopback WebSocket while enforcing a single absolute `deadline` across
+    /// TCP connect, handshake write, and every handshake header byte read.
+    pub(crate) fn connect_until(ws_url: &str, deadline: Instant) -> Result<Self, CoreError> {
+        let stripped = ws_url
+            .strip_prefix("ws://")
+            .ok_or_else(|| cdp_err(format!("unsupported WebSocket URL '{ws_url}' (expected ws://)")))?;
+        let (authority, path) = match stripped.find('/') {
+            Some(idx) => (&stripped[..idx], &stripped[idx..]),
+            None => (stripped, "/"),
+        };
+        let (host, port) = parse_host_port(authority, 9222)?;
+        let host = validate_loopback_host(&host)?;
+        let rem = remaining_until(deadline)?;
+        let mut stream = connect_loopback_with_timeout(&host, port, rem, rem)?;
+
+        let nonce = EngineState::now_ms().to_le_bytes();
+        let mut key_bytes = [0u8; 16];
+        key_bytes[..8].copy_from_slice(&nonce);
+        key_bytes[8..].copy_from_slice(&0x6372_756e_6368_6d73u64.to_le_bytes());
+        let ws_key = base64::engine::general_purpose::STANDARD.encode(key_bytes);
+
+        let handshake = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        write_all_until(&mut stream, handshake.as_bytes(), deadline)?;
+
+        let mut header_buf = Vec::with_capacity(512);
+        let mut byte = [0u8; 1];
+        while !header_buf.ends_with(b"\r\n\r\n") {
+            read_exact_until(&mut stream, &mut byte, deadline)?;
+            header_buf.push(byte[0]);
+            if header_buf.len() > 16384 {
+                return Err(cdp_err("WS handshake response header too large"));
+            }
+        }
+        let header_str = String::from_utf8_lossy(&header_buf);
+        let first_line = header_str.lines().next().unwrap_or("");
+        if !first_line.contains(" 101 ") && !first_line.ends_with(" 101") {
+            return Err(cdp_err(format!("WS upgrade rejected: '{first_line}'")));
+        }
+
+        Ok(Self {
+            url: ws_url.into(),
+            stream,
+            mask_seed: EngineState::now_ms().wrapping_add(0x9e37_79b9_7f4a_7c15),
+        })
+    }
+
+    fn send_frame_until(
+        &mut self,
+        opcode: u8,
+        payload: &[u8],
+        deadline: Instant,
+    ) -> Result<(), CoreError> {
+        self.mask_seed = self
+            .mask_seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        let mask = (self.mask_seed as u32).to_be_bytes();
+
+        let mut frame = Vec::with_capacity(payload.len() + 14);
+        frame.push(0x80 | (opcode & 0x0f));
+        let len = payload.len();
+        if len < 126 {
+            frame.push(0x80 | (len as u8));
+        } else if len <= 65535 {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        write_all_until(&mut self.stream, &frame, deadline)
+    }
+
+    pub(crate) fn send_text_until(&mut self, text: &str, deadline: Instant) -> Result<(), CoreError> {
+        self.send_frame_until(0x1, text.as_bytes(), deadline)
+    }
+
+    pub(crate) fn read_text_until(&mut self, deadline: Instant) -> Result<String, CoreError> {
+        let mut assembled = Vec::new();
+        loop {
+            let mut hdr = [0u8; 2];
+            read_exact_until(&mut self.stream, &mut hdr, deadline)?;
+            let fin = (hdr[0] & 0x80) != 0;
+            let opcode = hdr[0] & 0x0f;
+            let masked = (hdr[1] & 0x80) != 0;
+            let len_code = hdr[1] & 0x7f;
+            let payload_len: usize = match len_code {
+                0..=125 => usize::from(len_code),
+                126 => {
+                    let mut b = [0u8; 2];
+                    read_exact_until(&mut self.stream, &mut b, deadline)?;
+                    usize::from(u16::from_be_bytes(b))
+                }
+                _ => {
+                    let mut b = [0u8; 8];
+                    read_exact_until(&mut self.stream, &mut b, deadline)?;
+                    usize::try_from(u64::from_be_bytes(b))
+                        .map_err(|_| cdp_err("Invalid frame size / フレーム長が無効です"))?
+                }
+            };
+            if payload_len.saturating_add(assembled.len()) > 32 * 1024 * 1024 {
+                return Err(cdp_err("WS frame exceeds 32 MiB safety limit"));
+            }
+            let mask = if masked {
+                let mut m = [0u8; 4];
+                read_exact_until(&mut self.stream, &mut m, deadline)?;
+                Some(m)
+            } else {
+                None
+            };
+            let mut payload = vec![0u8; payload_len];
+            read_exact_until(&mut self.stream, &mut payload, deadline)?;
+            if let Some(m) = mask {
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= m[i % 4];
+                }
+            }
+
+            match opcode {
+                0x9 => {
+                    let _ = self.send_frame_until(0xA, &payload, deadline);
+                }
+                0xA => {}
+                0x8 => {
+                    return Err(cdp_err("CDP WebSocket closed by server"));
+                }
+                0x1 | 0x0 => {
+                    if fin && opcode == 0x1 && assembled.is_empty() {
+                        return String::from_utf8(payload)
+                            .map_err(|_| cdp_err("Invalid CDP text / CDPの応答が不正です"));
+                    }
+                    assembled.extend_from_slice(&payload);
+                    if fin {
+                        return String::from_utf8(assembled)
+                            .map_err(|e| cdp_err(format!("CDP text frame was not UTF-8: {e}")));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub(crate) fn connect(ws_url: &str) -> Result<Self, CoreError> {
         Self::connect_with_timeout(ws_url, IO_TIMEOUT, IO_TIMEOUT)
     }
@@ -1785,37 +2158,114 @@ impl<'a> TreeLayout<'a> {
     }
 }
 
+fn is_cdp_non_input_role(role: &str) -> bool {
+    matches!(
+        role.to_ascii_lowercase().as_str(),
+        "rootwebarea"
+            | "statictext"
+            | "inlinetextbox"
+            | "button"
+            | "link"
+            | "heading"
+            | "paragraph"
+            | "generic"
+            | "group"
+            | "list"
+            | "listitem"
+            | "tab"
+            | "tabpanel"
+            | "tablist"
+            | "menu"
+            | "menuitem"
+            | "menubar"
+            | "dialog"
+            | "alert"
+            | "alertdialog"
+            | "status"
+            | "img"
+            | "image"
+            | "labeltext"
+            | "table"
+            | "row"
+            | "cell"
+            | "columnheader"
+            | "rowheader"
+            | "region"
+            | "main"
+            | "navigation"
+            | "banner"
+            | "contentinfo"
+            | "complementary"
+            | "article"
+            | "section"
+            | "separator"
+            | "toolbar"
+            | "tree"
+            | "treeitem"
+            | "document"
+            | "linebreak"
+            | "webarea"
+    )
+}
+
 fn build_ax_tree(
     nodes: &[Value],
     max_depth: usize,
     max_elements: usize,
-) -> (UiElementNode, usize) {
+) -> (UiElementNode, usize, bool) {
+    let mut complete = !nodes.is_empty();
     let mut by_id: HashMap<String, &Value> = HashMap::new();
     for n in nodes {
-        if let Some(id) = n.get("nodeId").and_then(Value::as_str) {
-            by_id.insert(id.to_string(), n);
+        match n.get("nodeId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            Some(id) => {
+                if by_id.insert(id.to_string(), n).is_some() {
+                    complete = false;
+                }
+            }
+            None => complete = false,
         }
     }
+    let root_frame = nodes.first().and_then(|n| n.get("frameId").and_then(Value::as_str));
     let root_id = nodes
         .first()
         .and_then(|n| n.get("nodeId").and_then(Value::as_str))
         .unwrap_or("root");
     let mut count = 0usize;
-    let tree = build_ax_node(root_id, &by_id, 0, max_depth, max_elements, &mut count, None);
-    (tree, count)
+    let mut visited = HashSet::new();
+    let tree = build_ax_node(
+        root_id,
+        &by_id,
+        root_frame,
+        0,
+        max_depth,
+        max_elements,
+        &mut count,
+        &mut visited,
+        &mut complete,
+        None,
+    );
+    if visited.len() < by_id.len() {
+        complete = false;
+    }
+    (tree, count, complete)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_ax_node(
     node_id: &str,
     by_id: &HashMap<String, &Value>,
+    root_frame: Option<&str>,
     depth: usize,
     max_depth: usize,
     max_elements: usize,
     count: &mut usize,
+    visited: &mut HashSet<String>,
+    complete: &mut bool,
     parent_id: Option<String>,
 ) -> UiElementNode {
     *count += 1;
     let Some(val) = by_id.get(node_id) else {
+        *complete = false;
         return UiElementNode {
             element_id: format!("ax:{node_id}"),
             name: String::new(),
@@ -1830,30 +2280,13 @@ fn build_ax_node(
             supported_patterns: Vec::new(),
             parent_id,
             children: Vec::new(),
+            protection: FieldProtection::Unknown,
         };
     };
+    if !visited.insert(node_id.to_string()) {
+        *complete = false;
+    }
 
-    let role = val
-        .pointer("/role/value")
-        .and_then(Value::as_str)
-        .unwrap_or("Unknown")
-        .to_string();
-    let name = val
-        .pointer("/name/value")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let value = val
-        .pointer("/value/value")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-    let backend = val
-        .get("backendDOMNodeId")
-        .and_then(Value::as_u64)
-        .filter(|n| *n != 0);
-    let elem_id = backend
-        .map(|id| format!("cdp:{id}"))
-        .unwrap_or_else(|| format!("ax:{node_id}"));
     let properties = val.get("properties").and_then(Value::as_array);
     let property = |name: &str| {
         properties?
@@ -1861,12 +2294,76 @@ fn build_ax_node(
             .find(|p| p["name"] == name)?
             .pointer("/value/value")
     };
-    let value = if property("protected").and_then(Value::as_bool) == Some(true)
+
+    let other_frame = val
+        .get("frameId")
+        .and_then(Value::as_str)
+        .is_some_and(|id| root_frame.is_some_and(|rf| id != rf));
+    let is_ignored = val.get("ignored").and_then(Value::as_bool) == Some(true)
+        || property("hidden").and_then(Value::as_bool) == Some(true);
+    if other_frame || is_ignored {
+        *complete = false;
+    }
+
+    let role_opt = val
+        .pointer("/role/value")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("Unknown"));
+    let role = role_opt.unwrap_or("Unknown").to_string();
+
+    let name = match val.pointer("/name/value") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => {
+            *complete = false;
+            String::new()
+        }
+    };
+    let raw_value = match val.pointer("/value/value") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            *complete = false;
+            None
+        }
+    };
+
+    let backend = val
+        .get("backendDOMNodeId")
+        .and_then(Value::as_u64)
+        .filter(|n| *n != 0);
+    let elem_id = backend
+        .map(|id| format!("cdp:{id}"))
+        .unwrap_or_else(|| format!("ax:{node_id}"));
+
+    let editable = property("editable").is_some_and(|v| {
+        v.as_bool() == Some(true) || v.as_str().is_some_and(|s| !s.is_empty() && s != "false")
+    });
+    let protection = if other_frame || is_ignored {
+        FieldProtection::Unknown
+    } else if role_opt.is_none() {
+        *complete = false;
+        FieldProtection::Unknown
+    } else if property("protected").and_then(Value::as_bool) == Some(true)
         || role.eq_ignore_ascii_case("password")
     {
-        None
+        FieldProtection::Protected
+    } else if property("protected").and_then(Value::as_bool) == Some(false) {
+        FieldProtection::Public
+    } else if property("protected").is_some() {
+        *complete = false;
+        FieldProtection::Unknown
+    } else if is_cdp_non_input_role(&role) && !editable {
+        FieldProtection::Public
     } else {
-        value
+        *complete = false;
+        FieldProtection::Unknown
+    };
+
+    let value = if protection == FieldProtection::Public {
+        raw_value
+    } else {
+        None
     };
     let toggle = property("checked").and_then(|v| match v.as_str() {
         _ if v.as_bool() == Some(true) => Some("on".to_string()),
@@ -1878,25 +2375,44 @@ fn build_ax_node(
     });
 
     let mut children = Vec::new();
-    if depth < max_depth {
-        if let Some(child_ids) = val.get("childIds").and_then(Value::as_array) {
-            for cid in child_ids {
-                if *count >= max_elements {
-                    break;
-                }
-                if let Some(cid_str) = cid.as_str() {
-                    children.push(build_ax_node(
-                        cid_str,
-                        by_id,
-                        depth + 1,
-                        max_depth,
-                        max_elements,
-                        count,
-                        Some(elem_id.clone()),
-                    ));
+    match val.get("childIds") {
+        None => {
+            // Omitted childIds cannot prove a leaf at any depth (fail-closed for disappears).
+            *complete = false;
+        }
+        Some(child_ids_val) => match child_ids_val.as_array() {
+            None => *complete = false,
+            Some(child_ids) => {
+                if depth >= max_depth {
+                    if !child_ids.is_empty() {
+                        *complete = false;
+                    }
+                } else {
+                    for cid in child_ids {
+                        if *count >= max_elements {
+                            *complete = false;
+                            break;
+                        }
+                        if let Some(cid_str) = cid.as_str().filter(|s| !s.is_empty()) {
+                            children.push(build_ax_node(
+                                cid_str,
+                                by_id,
+                                root_frame,
+                                depth + 1,
+                                max_depth,
+                                max_elements,
+                                count,
+                                visited,
+                                complete,
+                                Some(elem_id.clone()),
+                            ));
+                        } else {
+                            *complete = false;
+                        }
+                    }
                 }
             }
-        }
+        },
     }
 
     UiElementNode {
@@ -1917,6 +2433,7 @@ fn build_ax_node(
         },
         parent_id,
         children,
+        protection,
     }
 }
 
@@ -1934,11 +2451,11 @@ fn build_dom_tree(
         .and_then(Value::as_i64)
         .map(|i| i.to_string())
         .unwrap_or_else(|| "0".into());
-    let tag = val
+    let tag_opt = val
         .get("nodeName")
         .and_then(Value::as_str)
-        .unwrap_or("DOMNode")
-        .to_string();
+        .filter(|s| !s.is_empty());
+    let tag = tag_opt.unwrap_or("DOMNode").to_string();
     let attribute = |key: &str| {
         val.get("attributes")?
             .as_array()?
@@ -1950,11 +2467,58 @@ fn build_dom_tree(
     };
     let enabled = attribute("disabled").is_none()
         && !attribute("aria-disabled").is_some_and(|s| s.eq_ignore_ascii_case("true"));
-    let protected = attribute("type").is_some_and(|s| s.eq_ignore_ascii_case("password"));
+    let is_input = tag.eq_ignore_ascii_case("INPUT");
+    let protection = if tag_opt.is_none() {
+        FieldProtection::Unknown
+    } else if attribute("type").is_some_and(|s| s.eq_ignore_ascii_case("password")) {
+        FieldProtection::Protected
+    } else if is_input {
+        if attribute("type").is_some_and(|s| !s.is_empty()) {
+            FieldProtection::Public
+        } else {
+            FieldProtection::Unknown
+        }
+    } else if matches!(
+        tag.to_ascii_uppercase().as_str(),
+        "#TEXT"
+            | "#DOCUMENT"
+            | "HTML"
+            | "BODY"
+            | "DIV"
+            | "SPAN"
+            | "P"
+            | "A"
+            | "BUTTON"
+            | "LABEL"
+            | "H1"
+            | "H2"
+            | "H3"
+            | "H4"
+            | "H5"
+            | "H6"
+            | "UL"
+            | "OL"
+            | "LI"
+            | "TABLE"
+            | "TR"
+            | "TD"
+            | "TH"
+            | "SECTION"
+            | "MAIN"
+            | "HEADER"
+            | "FOOTER"
+            | "NAV"
+            | "DIALOG"
+            | "FORM"
+    ) {
+        FieldProtection::Public
+    } else {
+        FieldProtection::Unknown
+    };
     let value = val
         .get("nodeValue")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty() && !protected)
+        .filter(|s| !s.is_empty() && protection == FieldProtection::Public)
         .map(ToString::to_string);
     let backend = val
         .get("backendNodeId")
@@ -2006,6 +2570,7 @@ fn build_dom_tree(
         },
         parent_id,
         children,
+        protection,
     }
 }
 
@@ -2199,7 +2764,7 @@ mod tests {
             "properties":[{"name":"checked","value":{"value":true}},
                 {"name":"protected","value":{"value":true}}]
         });
-        let (root, count) = build_ax_tree(&[ax], 2, 10);
+        let (root, count, _) = build_ax_tree(&[ax], 2, 10);
         assert_eq!(count, 1);
         assert_eq!(root.element_id, node.element_id);
         assert_eq!(root.value, None);
@@ -2257,5 +2822,275 @@ mod tests {
         let _ = done_tx.send(());
         drop(client);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn ax_tree_protection_and_completeness_rules() {
+        // 1. Clean non-input tree with explicit leaf childIds is complete and Public.
+        let (root, _, complete) = build_ax_tree(
+            &[
+                json!({"nodeId":"1","role":{"value":"RootWebArea"},"childIds":["2"]}),
+                json!({"nodeId":"2","role":{"value":"StaticText"},"name":{"value":"Hello"},"childIds":[]}),
+            ],
+            4,
+            10,
+        );
+        assert!(complete);
+        assert_eq!(root.protection, FieldProtection::Public);
+        assert_eq!(root.children[0].protection, FieldProtection::Public);
+
+        // 2. Missing role -> Unknown & complete=false.
+        let (root, _, complete) = build_ax_tree(&[json!({"nodeId":"1","childIds":[]})], 4, 10);
+        assert!(!complete);
+        assert_eq!(root.protection, FieldProtection::Unknown);
+
+        // 3. Input role (textbox) with omitted `protected` -> Unknown & complete=false;
+        //    explicit `protected: false` -> Public & complete=true.
+        let (root_omitted, _, comp_omitted) = build_ax_tree(
+            &[json!({"nodeId":"1","role":{"value":"textbox"},"name":{"value":"Name"},"childIds":[]})],
+            4,
+            10,
+        );
+        assert!(!comp_omitted);
+        assert_eq!(root_omitted.protection, FieldProtection::Unknown);
+
+        let (root_pub, _, comp_pub) = build_ax_tree(
+            &[json!({
+                "nodeId":"1",
+                "role":{"value":"textbox"},
+                "name":{"value":"Name"},
+                "properties":[{"name":"protected","value":{"value":false}}],
+                "childIds":[]
+            })],
+            4,
+            10,
+        );
+        assert!(comp_pub);
+        assert_eq!(root_pub.protection, FieldProtection::Public);
+
+        // 4. Duplicate nodeId / unreachable / ignored / other frame / omitted childIds at any depth -> complete=false.
+        let (_, _, comp_dup) = build_ax_tree(
+            &[
+                json!({"nodeId":"1","role":{"value":"RootWebArea"},"childIds":[]}),
+                json!({"nodeId":"1","role":{"value":"RootWebArea"},"childIds":[]}),
+            ],
+            4,
+            10,
+        );
+        assert!(!comp_dup);
+        let (_, _, comp_unreach) = build_ax_tree(
+            &[
+                json!({"nodeId":"1","role":{"value":"RootWebArea"},"childIds":[]}),
+                json!({"nodeId":"2","role":{"value":"StaticText"},"childIds":[]}),
+            ],
+            4,
+            10,
+        );
+        assert!(!comp_unreach);
+        let (_, _, comp_ignored) = build_ax_tree(
+            &[
+                json!({"nodeId":"1","role":{"value":"RootWebArea"},"childIds":["2"]}),
+                json!({"nodeId":"2","role":{"value":"StaticText"},"ignored":true,"childIds":[]}),
+            ],
+            4,
+            10,
+        );
+        assert!(!comp_ignored);
+        let (_, _, comp_frame) = build_ax_tree(
+            &[
+                json!({"nodeId":"1","frameId":"main","role":{"value":"RootWebArea"},"childIds":["2"]}),
+                json!({"nodeId":"2","frameId":"sub","role":{"value":"StaticText"},"childIds":[]}),
+            ],
+            4,
+            10,
+        );
+        assert!(!comp_frame);
+        // Omitted childIds at max_depth AND at shallow depths (depth 0 / depth 1 < max_depth=4) -> complete=false.
+        let (_, _, comp_depth) = build_ax_tree(
+            &[
+                json!({"nodeId":"1","role":{"value":"RootWebArea"},"childIds":["2"]}),
+                json!({"nodeId":"2","role":{"value":"generic"}}),
+            ],
+            1,
+            10,
+        );
+        assert!(!comp_depth);
+        let (_, _, comp_shallow_root) = build_ax_tree(
+            &[json!({"nodeId":"1","role":{"value":"RootWebArea"}})],
+            4,
+            10,
+        );
+        assert!(!comp_shallow_root);
+        let (_, _, comp_shallow_child) = build_ax_tree(
+            &[
+                json!({"nodeId":"1","role":{"value":"RootWebArea"},"childIds":["2"]}),
+                json!({"nodeId":"2","role":{"value":"StaticText"},"name":{"value":"Hello"}}),
+            ],
+            4,
+            10,
+        );
+        assert!(!comp_shallow_child);
+    }
+
+    #[test]
+    fn read_exact_until_handles_partial_reads_deadline_and_eof() {
+        use std::net::TcpListener;
+
+        // 1. Slow 1-byte partial sends exceeding total deadline must time out.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            for _ in 0..20 {
+                if s.write_all(b"x").is_err() {
+                    break;
+                }
+                let _ = s.flush();
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        let mut buf = [0u8; 20];
+        let deadline = Instant::now() + Duration::from_millis(60);
+        let res = read_exact_until(&mut client, &mut buf, deadline);
+        assert!(res.is_err(), "partial reads exceeding deadline must fail");
+        let _ = server.join();
+
+        // 2. Immediate peer close (Ok(0)) returns UnexpectedEof error promptly.
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = std::thread::spawn(move || {
+            let (mut s, _) = listener2.accept().unwrap();
+            let _ = s.write_all(b"ab");
+            drop(s);
+        });
+        let mut client2 = TcpStream::connect(addr2).unwrap();
+        let mut buf2 = [0u8; 8];
+        let res2 = read_exact_until(
+            &mut client2,
+            &mut buf2,
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert!(res2.is_err());
+        assert!(res2.unwrap_err().to_string().contains("UnexpectedEof"));
+        let _ = server2.join();
+    }
+
+    #[test]
+    fn read_ui_tree_readonly_leaves_shared_idle_bindings_and_nodes_untouched() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_id = Arc::new(Mutex::new(None::<u64>));
+        let seen_id_srv = Arc::clone(&seen_id);
+
+        let server = std::thread::spawn(move || {
+            // Connection 1: HTTP /json/list
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s1.read(&mut req);
+            let body = format!(
+                r#"[{{"title":"MockPage","type":"page","webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/page/1"}}]"#
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            s1.write_all(resp.as_bytes()).unwrap();
+            drop(s1);
+
+            // Connection 2: WebSocket upgrade + Accessibility.getFullAXTree
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut req2 = [0u8; 2048];
+            let _ = s2.read(&mut req2);
+            s2.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .unwrap();
+            let mut hdr = [0u8; 2];
+            s2.read_exact(&mut hdr).unwrap();
+            let len_code = hdr[1] & 0x7f;
+            let len = if len_code < 126 {
+                usize::from(len_code)
+            } else {
+                let mut ext = [0u8; 2];
+                s2.read_exact(&mut ext).unwrap();
+                usize::from(u16::from_be_bytes(ext))
+            };
+            let mut mask = [0u8; 4];
+            s2.read_exact(&mut mask).unwrap();
+            let mut payload = vec![0u8; len];
+            s2.read_exact(&mut payload).unwrap();
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+            let cmd: Value = serde_json::from_slice(&payload).unwrap();
+            *seen_id_srv.lock().unwrap() = cmd.get("id").and_then(Value::as_u64);
+
+            let reply = json!({
+                "id": cmd["id"],
+                "result": {
+                    "nodes": [
+                        {"nodeId":"1","role":{"value":"RootWebArea"},"childIds":["2"]},
+                        {"nodeId":"2","role":{"value":"StaticText"},"name":{"value":"Loaded"},"childIds":[]}
+                    ]
+                }
+            })
+            .to_string();
+            let bytes = reply.as_bytes();
+            let mut frame = vec![0x81];
+            if bytes.len() < 126 {
+                frame.push(bytes.len() as u8);
+            } else {
+                frame.push(126);
+                frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+            }
+            frame.extend_from_slice(bytes);
+            s2.write_all(&frame).unwrap();
+        });
+
+        let cdp = CdpBackend::new();
+        cdp.register_endpoint(CdpEndpointConfig {
+            endpoint_id: "ep1".into(),
+            host: "127.0.0.1".into(),
+            port,
+            matched_apps: vec!["chrome.exe".into()],
+            title_filter: None,
+        })
+        .unwrap();
+        let wid = WindowId::new(42, 1, 2);
+        let win = WindowInfo {
+            window_id: wid,
+            canonical_id: wid.canonical(),
+            hwnd: 42,
+            pid: 1,
+            process_start_time_100ns: 2,
+            app_name: "chrome.exe".into(),
+            title: "MockPage - Google Chrome".into(),
+            class_name: "Chrome_WidgetWin_1".into(),
+            window_rect: RectI32::new(0, 0, 800, 600),
+            client_rect: RectI32::new(0, 0, 800, 600),
+            dpi: 96,
+            visible: true,
+            minimized: false,
+            owner_agent: None,
+            available_backends: vec![BackendKind::Cdp],
+            is_elevated: Some(false),
+        };
+
+        let next_before = cdp.next_id.load(Ordering::Relaxed);
+        let tree = cdp
+            .read_ui_tree_readonly(&win, 4, 32, Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        server.join().unwrap();
+
+        assert!(tree.complete);
+        assert_eq!(*seen_id.lock().unwrap(), Some(1));
+        assert_eq!(cdp.next_id.load(Ordering::Relaxed), next_before);
+        assert!(cdp.idle.lock().unwrap().is_empty());
+        assert!(cdp.bindings.lock().unwrap().is_empty());
+        assert!(cdp.nodes.lock().unwrap().is_empty());
     }
 }

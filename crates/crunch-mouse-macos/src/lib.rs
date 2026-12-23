@@ -27,10 +27,10 @@ pub mod pid_input;
 pub mod window;
 
 pub use model::{
-    bsd_start_time_to_100ns, build_screencapture_args, classify_macos_dialog, decode_ax_element_id,
-    decode_png_to_rgba, encode_ax_element_id, infer_macos_backends, is_macos_password_role,
-    is_operable_mac_window, select_monitor_for_window, window_info_from_record, MacWindowRecord,
-    MacosPermissionsStatus,
+    bsd_start_time_to_100ns, build_screencapture_args, classify_mac_window_liveness,
+    classify_macos_dialog, decode_ax_element_id, decode_png_to_rgba, encode_ax_element_id,
+    infer_macos_backends, is_macos_password_role, is_operable_mac_window,
+    select_monitor_for_window, window_info_from_record, MacWindowRecord, MacosPermissionsStatus,
 };
 pub use protocol::{
     decode_json_line, desktop_top_left_to_cocoa_rect, encode_json_line, map_hotkey_config_to_macos,

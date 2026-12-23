@@ -26,6 +26,26 @@ fn default_png_mime() -> String {
     ImageFormat::Png.mime_type().to_string()
 }
 
+/// Protection classification for a UI element's text fields (fail-closed default: `Unknown`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldProtection {
+    Public,
+    Protected,
+    #[default]
+    Unknown,
+}
+
+/// Liveness classification for a target window (fail-closed default: `Unknown`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowLiveness {
+    Alive,
+    Closed,
+    #[default]
+    Unknown,
+}
+
 /// Structured UI element node from UI Automation or DOM (FR-011).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiElementNode {
@@ -42,6 +62,8 @@ pub struct UiElementNode {
     pub supported_patterns: Vec<String>,
     pub parent_id: Option<String>,
     pub children: Vec<UiElementNode>,
+    #[serde(default)]
+    pub protection: FieldProtection,
 }
 
 /// Snapshot of a window's structured UI tree. Marked untrusted external data (FR-026).
@@ -52,6 +74,8 @@ pub struct UiTreeSnapshot {
     pub untrusted_external_data: bool,
     pub element_count: usize,
     pub root: UiElementNode,
+    #[serde(default)]
+    pub complete: bool,
 }
 
 /// Capture target specification (FR-009).

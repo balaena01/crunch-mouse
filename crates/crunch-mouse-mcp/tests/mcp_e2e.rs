@@ -55,7 +55,7 @@ fn mcp_stdio_end_to_end_lifecycle_and_safety_guards() {
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
     );
     let tools = list_tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 36, "must expose all 19 Phase 1 + 7 Phase 2 + 5 Phase 3 + 5 Phase 4 MCP tools");
+    assert_eq!(tools.len(), 37, "must expose all 19 Phase 1 + 7 Phase 2 + 5 Phase 3 + 5 Phase 4 + 1 S1 MCP tools");
 
     // 2. list_windows & get_capabilities
     let list_w = rpc_call(
@@ -803,4 +803,76 @@ fn mcp_get_ui_tree_compact_default_and_full_tree_mode() {
         compact_text.len(),
         full_text.len()
     );
+}
+
+#[test]
+fn mcp_wait_until_text_appears_and_disappears_on_real_win32_window() {
+    let app =
+        TestWin32App::spawn("crunch-mouse WaitUntil E2E", 160, 160, 420, 320).expect("spawn app");
+    let runtime = Win32Runtime::new(RuntimeConfig {
+        enable_overlay: false,
+        enable_hotkey: false,
+        enable_human_monitor: false,
+        disable_lean_kernel: true,
+        ..Default::default()
+    });
+    let wid_str = app.window_id().expect("window_id").canonical();
+    let assign = rpc_call(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "assign_window", "arguments": {"agent_id": "wait-e2e", "window_id": wid_str}}
+        }),
+    );
+    assert_ne!(assign["result"]["isError"], true);
+
+    // 1. text_appears matches existing window/control text immediately.
+    let appears = rpc_call(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "wait_until",
+                "arguments": {
+                    "agent_id": "wait-e2e",
+                    "window_id": wid_str,
+                    "condition": {"kind": "text_appears", "text": "WaitUntil E2E"},
+                    "timeout_ms": 2000,
+                    "poll_interval_ms": 100
+                }
+            }
+        }),
+    );
+    assert_ne!(appears["result"]["isError"], true);
+    let appears_body = parse_tool_json(&appears);
+    assert_eq!(appears_body["status"], "met");
+    assert_eq!(appears_body["untrusted_external_data"], true);
+    assert!(appears_body.get("tree_id").is_none());
+    assert!(appears_body.get("matched_element_id").is_none());
+    assert!(appears_body.get("match_count").is_none());
+    assert!(!appears["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("WaitUntil E2E"));
+
+    // 2. text_disappears succeeds immediately on complete Win32 tree when text is absent.
+    let disappears = rpc_call(
+        &runtime,
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "wait_until",
+                "arguments": {
+                    "agent_id": "wait-e2e",
+                    "window_id": wid_str,
+                    "condition": {"kind": "text_disappears", "text": "NonExistentLabelXYZ"},
+                    "timeout_ms": 2000,
+                    "poll_interval_ms": 100
+                }
+            }
+        }),
+    );
+    assert_ne!(disappears["result"]["isError"], true);
+    let disappears_body = parse_tool_json(&disappears);
+    assert_eq!(disappears_body["status"], "met");
 }

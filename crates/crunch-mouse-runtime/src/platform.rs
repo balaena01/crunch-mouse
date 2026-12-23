@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crunch_mouse_core::{
     CaptureResult, CaptureTarget, CoreError, DialogInfo, DialogInheritancePolicy, HeldInputRelease,
     HumanActivitySample, InputBackend, MonitorInfo, PointI32, RectI32, UiTreeSnapshot,
-    VirtualCursor, WindowId, WindowInfo,
+    VirtualCursor, WindowId, WindowInfo, WindowLiveness,
 };
 use serde::{Deserialize, Serialize};
 
@@ -160,9 +160,36 @@ pub trait PlatformBackend: Send + Sync + 'static {
         owner_lookup: &dyn Fn(WindowId) -> Option<String>,
     ) -> Option<WindowInfo>;
 
+    /// Resolves a `WindowId` bounded by an absolute `deadline`.
+    /// Defaults to `resolve_window` for platforms whose lookup is local and non-blocking.
+    fn resolve_window_with_deadline(
+        &self,
+        window_id: WindowId,
+        owner_lookup: &dyn Fn(WindowId) -> Option<String>,
+        _deadline: std::time::Instant,
+    ) -> Option<WindowInfo> {
+        self.resolve_window(window_id, owner_lookup)
+    }
+
     /// Fast liveness check for a previously acquired window (used by human-priority monitor).
     fn is_window_alive(&self, window_id: WindowId) -> bool {
         self.resolve_window(window_id, &|_| None).is_some()
+    }
+
+    /// Distinguishes definite window closure (`Closed`) from transient query failures (`Unknown`).
+    fn window_liveness(&self, _window_id: WindowId) -> WindowLiveness {
+        WindowLiveness::Unknown
+    }
+
+    /// Distinguishes definite window closure (`Closed`) from transient query failures (`Unknown`),
+    /// bounded by an absolute `deadline`. Timeout or worker-limit failures must return `Unknown`
+    /// rather than falsely reporting `Closed`.
+    fn window_liveness_with_deadline(
+        &self,
+        window_id: WindowId,
+        _deadline: std::time::Instant,
+    ) -> WindowLiveness {
+        self.window_liveness(window_id)
     }
 
     /// Lists attached physical/virtual monitors.
@@ -199,6 +226,17 @@ pub trait PlatformBackend: Send + Sync + 'static {
         max_depth: usize,
         max_nodes: usize,
     ) -> Result<UiTreeSnapshot, CoreError>;
+
+    /// Extracts a structured native UI tree bounded by an absolute `deadline`.
+    fn get_ui_tree_with_deadline(
+        &self,
+        window: &WindowInfo,
+        max_depth: usize,
+        max_nodes: usize,
+        _deadline: std::time::Instant,
+    ) -> Result<UiTreeSnapshot, CoreError> {
+        self.get_ui_tree(window, max_depth, max_nodes)
+    }
 
     /// Detects whether `window` contains a focused/visible password input control (FR-029).
     fn window_has_password_edit(&self, _window: &WindowInfo) -> bool {

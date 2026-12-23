@@ -1,8 +1,12 @@
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Instant;
 
 use crunch_mouse_core::{
     validate_dialog_inheritance, BackendKind, DialogInfo, DialogInheritancePolicy, DialogKind,
-    MonitorInfo, PointI32, RectI32, WindowId, WindowInfo,
+    MonitorInfo, PointI32, RectI32, WindowId, WindowInfo, WindowLiveness,
 };
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as RandrExt;
@@ -10,6 +14,78 @@ use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt, MapState, Window};
 use x11rb::rust_connection::RustConnection;
 
 use crate::procfs::{get_process_name, get_process_start_time_100ns, is_process_elevated};
+
+/// Separate bounded worker pool for X11 deadline-bounded window resolution and liveness
+/// queries (`wait_until`), strictly isolated from `atspi::ACTIVE_ATSPI_DEADLINE_THREADS`
+/// and `wayland::ACTIVE_WAYLAND_DEADLINE_THREADS` so a stalled X11 server cannot starve
+/// AT-SPI2 or Wayland pools (and vice versa).
+///
+/// Residual limitation: `x11rb::rust_connection::RustConnection` performs blocking socket
+/// I/O without a per-call timeout. If the X11 server wedges indefinitely during connect or
+/// `reply()`, up to 4 worker threads remain blocked and subsequent deadline queries fail fast
+/// (`None` / `WindowLiveness::Unknown`, never false `Closed`) until the X11 socket recovers
+/// or closes, or the process restarts.
+const MAX_ACTIVE_X11_DEADLINE_THREADS: usize = 4;
+
+static ACTIVE_X11_DEADLINE_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+struct X11DeadlineThreadSlot;
+
+impl X11DeadlineThreadSlot {
+    fn try_acquire() -> Option<Self> {
+        let mut cur = ACTIVE_X11_DEADLINE_THREADS.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_ACTIVE_X11_DEADLINE_THREADS {
+                return None;
+            }
+            match ACTIVE_X11_DEADLINE_THREADS.compare_exchange(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for X11DeadlineThreadSlot {
+    fn drop(&mut self) {
+        ACTIVE_X11_DEADLINE_THREADS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Runs a synchronous X11 operation on an isolated bounded worker thread under `deadline`.
+/// Returns `None` immediately without spawning when `deadline` has already expired or all
+/// 4 X11 deadline slots are occupied, and returns `None` when `recv_timeout(remaining)` expires.
+pub(crate) fn run_x11_with_deadline<T, F>(deadline: Instant, op: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    if deadline.saturating_duration_since(Instant::now()).is_zero() {
+        return None;
+    }
+    let slot = X11DeadlineThreadSlot::try_acquire()?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let spawn_res = thread::Builder::new()
+        .name("x11-deadline-query".into())
+        .spawn(move || {
+            let _slot = slot;
+            let res = op();
+            let _ = tx.send(res);
+        });
+    if spawn_res.is_err() {
+        return None;
+    }
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return None;
+    }
+    rx.recv_timeout(rem).ok()
+}
 
 /// Cached EWMH / ICCCM atoms for a single X11 connection.
 #[derive(Debug, Clone, Copy)]
@@ -263,6 +339,21 @@ impl X11Client {
             .ok()
             .and_then(|c| c.reply().ok())
             .is_some()
+    }
+
+    pub fn window_liveness(&self, win: Window) -> WindowLiveness {
+        let Ok(cookie) = self.conn.get_window_attributes(win) else {
+            return WindowLiveness::Unknown;
+        };
+        match cookie.reply() {
+            Ok(_) => WindowLiveness::Alive,
+            Err(x11rb::errors::ReplyError::X11Error(err))
+                if err.error_kind == x11rb::protocol::ErrorKind::Window =>
+            {
+                WindowLiveness::Closed
+            }
+            Err(_) => WindowLiveness::Unknown,
+        }
     }
 
     pub fn window_info(
